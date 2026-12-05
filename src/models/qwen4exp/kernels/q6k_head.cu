@@ -293,6 +293,119 @@ void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s
     q6k_head_kernel<BPR, NC><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out);
 }
 
+template <int BPR, int NC>
+__global__ void __launch_bounds__(WPB * WARP) q6k_rows_mapped_kernel(const Q6KBlock* __restrict__ w,
+                                                                     const int32_t* __restrict__ rows,
+                                                                     const Q81Block* __restrict__ x,
+                                                                     float* __restrict__ y, int n_rows) {
+    constexpr int XBLK = BPR * (QK / Q8K);
+    extern __shared__ __align__(16) int2 xe[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row0 = blockIdx.x * WPB + warp, stride = gridDim.x * WPB;
+    pdl_wait();
+    for (int i = threadIdx.x; i < NC * XBLK * 8; i += blockDim.x) {
+        const int b = i / 8, pos = i % 8;
+        const Q81Block* blk = x + b;
+        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+        xe[i] = make_int2(__ldg(reinterpret_cast<const int*>(blk->qs) + pos),
+                          __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
+    }
+    __syncthreads();
+    const int2* xc[NC];
+#pragma unroll
+    for (int j = 0; j < NC; ++j) xc[j] = xe + (size_t) j * XBLK * 8;
+
+    W6 cur[BPR] = {};
+    int wid_cur = -1;
+    if (row0 < n_rows) {
+        wid_cur = __ldg(rows + row0);
+        if (wid_cur >= 0) {
+#pragma unroll
+            for (int c = 0; c < BPR; ++c) cur[c] = q6_load(w + (size_t) wid_cur * BPR + q6k_kb<BPR>(c), lane);
+        }
+    }
+    for (int row = row0; row < n_rows; row += stride) {
+        const int nrow = row + stride;
+        W6 nxt[BPR] = {};
+        int wid_nxt = -1;
+        if (nrow < n_rows) {
+            wid_nxt = __ldg(rows + nrow);
+            if (wid_nxt >= 0) {
+#pragma unroll
+                for (int c = 0; c < BPR; ++c) nxt[c] = q6_load(w + (size_t) wid_nxt * BPR + q6k_kb<BPR>(c), lane);
+            }
+        }
+        if (wid_cur >= 0) {
+            float p[VT][NC];
+#pragma unroll
+            for (int v = 0; v < VT; ++v)
+#pragma unroll
+                for (int j = 0; j < NC; ++j) p[v][j] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < BPR; ++c)
+#pragma unroll
+                for (int j = 0; j < NC; ++j)
+                    p[q6k_vt<BPR>(c)][j] += q6_apply(cur[c], xc[j], q6k_kb<BPR>(c) * (QK / Q8K), lane);
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                float t = p[0][j];
+#pragma unroll
+                for (int v = 1; v < VT; ++v) t += p[v][j];
+                t = warp_sum(t);
+                if (lane == j) y[(size_t) j * n_rows + row] = t;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < NC; ++j)
+                if (lane == j) y[(size_t) j * n_rows + row] = __int_as_float(0xff800000);
+        }
+        wid_cur = wid_nxt;
+#pragma unroll
+        for (int c = 0; c < BPR; ++c) cur[c] = nxt[c];
+    }
+}
+
+template <int BPR, int NC>
+void launch_rows_mapped_nc(const void* w, const int32_t* rows, const void* x, float* y, int n_rows, cudaStream_t s) {
+    constexpr int XBLK = BPR * (QK / Q8K);
+    static int grid_max[64] = {};
+    static std::atomic<bool> ready[64];
+    const int dev = opt_in_device("q6k_rows_mapped");
+    const size_t smem = (size_t) NC * XBLK * 8 * sizeof(int2);
+    if (!ready[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (!ready[dev].load(std::memory_order_relaxed)) {
+            opt_in_check(cudaFuncSetAttribute(q6k_rows_mapped_kernel<BPR, NC>,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
+                         "q6k_rows_mapped");
+            int sms = 0, per_sm = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_rows_mapped_kernel<BPR, NC>, WPB * WARP, smem);
+            grid_max[dev] = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
+            ready[dev].store(true, std::memory_order_release);
+        }
+    }
+    const long long want = ((long long) n_rows + WPB - 1) / WPB;
+    const unsigned grid = (unsigned) (want < grid_max[dev] ? want : grid_max[dev]);
+    launch_pdl(q6k_rows_mapped_kernel<BPR, NC>, dim3(grid), dim3(WPB * WARP), smem, s,
+               (const Q6KBlock*) w, rows, (const Q81Block*) x, y, n_rows);
+}
+
+template <int BPR>
+void launch_rows_mapped_bpr(const void* w, const int32_t* rows, const void* x, float* y, int n_rows, int ncols,
+                            cudaStream_t s) {
+    switch (ncols) {
+        case 1: launch_rows_mapped_nc<BPR, 1>(w, rows, x, y, n_rows, s); break;
+        case 2: launch_rows_mapped_nc<BPR, 2>(w, rows, x, y, n_rows, s); break;
+        case 3: launch_rows_mapped_nc<BPR, 3>(w, rows, x, y, n_rows, s); break;
+        case 4: launch_rows_mapped_nc<BPR, 4>(w, rows, x, y, n_rows, s); break;
+        case 5: launch_rows_mapped_nc<BPR, 5>(w, rows, x, y, n_rows, s); break;
+        case 6: launch_rows_mapped_nc<BPR, 6>(w, rows, x, y, n_rows, s); break;
+        case 7: launch_rows_mapped_nc<BPR, 7>(w, rows, x, y, n_rows, s); break;
+        default: launch_rows_mapped_nc<BPR, 8>(w, rows, x, y, n_rows, s); break;
+    }
+}
+
 template <int BPR>
 void launch_mmvq_bpr(const void* weights, const void* x_q8_1, float* y, int n_out, int ncols, cudaStream_t s) {
     switch (ncols) {
@@ -783,6 +896,21 @@ bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_head_top1: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+bool q6k_head_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                              int n_rows, int ncols, void* stream) {
+    if (!q6k_head_supported(n_in, ncols) || n_rows <= 0 || !weights || !rows || !x_q8_1 || !y || !stream)
+        return false;
+    const auto s = (cudaStream_t) stream;
+    if (n_in == 2048) launch_rows_mapped_bpr<8>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+    else launch_rows_mapped_bpr<10>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "q6k_head_mmvq_rows_multi: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;

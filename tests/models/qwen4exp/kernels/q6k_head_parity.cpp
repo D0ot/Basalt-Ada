@@ -497,6 +497,45 @@ int run_width(int n_in, int rows, int iters) {
                     nsub, rows, pack_eq ? "bitwise" : "DIFFERS", top_bad, one_bad, multi_bad, t_v[0], gb / t_v[0], t_v[1],
                     gb / t_v[1], nb2, nsub - nb2, t_v[2], gb / t_v[2]);
         if (!pack_eq || top_bad || one_bad || multi_bad) fail = 1;
+        // q6k_head_mmvq_rows_multi (DFlash2 Listed mode for Q6_K heads, with -1 sentinels, ncols 1..8)
+        {
+            const int nsub_m = std::min(rows, 4096);
+            std::vector<int32_t> hmap_m((size_t) nsub_m);
+            for (int i = 0; i < nsub_m; ++i) hmap_m[(size_t) i] = (i % 13 == 5) ? -1 : ((i * 37 + 11) % rows);
+            int32_t* dmap_m = nullptr;
+            float *y_full = nullptr, *y_sub = nullptr;
+            ck(cudaMalloc(&dmap_m, (size_t) nsub_m * sizeof(int32_t)), "dmap_m");
+            ck(cudaMalloc(&y_full, (size_t) MT * rows * sizeof(float)), "y_full");
+            ck(cudaMalloc(&y_sub, (size_t) MT * nsub_m * sizeof(float)), "y_sub");
+            ck(cudaMemcpy(dmap_m, hmap_m.data(), (size_t) nsub_m * sizeof(int32_t), cudaMemcpyHostToDevice), "dmap_m up");
+            k::q6k_head_mmvq(w, xqm, y_full, n_in, rows, MT, s);
+            ck(cudaStreamSynchronize(s), "y_full sync");
+            std::vector<float> h_full((size_t) MT * rows), h_sub((size_t) MT * nsub_m);
+            ck(cudaMemcpy(h_full.data(), y_full, h_full.size() * sizeof(float), cudaMemcpyDeviceToHost), "h_full");
+            bool mapped_ok = true;
+            for (int nc = 1; nc <= MT; ++nc) {
+                ck(cudaMemsetAsync(y_sub, 0x7f, (size_t) nc * nsub_m * sizeof(float), s), "clr y_sub");
+                if (!k::q6k_head_mmvq_rows_multi(w, dmap_m, xqm, y_sub, n_in, nsub_m, nc, s)) { mapped_ok = false; break; }
+                ck(cudaStreamSynchronize(s), "y_sub sync");
+                ck(cudaMemcpy(h_sub.data(), y_sub, (size_t) nc * nsub_m * sizeof(float), cudaMemcpyDeviceToHost), "h_sub");
+                for (int c = 0; c < nc; ++c) {
+                    for (int i = 0; i < nsub_m; ++i) {
+                        const float got = h_sub[(size_t) c * nsub_m + i];
+                        const int wid = hmap_m[(size_t) i];
+                        const bool ok = (wid < 0)
+                            ? (std::isinf(got) && got < 0.0f)
+                            : (std::memcmp(&got, &h_full[(size_t) c * rows + wid], 4) == 0);
+                        if (!ok) { mapped_ok = false; break; }
+                    }
+                }
+            }
+            std::printf("q6k_head_mmvq_rows_multi nsub %d ncols 1..%d: %s\n",
+                        nsub_m, MT, mapped_ok ? "bitwise + -inf OK" : "DIFFERS");
+            if (!mapped_ok) fail = 1;
+            cudaFree(dmap_m);
+            cudaFree(y_full);
+            cudaFree(y_sub);
+        }
         for (void* p : {(void*) d_map, (void*) d_map2, wg, pa, pb, scratch, xqm, (void*) ya, (void*) yb, (void*) ids, (void*) pr})
             cudaFree(p);
     }

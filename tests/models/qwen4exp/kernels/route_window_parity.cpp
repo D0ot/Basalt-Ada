@@ -136,8 +136,7 @@ int main() {
                 max_w_diff = std::max(max_w_diff, std::fabs(hwn[i] - hw_r[i]));
             }
             const bool ok = width_eq && max_l_diff < 5e-5f && id_mismatch == 0 && max_w_diff < 5e-5f;
-            std::printf("  fused_router 2048->256 top8  T %d  width %s  max|dl|=%.2e  ids=%s
-",
+            std::printf("  fused_router 2048->256 top8  T %d  width %s  max|dl|=%.2e  ids=%s\n",
                         T, width_eq ? "bit-identical" : "DIFFERS", max_l_diff, id_mismatch ? "DIFFERS" : "exact");
             if (!ok) ++bad;
         }
@@ -157,8 +156,7 @@ int main() {
                     tie_ok = false;
             }
         }
-        std::printf("  fused_router 256-way tie     T %d  %s
-", MT, tie_ok ? "exact (0..7)" : "*** FAIL ***");
+        std::printf("  fused_router 256-way tie     T %d  %s\n", MT, tie_ok ? "exact (0..7)" : "*** FAIL ***");
         if (!tie_ok) ++bad;
 
         // Cold-L2 microbench: 40 distinct 1 MiB layer router matrices (40 MiB > 32 MiB sm_89 L2)
@@ -195,8 +193,7 @@ int main() {
                 cudaEventSynchronize(ev1);
                 float ms_mmvf = 0.0f;
                 cudaEventElapsedTime(&ms_mmvf, ev0, ev1);
-                std::printf("  cold-40L bench T=%d: fused_router %.3f ms/40L (%.2f us/L) | mmvf+top8 %.3f ms/40L (%.2f us/L)
-",
+                std::printf("  cold-40L bench T=%d: fused_router %.3f ms/40L (%.2f us/L) | mmvf+top8 %.3f ms/40L (%.2f us/L)\n",
                             T, ms_fused / ITERS, (ms_fused * 1000.0f) / (ITERS * NL),
                             ms_mmvf / ITERS, (ms_mmvf * 1000.0f) / (ITERS * NL));
             }

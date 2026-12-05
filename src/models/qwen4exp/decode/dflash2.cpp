@@ -426,10 +426,11 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     n_scored_ = n_vocab_;
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
-    const bool q80_rows_ok = !env_head_whole() && cc_major >= 8 && head_->type() == 8 &&
+    const bool q80_rows_ok = cc_major >= 8 && head_->type() == 8 &&
                              (!head_->planes() || basalt::kernels::q80p_supported(hidden_size_, 1)) &&
                              hidden_size_ >= 1024 && (hidden_size_ % 32) == 0;
-    if (q80_rows_ok) {
+    const bool q6k_rows_ok = head_->type() == 14 && basalt::kernels::q6k_head_supported(hidden_size_, 1);
+    if (!env_head_whole() && (q80_rows_ok || q6k_rows_ok)) {
         std::vector<int32_t> base_ids;
         if (mf.find("mtp/draft_vocab") != nullptr) {
             if (!dflash2_read_list(mf.range("mtp/draft_vocab"), n_vocab_, selector_top_k_, base_ids, err)) {
@@ -838,13 +839,18 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
             else ctx_rows_.released();
         }
         basalt::kernels::native_quantize_q8_1(d_xn_, d_head_xq_, H, n_draft, stream);
-        used_listed = head_->planes()
-            ? basalt::kernels::q80p_mmvq_rows_multi(head_->weights(), d_row_ids_, d_head_xq_,
-                                                    d_logits_, H, n_scored_, n_draft, stream)
-            : basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), d_row_ids_, d_head_xq_,
-                                                     d_logits_, H, n_scored_, n_draft, stream);
+        if (head_->type() == 14) {
+            used_listed = basalt::kernels::q6k_head_mmvq_rows_multi(head_->weights(), d_row_ids_, d_head_xq_,
+                                                                    d_logits_, H, n_scored_, n_draft, stream);
+        } else {
+            used_listed = head_->planes()
+                ? basalt::kernels::q80p_mmvq_rows_multi(head_->weights(), d_row_ids_, d_head_xq_,
+                                                        d_logits_, H, n_scored_, n_draft, stream)
+                : basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), d_row_ids_, d_head_xq_,
+                                                         d_logits_, H, n_scored_, n_draft, stream);
+        }
         if (!used_listed) {
-            err = "dflash2: listed Q8_0 head kernel unavailable";
+            err = "dflash2: listed draft head kernel unavailable";
             return false;
         }
     } else {
