@@ -630,7 +630,10 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
         c.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
         wg::gemm(c, d_act_, n_accepted, wg_ws_, stream);
     }
-    return commit_kv_from_acc(n_accepted, pos0, stream, err);
+    const int64_t host_off = (pos0 >= 0 && n_accepted <= sliding_window_)
+                                 ? (pos0 % (sliding_window_ - n_accepted + 1))
+                                 : 0;
+    return commit_kv_from_acc(n_accepted, pos0, stream, err, host_off);
 }
 
 bool QfnDflash2::prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T, int64_t p0, int64_t prompt_end,
