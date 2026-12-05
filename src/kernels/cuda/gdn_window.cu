@@ -37,6 +37,12 @@ struct Q81 {
     int8_t qs[32];
 };
 
+__device__ __forceinline__ float abs_ftz(float a) {
+    float r;
+    asm("abs.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
+    return r;
+}
+
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
     float r;
     asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
@@ -159,7 +165,7 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
     const float yv = oc * scale * gam * act;
     if (a.y) a.y[(size_t) t * value_dim + head * S + col] = yv;
     if (a.y16) a.y16[(size_t) t * value_dim + head * S + col] = __bfloat16_as_ushort(__float2bfloat16_rn(yv));
-    float amax = fabsf(yv), sum = yv;
+    float amax = abs_ftz(yv), sum = yv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
@@ -644,9 +650,10 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
+    const uintptr_t align16 = (uintptr_t) a.w_alpha | (uintptr_t) a.w_beta | (uintptr_t) a.x;
     if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
-        mapped_heads(a) < 1) {
-        basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
+        !a.w_alpha || !a.w_beta || !a.x || (align16 & 15u) != 0 || mapped_heads(a) < 1) {
+        basalt::log::error("basalt", "dec_gdn_rec_split: invalid or unaligned arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);

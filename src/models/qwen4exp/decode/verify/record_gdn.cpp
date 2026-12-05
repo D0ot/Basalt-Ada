@@ -63,7 +63,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     const bool pair_ok = (BASALT_CUDA_CC >= 90) &&
                          kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
-    const int gdnf = ((!v_.batch_rec_ || (BASALT_CUDA_CC >= 90 && pair_ok)) && N == 2560 && n <= kVerifyMaxT) ? dec_gdnf_mode() : 0;
+    const bool ab_aligned = (((uintptr_t) wa->data | (uintptr_t) wb->data | (uintptr_t) xm) & 15u) == 0;
+    const int gdnf = ((!v_.batch_rec_ || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
+                      (N == 2560 || N == 2048) && ab_aligned && n <= kVerifyMaxT)
+                         ? dec_gdnf_mode()
+                         : 0;
 #if BASALT_CUDA_CC >= 90
     auto rec = [&](const DecRecArgs& ra) {
         if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
