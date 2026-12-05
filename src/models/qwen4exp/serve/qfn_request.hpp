@@ -82,6 +82,7 @@ public:
         basalt::core::decode_gaps().mark(16);
     }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
+        if (ppl != nullptr) return;
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
         if (runtime_.dflash2_on && !from_sfx) {
             runtime_.policy->observe_window(dprob_prev_, T, a, ms);
