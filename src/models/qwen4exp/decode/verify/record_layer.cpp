@@ -96,7 +96,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         pending = false;
     }
-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr) {
+        const size_t xq_row = (size_t) (N / 32) * 36;
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
@@ -106,9 +107,16 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+            a.xq = xq_out != nullptr ? (uint8_t*) xq_out + (size_t) t * xq_row : nullptr;
         }
         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+    };
+    auto hc8_half_ok = [&](int half) {
+        kernels::Hc8View vd, vu, vi;
+        return kernels::hc8_enabled() && (N % 32 == 0) &&
+               kernels::hc8_view(wd[half]->data, vd) && kernels::hc8_view(wu[half]->data, vu) &&
+               (wi[half] == nullptr || kernels::hc8_view(wi[half]->data, vi));
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
@@ -120,7 +128,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         h.mixed = v_.mixed_; h.xn = v_.xn_;
         return h;
     };
-    const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
+    const bool hc8_attn_q8 = !dec_hc && hc8_half_ok(0);
+    const bool read_q8 = (dec_hc && hc_fused_q8_rows_ok()) || hc8_attn_q8;
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && (NE == 512 || NE == 256) && (K == 10 || K == 8);
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
@@ -180,7 +189,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             h.pf[0] = wn[1]->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float);
             hc_fused_read(h, cs);
         } else {
-            gr_read_group(0, pending, v_.inj2_, v_.inj_);
+            gr_read_group(0, pending, v_.inj2_, v_.inj_, read_q8 ? v_.xq_ : nullptr);
         }
     }
     stamp(l, 1);
@@ -245,6 +254,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
     // its three projections (gate and up side by side), and post's combine applies the gate
+    const bool hc8_ffn_q8 = !dec_hc_ffn && hc8_half_ok(1);
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
     {
@@ -272,7 +282,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (next_norm != nullptr) { h.pf[0] = next_norm->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float); }
             hc_fused_read(h, cs);
         } else {
-            gr_read_group(1, true, v_.inj_, v_.inj2_);
+            gr_read_group(1, true, v_.inj_, v_.inj2_,
+                          hc8_ffn_q8 ? (sh_fork ? v_.sh_xq_ : v_.xq_) : nullptr);
         }
     }
     if (sh_fork) {
@@ -405,7 +416,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                                          v_.ev_sh2_);
             else
                 shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
-                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream);
+                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream, hc8_ffn_q8);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;

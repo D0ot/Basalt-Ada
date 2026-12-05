@@ -4,11 +4,13 @@
 //
 //   norm : R' = R + bo_prev * 2 sigmoid(inj_prev / hc) into R_out (when apply),  rs[c] = rsqrt(mean(R'[c]^2) + eps)
 //   down : lo[k] = silu((q_down[k] . xn) / hc),  inject[c] = q_inject[c] . xn,  xn = R' * w_norm * rs (on the fly)
-//   up   : mixed[d] = mean_c xn[c,d] * sigmoid(q_up[c*n_embd + d] . lo)
+//   up   : mixed[d] = mean_c xn[c,d] * sigmoid(q_up[c*n_embd + d] . lo), plus optional inline q8_1 of mixed (32 cols/CTA)
 //
 // Every token's values come from the same operations in the same order whatever the token count.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -27,6 +29,12 @@ constexpr int G8 = 32;
 constexpr int DOWN_ROWS = 2;      // rows per down CTA
 constexpr int DOWN_THREADS = 160;
 constexpr int UP_THREADS = 256;
+constexpr int UP_COLS = 32;       // 8 warps x 4 cols = 32 cols = one full Q8_1 block per token
+
+struct HcQ81 {
+    half2 ds;
+    int8_t qs[32];
+};
 
 struct Hc8Gr {
     const float* R[MT];
@@ -37,6 +45,7 @@ struct Hc8Gr {
     float* rs[MT];
     float* inj_out[MT];
     float* mixed[MT];
+    HcQ81* xq[MT];
     const float* w_norm;
     const int8_t* qd;
     const uint16_t* sd;
@@ -51,11 +60,58 @@ struct Hc8Gr {
 };
 
 __device__ __forceinline__ const float* src_of(const Hc8Gr& p, int t) { return p.apply ? p.R_out[t] : p.R[t]; }
-__device__ __forceinline__ float s8(uint32_t w, int j) { return (float) (int) (int8_t) (w >> (8 * j)); }
 __device__ __forceinline__ float f16f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+
+// Four signed int8 bytes unpacked to exact IEEE-754 floats via byte-perm (0 ULP across [-128, 127]).
+__device__ __forceinline__ float4 i8x4_f(uint32_t q) {
+    const uint32_t u = q ^ 0x80808080u;
+    return make_float4(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650u)) - 8388736.0f,
+                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7651u)) - 8388736.0f,
+                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7652u)) - 8388736.0f,
+                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7653u)) - 8388736.0f);
+}
+
+// Exact PTX match for native_quantize_q8_1 (--use_fast_math: FTZ abs/add/max + approx FTZ div).
+__device__ __forceinline__ float abs_ftz(float a) {
+    float r;
+    asm("abs.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
+    return r;
+}
+__device__ __forceinline__ float add_ftz(float a, float b) {
+    float r;
+    asm("add.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+__device__ __forceinline__ float max_ftz(float a, float b) {
+    float r;
+    asm("max.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+__device__ __forceinline__ float div_approx_ftz(float a, float b) {
+    float r;
+    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+__device__ __forceinline__ void hc8_q8_1_store_native(float xi, HcQ81* __restrict__ y, int ib, int lane) {
+    float amax = abs_ftz(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = max_ftz(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum = add_ftz(sum, __shfl_xor_sync(0xffffffffu, sum, o));
+    }
+    const float d = q8_1_finite(div_approx_ftz(amax, 127.0f));
+    int8_t q = 0;
+    if (amax != 0.0f) {
+        const float v = roundf(div_approx_ftz(xi, d));
+        q = (int8_t) (v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v);
+    }
+    y[ib].qs[lane] = q;
+    if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
+}
 
 // one CTA per (stream, token)
 __device__ void hc8_norm(const Hc8Gr& p, int c, int t) {
+    pdl_wait();
     __shared__ float red[32];
     const int n = p.n;
     const float* r = p.R[t] + (size_t) c * n;
@@ -82,8 +138,10 @@ __device__ void hc8_norm(const Hc8Gr& p, int c, int t) {
 __global__ void hc8_norm_kernel(Hc8Gr p) { hc8_norm(p, blockIdx.x, blockIdx.y); }
 
 // DOWN_ROWS rows of [q_down; q_inject] per CTA; a thread takes whole scale groups
+template <int MAX_T>
 __device__ void hc8_down(const Hc8Gr& p, int blk) {
-    __shared__ float red[DOWN_THREADS / 32][DOWN_ROWS][MT];
+    pdl_wait();
+    __shared__ float red[DOWN_THREADS / 32][DOWN_ROWS][MAX_T];
     const int D = p.n * p.hc, gpr = D / G8, nrows = p.lr + p.ninj;
     const int8_t* q[DOWN_ROWS];
     const uint16_t* s[DOWN_ROWS];
@@ -93,11 +151,11 @@ __device__ void hc8_down(const Hc8Gr& p, int blk) {
         if (k < p.lr) { q[r] = p.qd + (size_t) k * D; s[r] = p.sd + (size_t) k * p.sd_row; }
         else { q[r] = p.qi + (size_t) (k - p.lr) * D; s[r] = p.si + (size_t) (k - p.lr) * p.si_row; }
     }
-    float acc[DOWN_ROWS][MT];
+    float acc[DOWN_ROWS][MAX_T];
 #pragma unroll
     for (int r = 0; r < DOWN_ROWS; ++r)
 #pragma unroll
-        for (int t = 0; t < MT; ++t) acc[r][t] = 0.0f;
+        for (int t = 0; t < MAX_T; ++t) acc[r][t] = 0.0f;
     for (int g = threadIdx.x; g < gpr; g += blockDim.x) {
         const int col0 = g * G8, c = col0 / p.n;
         float wq[DOWN_ROWS][G8];
@@ -116,12 +174,18 @@ __device__ void hc8_down(const Hc8Gr& p, int blk) {
                 const uint4 b = reinterpret_cast<const uint4*>(q[r] + col0)[1];
                 const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
-                for (int i = 0; i < G8; ++i) wq[r][i] = s8(w[i >> 2], i & 3) * wn[i];
+                for (int j = 0; j < G8 / 4; ++j) {
+                    const float4 qf = i8x4_f(w[j]);
+                    wq[r][4 * j + 0] = qf.x * wn[4 * j + 0];
+                    wq[r][4 * j + 1] = qf.y * wn[4 * j + 1];
+                    wq[r][4 * j + 2] = qf.z * wn[4 * j + 2];
+                    wq[r][4 * j + 3] = qf.w * wn[4 * j + 3];
+                }
                 sc[r] = f16f(s[r][g]);
             }
         }
 #pragma unroll
-        for (int t = 0; t < MT; ++t) {
+        for (int t = 0; t < MAX_T; ++t) {
             if (t < p.T) {
                 const float4* x4 = reinterpret_cast<const float4*>(src_of(p, t) + col0);
                 float d[DOWN_ROWS];
@@ -148,7 +212,7 @@ __device__ void hc8_down(const Hc8Gr& p, int blk) {
 #pragma unroll
     for (int r = 0; r < DOWN_ROWS; ++r)
 #pragma unroll
-        for (int t = 0; t < MT; ++t) {
+        for (int t = 0; t < MAX_T; ++t) {
             if (t < p.T) {
                 float v = acc[r][t];
                 for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -156,8 +220,8 @@ __device__ void hc8_down(const Hc8Gr& p, int blk) {
             }
         }
     __syncthreads();
-    if (threadIdx.x < DOWN_ROWS * MT) {
-        const int r = threadIdx.x / MT, t = threadIdx.x % MT, k = blk * DOWN_ROWS + r;
+    if ((int) threadIdx.x < DOWN_ROWS * MAX_T) {
+        const int r = threadIdx.x / MAX_T, t = threadIdx.x % MAX_T, k = blk * DOWN_ROWS + r;
         if (t < p.T && k < nrows) {
             float v = 0.0f;
             for (int w = 0; w < (int) (blockDim.x >> 5); ++w) v += red[w][r][t];
@@ -170,75 +234,102 @@ __device__ void hc8_down(const Hc8Gr& p, int blk) {
         }
     }
 }
-__global__ void __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) { hc8_down(p, blockIdx.x); }
+template <int MAX_T>
+__global__ void __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) { hc8_down<MAX_T>(p, blockIdx.x); }
 
-// one warp per output column d: the hc rows c*n + d, lo staged in shared memory; a lane takes 4-value chunks
+// 32 output columns (one full Q8_1 block per token) per CTA: 4 columns per warp, lo staged once per 32 columns,
+// coalesced 32-lane stores to `mixed` and optional inline native Q8_1 quantization to `xq`.
+template <int MAX_T, int MAX_LR_>
 __device__ void hc8_up(const Hc8Gr& p, int blk) {
-    __shared__ __align__(16) float slo[MT * MAX_LR];
+    pdl_wait();
+    __shared__ __align__(16) float slo[MAX_T * MAX_LR_];
+    __shared__ float smix[MAX_T][UP_COLS + 1];
     const int lr = p.lr;
-    for (int i = threadIdx.x; i < p.T * lr; i += blockDim.x) slo[i] = p.lo[i / lr][i % lr];
+    for (int i = threadIdx.x; i < p.T * lr; i += UP_THREADS) slo[i] = p.lo[i / lr][i % lr];
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int d = blk * (UP_THREADS / 32) + warp;
-    if (d >= p.n) return;
-    const int nch = lr / 4;   // chunks of 4 per row
-    float part[MAX_HC][MT];
+    const int d0 = blk * UP_COLS;
+    const int nch = lr / 4;
 #pragma unroll
-    for (int c = 0; c < MAX_HC; ++c)
+    for (int sub = 0; sub < UP_COLS / (UP_THREADS / 32); ++sub) {
+        const int dd = warp * (UP_COLS / (UP_THREADS / 32)) + sub;
+        const int d = d0 + dd;
+        if (d >= p.n) break;
+        float part[MAX_HC][MAX_T];
 #pragma unroll
-        for (int t = 0; t < MT; ++t) part[c][t] = 0.0f;
+        for (int c = 0; c < MAX_HC; ++c)
 #pragma unroll
-    for (int c = 0; c < MAX_HC; ++c) {
-        if (c < p.hc) {
-            const size_t row = (size_t) c * p.n + d;
-            const uint32_t* qr = reinterpret_cast<const uint32_t*>(p.qu + row * lr);
-            const uint16_t* sr = p.su + row * p.su_row;
+            for (int t = 0; t < MAX_T; ++t) part[c][t] = 0.0f;
 #pragma unroll
-            for (int j = 0; j < MAX_LR / 128; ++j) {
-                const int ch = lane + 32 * j;
-                if (ch < nch) {
-                    const uint32_t w = qr[ch];
-                    const float sc = f16f(sr[ch / (G8 / 4)]);
-                    const float q0 = s8(w, 0), q1 = s8(w, 1), q2 = s8(w, 2), q3 = s8(w, 3);
+        for (int c = 0; c < MAX_HC; ++c) {
+            if (c < p.hc) {
+                const size_t row = (size_t) c * p.n + d;
+                const uint32_t* qr = reinterpret_cast<const uint32_t*>(p.qu + row * lr);
+                const uint16_t* sr = p.su + row * p.su_row;
 #pragma unroll
-                    for (int t = 0; t < MT; ++t) {
-                        if (t < p.T) {
-                            const float4 l = *reinterpret_cast<const float4*>(slo + t * lr + 4 * ch);
-                            float v = q0 * l.x;
-                            v = fmaf(q1, l.y, v);
-                            v = fmaf(q2, l.z, v);
-                            v = fmaf(q3, l.w, v);
-                            part[c][t] = fmaf(sc, v, part[c][t]);
+                for (int j = 0; j < MAX_LR_ / 128; ++j) {
+                    const int ch = lane + 32 * j;
+                    if (ch < nch) {
+                        const float4 qf = i8x4_f(qr[ch]);
+                        const float sc = f16f(sr[ch / (G8 / 4)]);
+#pragma unroll
+                        for (int t = 0; t < MAX_T; ++t) {
+                            if (t < p.T) {
+                                const float4 l = *reinterpret_cast<const float4*>(slo + t * lr + 4 * ch);
+                                float v = qf.x * l.x;
+                                v = fmaf(qf.y, l.y, v);
+                                v = fmaf(qf.z, l.z, v);
+                                v = fmaf(qf.w, l.w, v);
+                                part[c][t] = fmaf(sc, v, part[c][t]);
+                            }
                         }
                     }
                 }
             }
         }
-    }
 #pragma unroll
-    for (int c = 0; c < MAX_HC; ++c)
+        for (int c = 0; c < MAX_HC; ++c)
 #pragma unroll
-        for (int t = 0; t < MT; ++t)
-            if (c < p.hc && t < p.T)
-                for (int o = 16; o > 0; o >>= 1) part[c][t] += __shfl_xor_sync(0xffffffffu, part[c][t], o);
+            for (int t = 0; t < MAX_T; ++t)
+                if (c < p.hc && t < p.T)
+                    for (int o = 16; o > 0; o >>= 1) part[c][t] += __shfl_xor_sync(0xffffffffu, part[c][t], o);
 #pragma unroll
-    for (int t = 0; t < MT; ++t) {
-        if (t < p.T && lane == t) {
-            const float* src = src_of(p, t);
-            float m = 0.0f;
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < p.T && lane == t) {
+                const float* src = src_of(p, t);
+                float m = 0.0f;
 #pragma unroll
-            for (int c = 0; c < MAX_HC; ++c) {
-                if (c < p.hc) {
-                    const size_t i = (size_t) c * p.n + d;
-                    const float xn = src[i] * p.w_norm[i] * p.rs[t][c];
-                    m = fmaf(xn, 1.0f / (1.0f + expf(-part[c][t])), m);
+                for (int c = 0; c < MAX_HC; ++c) {
+                    if (c < p.hc) {
+                        const size_t i = (size_t) c * p.n + d;
+                        const float xn = src[i] * p.w_norm[i] * p.rs[t][c];
+                        m = fmaf(xn, 1.0f / (1.0f + expf(-part[c][t])), m);
+                    }
                 }
+                smix[t][dd] = m / (float) p.hc;
             }
-            p.mixed[t][d] = m / (float) p.hc;
         }
     }
+    __syncthreads();
+    if (warp < p.T) {
+        const float xi = smix[warp][lane];
+        p.mixed[warp][d0 + lane] = xi;
+        if (p.xq[warp] != nullptr) hc8_q8_1_store_native(xi, p.xq[warp], blk, lane);
+    }
 }
-__global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up(p, blockIdx.x); }
+template <int MAX_T, int MAX_LR_>
+__global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<MAX_T, MAX_LR_>(p, blockIdx.x); }
+
+template <int MAX_T>
+void launch_hc8_down_up(const Hc8Gr& p, cudaStream_t st) {
+    const unsigned down_blocks = (unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS);
+    const unsigned up_blocks = (unsigned) (p.n / UP_COLS);
+    launch_pdl(hc8_down_kernel<MAX_T>, dim3(down_blocks), dim3(DOWN_THREADS), 0, st, p);
+    if (p.lr <= 256)
+        launch_pdl(hc8_up_kernel<MAX_T, 256>, dim3(up_blocks), dim3(UP_THREADS), 0, st, p);
+    else
+        launch_pdl(hc8_up_kernel<MAX_T, MAX_LR>, dim3(up_blocks), dim3(UP_THREADS), 0, st, p);
+}
 
 }  // namespace
 
@@ -273,6 +364,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         }
         p.R[t] = x.R; p.R_out[t] = x.R_out; p.bo[t] = x.bo_prev; p.inj_prev[t] = x.inj_prev;
         p.lo[t] = x.lo; p.rs[t] = x.rs; p.inj_out[t] = x.inject_out; p.mixed[t] = x.mixed;
+        p.xq[t] = static_cast<HcQ81*>(x.xq);
     }
     p.w_norm = a[0].w_norm;
     p.qd = vd.q; p.sd = vd.s; p.sd_row = vd.srow;
@@ -281,9 +373,11 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
     p.apply = a[0].apply; p.eps = a[0].eps;
     cudaStream_t st = (cudaStream_t) stream;
-    hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), 256, 0, st>>>(p);
-    hc8_down_kernel<<<(unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS), DOWN_THREADS, 0, st>>>(p);
-    hc8_up_kernel<<<(unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32)), UP_THREADS, 0, st>>>(p);
+    launch_pdl(hc8_norm_kernel, dim3((unsigned) hc, (unsigned) n_tok), dim3(256), 0, st, p);
+    if (n_tok <= 1) launch_hc8_down_up<1>(p, st);
+    else if (n_tok <= 2) launch_hc8_down_up<2>(p, st);
+    else if (n_tok <= 4) launch_hc8_down_up<4>(p, st);
+    else launch_hc8_down_up<MT>(p, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));
