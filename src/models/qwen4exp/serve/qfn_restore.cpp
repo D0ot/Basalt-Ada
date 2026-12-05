@@ -17,6 +17,7 @@ bool QfnRequest::slot_draft_in(int slot) {
 void QfnRequest::drop_stale_reuse() { runtime_.conversations->drop_reuse_unless(runtime_.rsp); }
 bool QfnRequest::release_room() { return runtime_.kv_release(*runtime_.rsp, n + runtime_.kKvGrowCells, runtime_.err); }
 bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
+    if (runtime_.dflash2_on) runtime_.dflash2.invalidate();
     if (!checkpoint_restore(c, *runtime_.rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size()) return false;
     for (size_t i = 0; i < runtime_.stages.size(); ++i) {
         const basalt::core::OnDevice on(runtime_.stages[i]->dev);
@@ -147,6 +148,7 @@ Flow QfnRequest::make_room() {
 }
 
 Flow QfnRequest::restore_image() {
+        if (runtime_.dflash2_on) runtime_.dflash2.invalidate();
         // the draft layer's K/V goes to the main sequence, which then holds it as written
         if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) {
             std::printf("ERR %s\n", runtime_.err.c_str());
@@ -188,6 +190,7 @@ Flow QfnRequest::restore_image() {
             runtime_.checks.clear();
             resume = 0;
             from_live = false;
+            if (runtime_.dflash2_on) runtime_.dflash2.invalidate();
         }
     return Flow::proceed;
 }
@@ -210,6 +213,7 @@ void QfnRequest::retain_image() {
 }
 
 bool QfnRequest::session_reset() {
+        if (runtime_.dflash2_on) runtime_.dflash2.invalidate();
         basalt::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs);
         cudaStreamSynchronize(runtime_.main_stream);
         for (auto& st : runtime_.stages) {

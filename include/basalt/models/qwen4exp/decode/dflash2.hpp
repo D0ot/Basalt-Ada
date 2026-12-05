@@ -67,6 +67,7 @@ public:
                       float temp = 0.0f, uint64_t seed = 0);
     bool draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err);
 
+    void invalidate();
     void reset(int64_t resume_pos = 0);
 
     uint64_t vram_bytes() const { return vram_bytes_; }
@@ -93,7 +94,7 @@ private:
 
     void release();
     void* dev_alloc(size_t bytes, std::string& err);
-    bool commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err);
+    bool commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err, int64_t host_pos_off = 0);
 
     bool loaded_ = false;
     const NativeHead* head_ = nullptr;
@@ -159,6 +160,7 @@ private:
     float* d_h_ = nullptr;
     float* d_attn_scratch_ = nullptr;
     void* d_head_xq_ = nullptr;
+    void* d_vhead_scratch_ = nullptr;
     float* d_logits_ = nullptr;
     float* d_sel_h_ = nullptr;
     float* d_lp_ = nullptr;
@@ -168,9 +170,11 @@ private:
     int32_t* d_out_ids_ = nullptr;
     float* d_out_probs_ = nullptr;
 
-    // Pinned host staging for zero-alloc async H2D/D2H in draft_launch/draft_wait.
+    // Unified resident pinned host I/O slices for both commit_kv_from_acc and async draft_launch/draft_wait.
+    void* host_io_ = nullptr;
+    int32_t* h_commit_pos_ = nullptr;
+    int32_t* h_draft_pos_ = nullptr;
     int32_t* h_tok_ = nullptr;
-    int32_t* h_pos_ = nullptr;
     int32_t* h_out_ids_ = nullptr;
     float* h_out_probs_ = nullptr;
 
@@ -188,6 +192,7 @@ private:
     uint64_t vram_bytes_ = 0;
     uint64_t host_bytes_ = 0;
 
+    bool kv_valid_ = false;
     int64_t kv_pos_ = 0;
     int64_t kv_start_ = 0;
 };
