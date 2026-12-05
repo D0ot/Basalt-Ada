@@ -68,8 +68,17 @@ public:
     }
     bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
     void note_draft_probs(bool from_sfx);
-    void stamp_before_commit() { basalt::core::decode_events().stamp(9); }
-    bool commit(int keep, std::string& e, int phase) { return cv->commit(keep, e, phase); }
+    void stamp_before_commit() {
+        commit1_launched_ = false;
+        basalt::core::decode_events().stamp(9);
+    }
+    bool commit(int keep, std::string& e, int phase) {
+        if (phase == 2) last_keep_ = keep;
+        if (phase == 1 && commit1_launched_) return true;
+        const bool ok = cv->commit(keep, e, phase);
+        if (phase == 1 && ok) commit1_launched_ = true;
+        return ok;
+    }
     void on_token(int32_t tok) { if (runtime_.o.suffix_draft > 0) runtime_.sfx->append(tok); }
     void count_round() { ++runtime_.rounds; }
     template <class After>
@@ -110,6 +119,8 @@ private:
     float dprob_prev_[16]{};
     int wprob_n{};
     bool draft_failed{};
+    bool commit1_launched_{};
+    int last_keep_{1};
     using PfPart = QfnRuntime::PfPart;
     basalt::core::SessionState* rview{};
     int64_t kv_need{};

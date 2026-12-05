@@ -448,8 +448,16 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             for (int i = 0; i < TB; ++i) held.win[(size_t) i] = win_b[(size_t) i];
             std::swap(cv, ov);
         } else if (will_draft && runtime_.dflash2_on) {
+            // 1. Enqueue Verifier's lightweight async commit graph onto cm_ immediately (~5 us host) and chain
+            //    main_stream behind cm_ via GPU event: eliminates GPU idle gap while host enqueues DFlash2 and prevents
+            //    cm_ CTAs from contending with DFlash2's wgemm split-K barriers, keeping 100% of host overlap below.
+            if (!commit(last_keep_, runtime_.err, 1)) {
+                std::printf("ERR %s\n", runtime_.err.c_str());
+                draft_failed = true;
+                return false;
+            }
+            cv->order_stream_after_commit(runtime_.main_stream);
             runtime_.dflash2.note_tokens(outv.data() + e0, a + 1 - e0);
-            // Launch DFlash2 KV commit + 5-layer block draft onto GPU first, then overlap CPU commit/emit/adapt.
             drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
                       runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
                                                     runtime_.main_stream, runtime_.err,
