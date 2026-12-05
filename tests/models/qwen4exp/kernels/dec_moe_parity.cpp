@@ -51,7 +51,8 @@ namespace K = basalt::kernels;
 namespace {
 
 int g_fail = 0;
-constexpr int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;
+int64_t H = 2560, FF = 640, NE = 512, KK = 10;
+constexpr int64_t MT = 8;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -606,6 +607,12 @@ int main(int argc, char** argv) {
         const auto* g = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
         const auto* d = gguf.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");
         if (!g || !d) continue;
+        if (g->shape.size() == 3) {
+            H = (int64_t) g->shape[0];
+            FF = (int64_t) g->shape[1];
+            NE = (int64_t) g->shape[2];
+            KK = NE == 256 ? 8 : 10;
+        }
         fmt[l] = {(int) g->type, (int) d->type};
         bool seen = false;
         for (int a : auto_layers) seen |= fmt[a] == fmt[l];
@@ -1570,9 +1577,12 @@ int main(int argc, char** argv) {
                 std::snprintf(what, sizeof what, "fused VRAM T=%d (%d groups)", T, P.counts[0]);
                 report(what, l, ndiff_rows(a3, b3, rows), rows.size() * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
+                int cc_major = 0;
+                ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc_major");
+                const bool has_tma = cc_major >= 9;
                 for (int kind : {1, 2, 3}) {
                     // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes: wider rows have no such kernel
-                    if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
+                    if (kind == 1 && (!has_tma || L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
                     ck(cudaStreamSynchronize(s0), "vram kind");
@@ -1601,7 +1611,9 @@ int main(int argc, char** argv) {
                 }) - r0;
                 const double uf = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0); }) - r0;
                 // the bulk-copy kernel stages 8 gate/up and 32 down rows: formats with wider rows are not timed (nan)
-                const bool tma_fits = L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
+                int cc_major_b = 0;
+                ck(cudaDeviceGetAttribute(&cc_major_b, cudaDevAttrComputeCapabilityMajor, 0), "cc_major");
+                const bool tma_fits = cc_major_b >= 9 && L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
                 const double ut = !tma_fits ? std::nan("") :
                     time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 1); }) - r0;
                 const double u2 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 2, n); }) - r0;
