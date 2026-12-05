@@ -264,8 +264,9 @@ int run_width(int n_in, int rows, int iters) {
         void *proxy = nullptr, *scratch = nullptr, *escratch = nullptr;
         int *d_id = nullptr, *d_map_i = nullptr;
         float* d_p = nullptr;
-        ck(cudaMalloc(&proxy, k::q5k_proxy_bytes(cap)), "proxy");
-        ck(cudaMemset(proxy, 0, k::q5k_proxy_bytes(cap)), "proxy0");
+        const size_t pbytes = (size_t) ((cap + 31) / 32) * (size_t) (n_in / 64) * 32 * 20;
+        ck(cudaMalloc(&proxy, pbytes), "proxy");
+        ck(cudaMemset(proxy, 0, pbytes), "proxy0");
         ck(cudaMalloc(&scratch, k::q5k_proxy_scratch_bytes(cap)), "pscratch");
         ck(cudaMalloc(&escratch, k::q6k_head_top1_scratch_bytes()), "escratch");
         ck(cudaMemset(escratch, 0, k::q6k_head_top1_scratch_bytes()), "escratch0");
@@ -414,10 +415,11 @@ int run_width(int n_in, int rows, int iters) {
         ck(cudaMalloc(&d_map, map.size() * 4), "map");
         ck(cudaMemcpy(d_map, map.data(), map.size() * 4, cudaMemcpyHostToDevice), "map up");
         ck(cudaMalloc(&wg, (size_t) nsub * rb), "wg");
-        ck(cudaMalloc(&pa, k::q5k_proxy_bytes(cap)), "pa");
-        ck(cudaMalloc(&pb, k::q5k_proxy_bytes(cap)), "pb");
-        ck(cudaMemset(pa, 0, k::q5k_proxy_bytes(cap)), "pa0");
-        ck(cudaMemset(pb, 0, k::q5k_proxy_bytes(cap)), "pb0");
+        const size_t pbytes = (size_t) ((cap + 31) / 32) * (size_t) (n_in / 64) * 32 * 20;
+        ck(cudaMalloc(&pa, pbytes), "pa");
+        ck(cudaMalloc(&pb, pbytes), "pb");
+        ck(cudaMemset(pa, 0, pbytes), "pa0");
+        ck(cudaMemset(pb, 0, pbytes), "pb0");
         ck(cudaMalloc(&scratch, k::q5k_proxy_scratch_bytes(cap)), "scratch");
         ck(cudaMalloc(&xqm, k::native_q8_1_bytes(n_in, MT)), "xqm");
         ck(cudaMalloc(&ya, (size_t) MT * nsub * 4), "ya");
@@ -428,7 +430,7 @@ int run_width(int n_in, int rows, int iters) {
         k::q6k_proxy_pack(wg, 0, nsub, pa, cap, s, nullptr, n_in);
         k::q6k_proxy_pack(w, 0, nsub, pb, cap, s, d_map, n_in);
         ck(cudaStreamSynchronize(s), "pack");
-        std::vector<uint8_t> ha(k::q5k_proxy_bytes(cap)), hb(ha.size());
+        std::vector<uint8_t> ha(pbytes), hb(ha.size());
         ck(cudaMemcpy(ha.data(), pa, ha.size(), cudaMemcpyDeviceToHost), "pa");
         ck(cudaMemcpy(hb.data(), pb, hb.size(), cudaMemcpyDeviceToHost), "pb");
         const bool pack_eq = std::memcmp(ha.data(), hb.data(), ha.size()) == 0;

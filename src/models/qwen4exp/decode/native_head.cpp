@@ -163,6 +163,32 @@ bool NativeHead::run_rows(const float* mixed, int n_rows, void* xq_scratch, floa
     return true;
 }
 
+bool NativeHead::run_rows_approx(const float* mixed, int n_rows, void* xq_scratch, void* vhead_scratch,
+                                 float* logits, void* stream, std::string& err) const {
+    if (!loaded() || !mixed || !logits || !stream || !xq_scratch || n_rows < 1 || n_rows > 8) {
+        err = "native head requires loaded weights, device buffers, scratch, n_rows in 1..8 and an explicit stream";
+        return false;
+    }
+    if (type_ == 14 && vproxy_ != nullptr && vhead_scratch != nullptr &&
+        basalt::kernels::q6k_vhead_supported(n_in_, n_out_, n_rows)) {
+        try {
+            basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
+            basalt::kernels::q6k_vhead(vproxy_, weights_, xq_scratch, logits, n_in_, n_out_, n_rows,
+                                       vhead_scratch, stream);
+        } catch (const std::exception& error) {
+            err = std::string("native head approx launch: ") + error.what();
+            return false;
+        }
+        const cudaError_t status = cudaPeekAtLastError();
+        if (status != cudaSuccess) {
+            err = std::string("native head approx launch: ") + cudaGetErrorString(status);
+            return false;
+        }
+        return true;
+    }
+    return run_rows(mixed, n_rows, xq_scratch, logits, stream, err);
+}
+
 // ================================ THE NATIVE EMBEDDING ================================
 
 namespace {
