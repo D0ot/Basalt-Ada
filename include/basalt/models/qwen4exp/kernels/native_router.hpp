@@ -23,9 +23,9 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
 void route_prior_top10(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
                        unsigned long long* counts, void* stream, int n_expert = 512, int k = 10);
 
-/// Fused BF16 router GEMV + softmax + top-8 for Qwen4-35B-A3B (n_embd=2048, n_expert=256, k=8):
-/// loads each token's x[2048] once into shared memory, computes & writes logits[n_tok, 256], and
-/// selects top-8 ids/weights in the same CTA (saves 40 launches + 40 logit global round-trips per window).
+/// Weight-shared BF16 router GEMV + PDL softmax + top-8 for Qwen4-35B-A3B (n_embd=2048, n_expert=256, k=8):
+/// launches 256 single-wave CTAs across all SMs to read w_bf16 [256, 2048] once via 128-bit loads for 1..8 tokens
+/// (bit-identical per token across window widths), then runs PDL-overlapped L2-resident top-8 selection.
 void fused_router_bf16_256_top8_multi(const float* x, const uint16_t* w_bf16, float* logits,
                                       int32_t* ids, float* weights, int n_tok, void* stream);
 }
