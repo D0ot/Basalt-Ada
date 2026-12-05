@@ -29,10 +29,9 @@ void ck(cudaError_t e, const char* w) {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
-    const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
-    const int n_in = 2560, MT = 8, blk = 210, bpr = n_in / 256;
+int run_width(int n_in, int rows, int iters) {
+    const int MT = 8, blk = 210, bpr = n_in / 256;
+    std::printf("=== q6k_head_parity n_in=%d (bpr=%d) rows=%d ===\n", n_in, bpr, rows);
     const size_t wbytes = (size_t) rows * bpr * blk;
     std::mt19937 rng(5);
     std::vector<uint8_t> hw(wbytes);
@@ -275,7 +274,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < rr; ++i) map[(size_t) i] = (i % 7 == 3 || i >= rr - 300) ? -1 : 5 * i + 1;
         ck(cudaMalloc(&d_map_i, map.size() * 4), "map");
         ck(cudaMemcpy(d_map_i, map.data(), map.size() * 4, cudaMemcpyHostToDevice), "map up");
-        k::q6k_proxy_pack(w2, 0, rr, proxy, cap, s);
+        k::q6k_proxy_pack(w2, 0, rr, proxy, cap, s, nullptr, n_in);
         const int trials = 400;
         int miss = 0;
         double max_p_rel = 0, sum_p_rel = 0;
@@ -300,7 +299,7 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(x1, xh.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice), "x1 up");
             k::native_quantize_q8_1(x1, xq1, n_in, 1, s);
             k::native_mmvq(14, w2, xq1, y0, n_in, rr, 1, s);
-            if (!k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s)) { std::printf("proxy refused\n"); fail = 1; break; }
+            if (!k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s, false, n_in)) { std::printf("proxy refused\n"); fail = 1; break; }
             ck(cudaStreamSynchronize(s), "sync");
             std::vector<float> a((size_t) rr);
             ck(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost), "a");
@@ -336,7 +335,7 @@ int main(int argc, char** argv) {
                 for (int v = 0; v < 3; ++v) {
                     ck(cudaMemsetAsync(flush, it, 512u << 20, s), "flush");
                     cudaEventRecord(e0, s);
-                    if (v == 0) k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
+                    if (v == 0) k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s, false, n_in);
                     else if (v == 1) k::q6k_head_top1(w2, xq1, y1, n_in, rr, d_map_i, d_id, d_p, escratch, s);
                     else {
                         k::native_mmvq(14, w2, xq1, y1, n_in, rr, 1, s);
@@ -371,7 +370,7 @@ int main(int argc, char** argv) {
                 int id0 = 0;
                 float p0 = 0.0f;
                 for (int c = 0; c < 100; ++c) {
-                    k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
+                    k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s, false, n_in);
                     int id;
                     float p;
                     ck(cudaMemcpy(&id, d_id, 4, cudaMemcpyDeviceToHost), "id");
@@ -386,9 +385,9 @@ int main(int argc, char** argv) {
                     known_bad = id0 != map[(size_t) first] || std::fabs((double) p0 * listed - 1.0) > 1e-6;
                 }
             }
-            for (int i = 0; i < 5; ++i) k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
+            for (int i = 0; i < 5; ++i) k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s, false, n_in);
             cudaEventRecord(e0, s);
-            for (int i = 0; i < 100; ++i) k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
+            for (int i = 0; i < 100; ++i) k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s, false, n_in);
             cudaEventRecord(e1, s);
             cudaEventSynchronize(e1);
             cudaEventElapsedTime(&t_warm[kind], e0, e1);
@@ -426,8 +425,8 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&ids, 4 * 4), "ids");
         ck(cudaMalloc(&pr, 4 * 4), "pr");
         k::gather_rows((const uint8_t*) w, (int64_t) rb, d_map, nsub, (uint8_t*) wg, s);
-        k::q6k_proxy_pack(wg, 0, nsub, pa, cap, s);
-        k::q6k_proxy_pack(w, 0, nsub, pb, cap, s, d_map);
+        k::q6k_proxy_pack(wg, 0, nsub, pa, cap, s, nullptr, n_in);
+        k::q6k_proxy_pack(w, 0, nsub, pb, cap, s, d_map, n_in);
         ck(cudaStreamSynchronize(s), "pack");
         std::vector<uint8_t> ha(k::q5k_proxy_bytes(cap)), hb(ha.size());
         ck(cudaMemcpy(ha.data(), pa, ha.size(), cudaMemcpyDeviceToHost), "pa");
@@ -442,8 +441,8 @@ int main(int argc, char** argv) {
             k::native_quantize_q8_1(x, xqm, n_in, MT, s);
             // the two-stage argmax on the copy's base rows
             const int nb = nsub * 2 / 5;
-            k::q6k_proxy_top1(pa, wg, xqm, nb, cap, d_map, ids, pr, scratch, s);
-            k::q6k_proxy_top1(pb, w, xqm, nb, cap, d_map, ids + 1, pr + 1, scratch, s, true);
+            k::q6k_proxy_top1(pa, wg, xqm, nb, cap, d_map, ids, pr, scratch, s, false, n_in);
+            k::q6k_proxy_top1(pb, w, xqm, nb, cap, d_map, ids + 1, pr + 1, scratch, s, true, n_in);
             int hid[2];
             float hp[2];
             ck(cudaMemcpy(hid, ids, 8, cudaMemcpyDeviceToHost), "ids");
@@ -499,6 +498,18 @@ int main(int argc, char** argv) {
         for (void* p : {(void*) d_map, (void*) d_map2, wg, pa, pb, scratch, xqm, (void*) ya, (void*) yb, (void*) ids, (void*) pr})
             cudaFree(p);
     }
+    cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
+    return fail;
+}
+
+int main(int argc, char** argv) {
+    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
+    int fail = 0;
+    fail |= run_width(2048, rows, iters);
+    fail |= run_width(2560, rows, iters);
     std::printf("%s\n", fail ? "q6k_head_parity: FAIL" : "q6k_head_parity: OK (bitwise)");
     return fail;
 }

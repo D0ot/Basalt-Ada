@@ -35,7 +35,7 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
         out = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) tensor->shape[0],
                                                         (int) tensor->shape[1]);
         if (tensor->type == 14 && basalt::kernels::q6k_vhead_supported((int) tensor->shape[0], (int) tensor->shape[1], 1))
-            out += basalt::kernels::q6k_vproxy_bytes((int64_t) tensor->shape[1]);
+            out += basalt::kernels::q6k_vproxy_bytes((int64_t) tensor->shape[1], (int) tensor->shape[0]);
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();
@@ -97,7 +97,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         type_ = (int) tensor->type;
         // the verify head's 2-bit copy (packed by finish(); without it the exact head runs), held now with the rows
         if (type_ == 14 && basalt::kernels::q6k_vhead_supported((int) n_in, (int) n_out, 1)) {
-            if (cudaMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes(n_out)) != cudaSuccess) vproxy_ = nullptr;
+            if (cudaMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes(n_out, (int) n_in)) != cudaSuccess) vproxy_ = nullptr;
             cudaGetLastError();
         }
         return true;
@@ -111,7 +111,7 @@ bool NativeHead::finish(std::string& err) {
     if (!loaded()) return true;
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
     if (type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1)) {
-        basalt::kernels::q80p_pack(weights_, n_out_, nullptr);
+        basalt::kernels::q80p_pack(weights_, n_out_, nullptr, n_in_);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             err = "native head: the bit planes failed";
             return false;
@@ -119,7 +119,7 @@ bool NativeHead::finish(std::string& err) {
         planes_ = true;
     }
     if (vproxy_ != nullptr) {   // packed once from the landed rows
-        basalt::kernels::q6k_vproxy_pack(weights_, n_out_, vproxy_, nullptr);
+        basalt::kernels::q6k_vproxy_pack(weights_, n_out_, vproxy_, nullptr, n_in_);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             cudaFree(vproxy_);
             vproxy_ = nullptr;
@@ -144,6 +144,9 @@ bool NativeHead::run_rows(const float* mixed, int n_rows, void* xq_scratch, floa
         } else if (planes_) {
             basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
             basalt::kernels::q80p_mmvq(weights_, xq_scratch, logits, n_in_, n_out_, n_rows, stream);
+        } else if (type_ == 14 && basalt::kernels::q6k_head_supported(n_in_, n_rows)) {
+            basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
+            basalt::kernels::q6k_head_mmvq(weights_, xq_scratch, logits, n_in_, n_out_, n_rows, stream);
         } else {
             basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
             basalt::kernels::native_mmvq(type_, weights_, xq_scratch, logits, n_in_, n_out_, n_rows, stream);

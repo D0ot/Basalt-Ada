@@ -19,10 +19,10 @@
 namespace basalt::kernels {
 
 bool q80p_supported(int n_in, int ncols);
-/// Rows [0, n) of a Q8_0 head (2720 bytes each) rewritten as planes, in place.
-void q80p_pack(void* rows, int64_t n, void* stream);
+/// Rows [0, n) of a Q8_0 head (2176 bytes for n_in 2048, 2720 for 2560) rewritten as planes, in place.
+void q80p_pack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Planes back to Q8_0 rows, in place.
-void q80p_unpack(void* rows, int64_t n, void* stream);
+void q80p_unpack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Every row exact: y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.

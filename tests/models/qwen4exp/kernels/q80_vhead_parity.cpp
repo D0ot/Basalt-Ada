@@ -38,12 +38,11 @@ namespace {
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
-constexpr int kNin = 2560, kBpr = 80, kBlk = 34, kMaxT = 8;
-constexpr size_t kRb = (size_t) kBpr * kBlk;
+constexpr int kBlk = 34, kMaxT = 8;
 
 // ggml's Q8_0 rounding of one row
-void quantize_row(const float* w, uint8_t* out) {
-    for (int b = 0; b < kBpr; ++b) {
+void quantize_row(const float* w, int bpr, uint8_t* out) {
+    for (int b = 0; b < bpr; ++b) {
         float amax = 0.0f;
         for (int l = 0; l < 32; ++l) amax = std::max(amax, std::fabs(w[b * 32 + l]));
         const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
@@ -52,9 +51,9 @@ void quantize_row(const float* w, uint8_t* out) {
         for (int l = 0; l < 32; ++l) out[(size_t) b * kBlk + 2 + l] = (uint8_t) (int8_t) std::lround(w[b * 32 + l] * id);
     }
 }
-double dot_ref(const uint8_t* row, const uint8_t* xq) {   // dequantized row . dequantized q8_1 column
+double dot_ref(const uint8_t* row, const uint8_t* xq, int bpr) {   // dequantized row . dequantized q8_1 column
     double s = 0.0;
-    for (int b = 0; b < kBpr; ++b) {
+    for (int b = 0; b < bpr; ++b) {
         __half dw, dx;
         std::memcpy(&dw, row + (size_t) b * kBlk, 2);
         std::memcpy(&dx, xq + (size_t) b * 36, 2);
@@ -75,9 +74,10 @@ std::vector<int> top_ids(const float* y, int rows, int n) {
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
-    const int iters = argc > 2 ? std::atoi(argv[2]) : 5;
+static int run_width(int kNin, int rows, int iters) {
+    const int kBpr = kNin / 32;
+    const size_t kRb = (size_t) kBpr * kBlk;
+    std::printf("=== q80_vhead_parity n_in=%d (kb=%d) rows=%d ===\n", kNin, kBpr, rows);
     int fail = 0;
     // ---- the head and the columns
     std::mt19937_64 rng(35);
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
                 const double beta = (20.0 - 0.25 * i) * sw / xn[c];
                 for (int l = 0; l < kNin; ++l) wr[l] += (float) (beta * xs[(size_t) c * kNin + l]);
             }
-            quantize_row(wr.data(), &hw[(size_t) r * kRb]);
+            quantize_row(wr.data(), kBpr, &hw[(size_t) r * kRb]);
         }
     }
     cudaStream_t s;
@@ -136,12 +136,12 @@ int main(int argc, char** argv) {
     ck(cudaMemcpyAsync(hxq.data(), xq, xb, cudaMemcpyDeviceToHost, s), "xq down");
 
     // ---- 1. the planes round trip
-    k::q80p_pack(wp, rows, s);
+    k::q80p_pack(wp, rows, s, kNin);
     {
         void* rt = nullptr;
         ck(cudaMalloc(&rt, hw.size()), "rt");
         ck(cudaMemcpyAsync(rt, wp, hw.size(), cudaMemcpyDeviceToDevice, s), "rt copy");
-        k::q80p_unpack(rt, rows, s);
+        k::q80p_unpack(rt, rows, s, kNin);
         std::vector<uint8_t> back(hw.size());
         ck(cudaMemcpyAsync(back.data(), rt, back.size(), cudaMemcpyDeviceToHost, s), "rt down");
         ck(cudaStreamSynchronize(s), "rt sync");
@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
     // ---- 2. the exact pass
     std::vector<float> one((size_t) kMaxT * rows);   // each column at one column
     for (int c = 0; c < kMaxT; ++c) {
-        k::native_mmvq(8, w8, (const uint8_t*) xq + (size_t) c * 80 * 36, y0, kNin, rows, 1, s);
+        k::native_mmvq(8, w8, (const uint8_t*) xq + (size_t) c * kBpr * 36, y0, kNin, rows, 1, s);
         ck(cudaMemcpyAsync(&one[(size_t) c * rows], y0, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "one");
     }
     ck(cudaStreamSynchronize(s), "one sync");
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < rows; r += 97) sample.push_back(r);
         for (int c = 0; c < kMaxT; ++c)
             for (int r : sample) {
-                const double ref = dot_ref(&hw[(size_t) r * kRb], &hxq[(size_t) c * 80 * 36]);
+                const double ref = dot_ref(&hw[(size_t) r * kRb], &hxq[(size_t) c * kBpr * 36], kBpr);
                 const double e = std::fabs((double) one[(size_t) c * rows + r] - ref);
                 max_abs = std::max(max_abs, e);
                 max_rel = std::max(max_rel, e / std::max(1e-6, std::fabs(ref)));
@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
         ck(cudaMemcpyAsync(kd, &K, sizeof(int), cudaMemcpyHostToDevice, s), "k up");
         std::vector<float> first((size_t) kMaxT * rows);   // each column at one column
         for (int c = 0; c < kMaxT; ++c) {
-            k::q80p_vhead(wp, (const uint8_t*) xq + (size_t) c * 80 * 36, y1, kNin, rows, 1, kd, scratch, s);
+            k::q80p_vhead(wp, (const uint8_t*) xq + (size_t) c * kBpr * 36, y1, kNin, rows, 1, kd, scratch, s);
             ck(cudaMemcpyAsync(&first[(size_t) c * rows], y1, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "first");
         }
         ck(cudaStreamSynchronize(s), "first sync");
@@ -421,7 +421,7 @@ int main(int argc, char** argv) {
     cudaEventCreate(&e1);
     void* flush = nullptr;
     ck(cudaMalloc(&flush, 256u << 20), "flush");
-    const double mb8 = (double) hw.size() / 1e6, mbs = (double) rows * 2080 / 1e6;
+    const double mb8 = (double) hw.size() / 1e6, mbs = (double) rows * (size_t) (26 * kBpr) / 1e6;
     for (int nc = 1; nc <= kMaxT; ++nc) {
         float tot[5] = {0, 0, 0, 0, 0};
         for (int it = 0; it < iters; ++it)
@@ -521,6 +521,19 @@ int main(int argc, char** argv) {
         cudaFreeHost(input);
         cudaFreeHost(list);
     }
+    cudaFree(w8); cudaFree(wp); cudaFree(xq); cudaFree(xf); cudaFree(y0); cudaFree(y1);
+    cudaFree(kd); cudaFree(scratch); cudaFree(flush);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
+    return fail;
+}
+
+int main(int argc, char** argv) {
+    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 5;
+    int fail = 0;
+    fail |= run_width(2048, rows, iters);
+    fail |= run_width(2560, rows, iters);
     std::printf("%s\n", fail ? "q80_vhead_parity: FAIL" : "q80_vhead_parity: OK");
     return fail;
 }

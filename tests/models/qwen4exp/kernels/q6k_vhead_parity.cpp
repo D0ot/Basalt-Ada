@@ -32,11 +32,11 @@ void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
 
-constexpr int kNin = 2560, kBpr = 10, kBlk = 210;
+constexpr int kBlk = 210;
 
 // ggml's Q6_K layout, one row
-void dequant_row(const uint8_t* row, float* out) {
-    for (int b = 0; b < kBpr; ++b) {
+void dequant_row(const uint8_t* row, int bpr, float* out) {
+    for (int b = 0; b < bpr; ++b) {
         const uint8_t* bp = row + (size_t) b * kBlk;
         const uint8_t *ql = bp, *qh = bp + 128;
         const int8_t* sc = (const int8_t*) (bp + 192);
@@ -90,25 +90,25 @@ float fit_group(const float* w, int* q) {
 struct Copy {
     const std::vector<uint32_t>& w;
     const std::vector<__half>& s;
+    int vq;
     int lvl(int64_t row, int g, int l) const {
         const size_t tile = (size_t) (row >> 4);
         const int rr = (int) (row & 15), gg = rr & 7, hi8 = rr >> 3, q = g / 4, kk = g % 4;
         const int half = l / 16, t = (l % 16) / 4, bb = l % 4;
-        const uint32_t word = w[((tile * 20 + q) * 32 + gg * 4 + t) * 4 + kk];
+        const uint32_t word = w[((tile * (size_t) vq + (size_t) q) * 32 + gg * 4 + t) * 4 + kk];
         return (int) ((word >> (8 * bb + 2 * (2 * half + hi8))) & 3u);
     }
     float scale(int64_t row, int g) const {
         const size_t tile = (size_t) (row >> 4);
         const int rr = (int) (row & 15), gg = rr & 7, hi8 = rr >> 3, q = g / 4, kk = g % 4;
-        return __half2float(s[(((tile * 20 + q) * 8 + gg) * 4 + kk) * 2 + hi8]);
+        return __half2float(s[(((tile * (size_t) vq + (size_t) q) * 8 + gg) * 4 + kk) * 2 + hi8]);
     }
 };
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int rows = argc > 1 ? std::atoi(argv[1]) / 16 * 16 : 248320;
-    const int iters = argc > 2 ? std::atoi(argv[2]) : 40;
-    const std::string only = argc > 3 ? argv[3] : "";
+static int run_width(int kNin, int rows, int iters, const std::string& only) {
+    const int kBpr = kNin / 256, kG32 = kBpr * 8, kVq = kBpr * 2;
+    std::printf("=== q6k_vhead_parity n_in=%d (bpr=%d, vq=%d) rows=%d ===\n", kNin, kBpr, kVq, rows);
     const int MT = 8;
     const size_t wbytes = (size_t) rows * kBpr * kBlk;
     std::mt19937 rng(11);
@@ -153,28 +153,28 @@ int main(int argc, char** argv) {
         }
         ck(cudaMemcpy(w, hw.data(), wbytes, cudaMemcpyHostToDevice), "w up2");
     }
-    const size_t pb = k::q6k_vproxy_bytes(rows);
+    const size_t pb = k::q6k_vproxy_bytes(rows, kNin);
     ck(cudaMalloc(&proxy, pb), "proxy");
     ck(cudaMalloc(&scratch, k::q6k_vhead_scratch_bytes()), "scratch");
     ck(cudaMemset(scratch, 0, k::q6k_vhead_scratch_bytes()), "scratch0");
-    k::q6k_vproxy_pack(w, rows, proxy, s);
+    k::q6k_vproxy_pack(w, rows, proxy, s, kNin);
     ck(cudaStreamSynchronize(s), "pack");
     int fail = 0;
 
     // the copy against the CPU fit
-    const size_t lv_words = (size_t) rows / 16 * 20 * 32 * 4;
+    const size_t lv_words = (size_t) rows / 16 * (size_t) kVq * 32 * 4;
     std::vector<uint32_t> hwq(lv_words);
-    std::vector<__half> hsc((size_t) rows / 16 * 20 * 8 * 8);
+    std::vector<__half> hsc((size_t) rows / 16 * (size_t) kVq * 8 * 8);
     ck(cudaMemcpy(hwq.data(), proxy, lv_words * 4, cudaMemcpyDeviceToHost), "copy w");
     ck(cudaMemcpy(hsc.data(), (char*) proxy + lv_words * 4, hsc.size() * 2, cudaMemcpyDeviceToHost), "copy s");
-    const Copy cp{hwq, hsc};
+    const Copy cp{hwq, hsc, kVq};
     {
         std::vector<float> dq(kNin);
         int q[32];
         long lv_bad = 0, sc_bad = 0, n_lv = 0;
         for (int r = 0; r < rows; r += std::max(1, rows / 3000)) {
-            dequant_row(&hw[(size_t) r * kBpr * kBlk], dq.data());
-            for (int g = 0; g < 80; ++g) {
+            dequant_row(&hw[(size_t) r * kBpr * kBlk], kBpr, dq.data());
+            for (int g = 0; g < kG32; ++g) {
                 const float sc = fit_group(&dq[(size_t) g * 32], q);
                 sc_bad += std::fabs(sc - cp.scale(r, g)) > 1e-3f * std::fabs(sc);
                 for (int l = 0; l < 32; ++l) lv_bad += q[l] != cp.lvl(r, g, l);
@@ -201,11 +201,11 @@ int main(int argc, char** argv) {
         ck(cudaStreamSynchronize(s), "quantize");
         // the CPU score of the copy for every row and column
         std::vector<int8_t> hq((size_t) MT * kNin);
-        std::vector<float> hd((size_t) MT * 80);
+        std::vector<float> hd((size_t) MT * kG32);
         {
             std::vector<uint8_t> raw(k::native_q8_1_bytes(kNin, MT));
             ck(cudaMemcpy(raw.data(), xq, raw.size(), cudaMemcpyDeviceToHost), "xq down");
-            for (int b = 0; b < MT * 80; ++b) {
+            for (int b = 0; b < MT * kG32; ++b) {
                 __half dh;
                 std::memcpy(&dh, &raw[(size_t) b * 36], 2);
                 hd[(size_t) b] = __half2float(dh);
@@ -215,22 +215,22 @@ int main(int argc, char** argv) {
         std::vector<float> approx((size_t) MT * rows);
         {
             std::vector<int> lv(kNin);
-            std::vector<float> sc(80);
-            std::vector<long> sq((size_t) MT * 80, 0);
+            std::vector<float> sc(kG32);
+            std::vector<long> sq((size_t) MT * kG32, 0);
             for (int c = 0; c < MT; ++c)
-                for (int i = 0; i < kNin; ++i) sq[(size_t) c * 80 + i / 32] += hq[(size_t) c * kNin + i];
+                for (int i = 0; i < kNin; ++i) sq[(size_t) c * kG32 + i / 32] += hq[(size_t) c * kNin + i];
             for (int r = 0; r < rows; ++r) {
-                for (int g = 0; g < 80; ++g) {
+                for (int g = 0; g < kG32; ++g) {
                     sc[(size_t) g] = cp.scale(r, g);
                     for (int l = 0; l < 32; ++l) lv[(size_t) g * 32 + l] = cp.lvl(r, g, l);
                 }
                 for (int c = 0; c < MT; ++c) {
                     double acc = 0;
                     const int8_t* qc = &hq[(size_t) c * kNin];
-                    for (int g = 0; g < 80; ++g) {
+                    for (int g = 0; g < kG32; ++g) {
                         long p = 0;
                         for (int l = 0; l < 32; ++l) p += (long) lv[(size_t) g * 32 + l] * qc[g * 32 + l];
-                        acc += (double) sc[(size_t) g] * hd[(size_t) c * 80 + g] * ((double) p - 1.5 * (double) sq[(size_t) c * 80 + g]);
+                        acc += (double) sc[(size_t) g] * hd[(size_t) c * kG32 + g] * ((double) p - 1.5 * (double) sq[(size_t) c * kG32 + g]);
                     }
                     approx[(size_t) c * rows + r] = (float) acc;
                 }
@@ -336,6 +336,20 @@ int main(int argc, char** argv) {
     const float flat[MT] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1};
     if (only.empty() || only == "spread") run_set("spread", spread);
     if (only.empty() || only == "flat") run_set("flat", flat);
+    cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1);
+    cudaFree(proxy); cudaFree(scratch); cudaFree(flush); cudaFree(d_cf);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
+    return fail;
+}
+
+int main(int argc, char** argv) {
+    const int rows = argc > 1 ? std::atoi(argv[1]) / 16 * 16 : 248320;
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 40;
+    const std::string only = argc > 3 ? argv[3] : "";
+    int fail = 0;
+    fail |= run_width(2048, rows, iters, only);
+    fail |= run_width(2560, rows, iters, only);
     std::printf("%s\n", fail ? "q6k_vhead_parity: FAIL" : "q6k_vhead_parity: OK");
     return fail;
 }
