@@ -79,6 +79,8 @@ void run_geo(int N, int HC, int LR, bool bench) {
     basalt::core::set_active_geometry(geo);
 
     const int D = N * HC, TM = 8;
+    cudaStream_t st;
+    cudaStreamCreate(&st);
     const size_t xq_row_bytes = K::native_q8_1_bytes(N, 1);
     const float EPS = 1e-6f;
     std::mt19937 rng(N == 2048 ? 19 : 7);
@@ -109,7 +111,7 @@ void run_geo(int N, int HC, int LR, bool bench) {
     const void* ki = K::hc8_adopt(dwi, HC, D);
     K::Hc8View vd, vu, vi;
     expect(kd && ku && ki && K::hc8_view(kd, vd) && K::hc8_view(ku, vu) && K::hc8_view(ki, vi) && vd.owned, "adopt");
-    if (g_fail) return;
+    if (g_fail) { cudaStreamDestroy(st); return; }
     K::hc8_dequant_bf16(vd, 0, LR, dqd, nullptr);
     K::hc8_dequant_bf16(vu, 0, D, dqu, nullptr);
     K::hc8_dequant_bf16(vi, 0, HC, dqi, nullptr);
@@ -169,8 +171,8 @@ void run_geo(int N, int HC, int LR, bool bench) {
             run(1, o[1], all, apply, inject, true);
             run(2, o[2], all, apply, inject, false);
             // Verify inline Q8_1 xq matches native_quantize_q8_1 bit-for-bit on both hc8 and bf16 paths
-            K::native_quantize_q8_1(o[0].mix, o[0].xq_ref, N, TM, nullptr);
-            K::native_quantize_q8_1(o[1].mix, o[1].xq_ref, N, TM, nullptr);
+            K::native_quantize_q8_1(o[0].mix, o[0].xq_ref, N, TM, st);
+            K::native_quantize_q8_1(o[1].mix, o[1].xq_ref, N, TM, st);
             cudaDeviceSynchronize();
             const std::vector<uint8_t> xq0 = get_bytes(o[0].xq, (size_t) TM * xq_row_bytes);
             const std::vector<uint8_t> xq0_ref = get_bytes(o[0].xq_ref, (size_t) TM * xq_row_bytes);
@@ -239,14 +241,13 @@ void run_geo(int N, int HC, int LR, bool bench) {
         cudaFree(wsb); cudaFree(mix); cudaFree(io);
     }
 
-    cudaStream_t st;
-    cudaStreamCreate(&st);
     if (N == 2560) {
         std::string err;
         basalt::prefill::Gemm big, small;
         if (!big.init(st, 32ll << 20, err) || !small.init(st, 1ll << 20, err)) {
             std::printf("FAIL: gemm init: %s\n", err.c_str());
             ++g_fail;
+            cudaStreamDestroy(st);
             return;
         }
         struct Shape { int64_t T, N_out, K_in; const void* key; const uint16_t* w; const char* what; };

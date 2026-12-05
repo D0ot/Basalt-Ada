@@ -844,11 +844,12 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         }
     }
     if (any_xq) {
+        void* const qst = stream != nullptr ? stream : (void*) cudaStreamLegacy;
         if (contig_xq) {
-            native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
+            native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, qst);
         } else {
             for (int t = 0; t < n_tok; ++t)
-                if (a[t].xq != nullptr) native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, stream);
+                if (a[t].xq != nullptr) native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, qst);
         }
     }
 }
@@ -884,7 +885,10 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));
         std::exit(1);
     }
-    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, stream);
+    if (a.xq != nullptr) {
+        void* const qst = stream != nullptr ? stream : (void*) cudaStreamLegacy;
+        native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, qst);
+    }
 }
 
 
