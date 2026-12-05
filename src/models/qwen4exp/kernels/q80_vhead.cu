@@ -305,6 +305,50 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __
     }
 }
 
+// Mapped subset of rows across 1..8 columns (for DFlash2 listed draft-vocab head on bit-plane Q8_0 weights).
+template <int KB, int NC>
+__global__ void __launch_bounds__(WPB * WARP) q80p_rows_mapped_kernel(const uint8_t* __restrict__ w,
+                                                                      const int32_t* __restrict__ rows,
+                                                                      const Q81Block* __restrict__ x,
+                                                                      float* __restrict__ y, int n_rows) {
+    using L = q80p::Layout<KB>;
+    constexpr int kNch = Q80Geom<KB>::kNch;
+    extern __shared__ __align__(16) int4 xe[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row0 = blockIdx.x * WPB + warp, stride = gridDim.x * WPB;
+    pdl_wait();
+    load_xe<KB>(x, NC, xe);
+    __syncthreads();
+    q80p::Quarter cur[kNch] = {};
+    int wid_cur = -1;
+    if (row0 < n_rows) {
+        wid_cur = __ldg(rows + row0);
+        if (wid_cur >= 0) row_load<KB>(w + (size_t) wid_cur * L::kRowBytes, lane, cur);
+    }
+    for (int row = row0; row < n_rows; row += stride) {
+        const int nrow = row + stride;
+        q80p::Quarter nxt[kNch] = {};
+        int wid_nxt = -1;
+        if (nrow < n_rows) {
+            wid_nxt = __ldg(rows + nrow);
+            if (wid_nxt >= 0) row_load<KB>(w + (size_t) wid_nxt * L::kRowBytes, lane, nxt);
+        }
+        float v[NC];
+        if (wid_cur >= 0) {
+            row_dot<KB, NC>(cur, xe, lane, v);
+        } else {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) v[j] = __int_as_float(0xff800000);
+        }
+#pragma unroll
+        for (int j = 0; j < NC; ++j)
+            if (lane == j) y[(size_t) j * n_rows + row] = v[j];
+        wid_cur = wid_nxt;
+#pragma unroll
+        for (int c = 0; c < kNch; ++c) cur[c] = nxt[c];
+    }
+}
+
 // ---- the screen
 
 // Lane L takes blocks L + 32*i (i = 0..kPass-1) of a row: their scales and bits 2..7.
@@ -776,6 +820,55 @@ void q80p_unpack(void* rows, int64_t n, void* stream, int n_in) {
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+}
+
+namespace {
+template <int KB, int NC>
+void launch_rows_mapped(const void* w, const int32_t* rows, const void* x, float* y, int n_rows, cudaStream_t s) {
+    static std::atomic<bool> set[64];
+    static int gmax[64];
+    const int dev = opt_in_device("q80p_rows_mapped");
+    const size_t smem = (size_t) NC * KB * 4 * sizeof(int4);
+    if (!set[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (!set[dev].load(std::memory_order_relaxed)) {
+            int sms = 0, per_sm = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q80p_rows_mapped_kernel<KB, NC>, WPB * WARP, smem);
+            gmax[dev] = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
+            set[dev].store(true, std::memory_order_release);
+        }
+    }
+    const int want = (n_rows + WPB - 1) / WPB;
+    const unsigned grid = (unsigned) std::max(1, std::min(want, gmax[dev]));
+    launch_pdl(q80p_rows_mapped_kernel<KB, NC>, dim3(grid), dim3(WPB * WARP), smem, s,
+               (const uint8_t*) w, rows, (const Q81Block*) x, y, n_rows);
+}
+
+template <int KB>
+void dispatch_rows_mapped_kb(const void* w, const int32_t* rows, const void* x, float* y, int n_rows, int ncols,
+                             cudaStream_t s) {
+    switch (ncols) {
+        case 1: launch_rows_mapped<KB, 1>(w, rows, x, y, n_rows, s); break;
+        case 2: launch_rows_mapped<KB, 2>(w, rows, x, y, n_rows, s); break;
+        case 3: launch_rows_mapped<KB, 3>(w, rows, x, y, n_rows, s); break;
+        case 4: launch_rows_mapped<KB, 4>(w, rows, x, y, n_rows, s); break;
+        case 5: launch_rows_mapped<KB, 5>(w, rows, x, y, n_rows, s); break;
+        case 6: launch_rows_mapped<KB, 6>(w, rows, x, y, n_rows, s); break;
+        case 7: launch_rows_mapped<KB, 7>(w, rows, x, y, n_rows, s); break;
+        default: launch_rows_mapped<KB, 8>(w, rows, x, y, n_rows, s); break;
+    }
+}
+}  // namespace
+
+bool q80p_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                          int n_rows, int ncols, void* stream) {
+    if (!q80p_supported(n_in, ncols) || n_rows <= 0 || !weights || !rows || !x_q8_1 || !y || !stream) return false;
+    const auto s = (cudaStream_t) stream;
+    if (n_in == 2048) dispatch_rows_mapped_kb<64>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+    else dispatch_rows_mapped_kb<80>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+    check("q80p_mmvq_rows_multi");
+    return true;
 }
 
 size_t q80p_vhead_scratch_bytes() { return sizeof(VScratch); }

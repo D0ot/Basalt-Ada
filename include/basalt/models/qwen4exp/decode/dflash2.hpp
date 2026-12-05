@@ -38,6 +38,7 @@ public:
     /// Note prompt tokens into the DFlash2 listed-head context ring (no-op in Whole mode).
     void note_prompt(const int32_t* ids, int64_t n);
     void note_prompt(const int64_t* ids, int64_t n);
+    void note_tokens(const int32_t* ids, int64_t n);
 
     bool loaded() const { return loaded_; }
     int block_size() const { return block_size_; }

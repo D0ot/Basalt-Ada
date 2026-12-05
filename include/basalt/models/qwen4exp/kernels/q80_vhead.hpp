@@ -28,6 +28,10 @@ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int 
 /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.
 void q80p_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                     void* stream);
+/// Multi-column mapped rows (1..8 columns): y[j * n_rows + r] = row rows[r] . column j (exact bits of native_mmvq);
+/// a negative entry in `rows` writes -INFINITY.
+bool q80p_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                          int n_rows, int ncols, void* stream);
 
 /// The two-stage head over 1..8 columns.  `k` (device): the exact list's length, 1..64; 0 runs every row exactly.
 /// `scratch`: q80p_vhead_scratch_bytes(), zeroed once before first use (each call leaves it zeroed).

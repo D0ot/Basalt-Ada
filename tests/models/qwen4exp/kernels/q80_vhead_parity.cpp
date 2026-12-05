@@ -210,6 +210,38 @@ static int run_width(int kNin, int rows, int iters) {
         cudaFree(wq);
     }
 
+    // ---- 2b. multi-column mapped rows (DFlash2 Listed mode on q80p bit planes, with -1 sentinels)
+    {
+        const int nsub = std::min(rows, 4096);
+        std::vector<int32_t> hmap((size_t) nsub);
+        for (int i = 0; i < nsub; ++i) hmap[(size_t) i] = (i % 13 == 5) ? -1 : ((i * 37 + 11) % rows);
+        int32_t* dmap = nullptr;
+        float* ysub = nullptr;
+        ck(cudaMalloc(&dmap, (size_t) nsub * sizeof(int32_t)), "dmap");
+        ck(cudaMalloc(&ysub, (size_t) kMaxT * nsub * sizeof(float)), "ysub");
+        ck(cudaMemcpyAsync(dmap, hmap.data(), (size_t) nsub * sizeof(int32_t), cudaMemcpyHostToDevice, s), "dmap up");
+        std::vector<float> hsub((size_t) kMaxT * nsub);
+        bool all_ok = true;
+        for (int nc = 1; nc <= kMaxT; ++nc) {
+            if (!k::q80p_mmvq_rows_multi(wp, dmap, xq, ysub, kNin, nsub, nc, s)) { all_ok = false; break; }
+            ck(cudaMemcpyAsync(hsub.data(), ysub, (size_t) nc * nsub * sizeof(float), cudaMemcpyDeviceToHost, s), "ysub down");
+            ck(cudaStreamSynchronize(s), "ysub sync");
+            for (int c = 0; c < nc; ++c) {
+                for (int i = 0; i < nsub; ++i) {
+                    const float got = hsub[(size_t) c * nsub + i];
+                    const int wid = hmap[(size_t) i];
+                    const bool ok = (wid < 0) ? (std::isinf(got) && got < 0.0f)
+                                              : same_bits(got, one[(size_t) c * rows + wid]);
+                    if (!ok) { all_ok = false; break; }
+                }
+            }
+        }
+        std::printf("q80p_mmvq_rows_multi nsub %d ncols 1..%d: %s\n", nsub, kMaxT, all_ok ? "bitwise + -inf OK" : "DIFFERS");
+        if (!all_ok) fail = 1;
+        cudaFree(dmap);
+        cudaFree(ysub);
+    }
+
     // ---- 3. the two-stage head
     const int keeps[3] = {1, 20, 64};
     std::vector<double> rescored(4 * (kMaxT + 1), 0.0);

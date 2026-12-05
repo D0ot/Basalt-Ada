@@ -448,6 +448,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             for (int i = 0; i < TB; ++i) held.win[(size_t) i] = win_b[(size_t) i];
             std::swap(cv, ov);
         } else if (will_draft && runtime_.dflash2_on) {
+            runtime_.dflash2.note_tokens(outv.data() + e0, a + 1 - e0);
             // Launch DFlash2 KV commit + 5-layer block draft onto GPU first, then overlap CPU commit/emit/adapt.
             drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
                       runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
