@@ -521,9 +521,14 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     for (int it = blockIdx.x; it < items; it += nwork) {
         const int bx = it % nx, g = it / nx;
         const int row = bx * GU2_ROWS + 2 * warp;   // rows row, row + 1: both gate or both up
-        if (row < 2 * L.n_ff)
-            gu2::pair_gu<TG, TU>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
-                                 s_grid, lane);
+        if (row < 2 * L.n_ff) {
+            if (L.n_embd == 2048)
+                gu2::pair_gu<TG, TU, 64>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
+                                         s_grid, lane);
+            else
+                gu2::pair_gu<TG, TU>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
+                                     s_grid, lane);
+        }
     }
 }
 
@@ -997,7 +1002,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     constexpr bool SG = kStageIqGrid<TG>;
     // gu2: gate/up items of GU2_ROWS rows, two a warp (native_gu2_kernel's rows, the same bits); Q2: Q2_0's too
     constexpr bool K2 = Q2 ? kGu2Q2<TG> : kGu2<TG>;
-    const bool g2 = K2 && gu2 && gu2_usable(L);
+    const bool g2 = K2 && gu2 && (gu2_usable(L) || gu2_usable(L, 64));
     const uint32_t* s_grid;
     if constexpr (K2) s_grid = g2 ? gu2::stage_grid<TG>(sm.grid, tid) : stage_iq_grid<TG, SG>(sm.grid, tid, kDmThreads);
     else s_grid = stage_iq_grid<TG, SG>(sm.grid, tid, kDmThreads);
@@ -1010,9 +1015,14 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
         if constexpr (K2) {
             const int row = rb * GU2_ROWS + 2 * warp;
             if (g2) {
-                if (row < 2 * L.n_ff)
-                    gu2::pair_gu<TG, TU>((const uint8_t*) sm.gptr[g], row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
-                                         gate, up, s_grid, lane);
+                if (row < 2 * L.n_ff) {
+                    if (L.n_embd == 2048)
+                        gu2::pair_gu<TG, TU, 64>((const uint8_t*) sm.gptr[g], row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
+                                                 gate, up, s_grid, lane);
+                    else
+                        gu2::pair_gu<TG, TU>((const uint8_t*) sm.gptr[g], row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
+                                             gate, up, s_grid, lane);
+                }
             } else {
                 dm_gu_item<TG, SG, TU>((const uint8_t*) sm.gptr[g], sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb,
                                        gate, up, s_grid, warp, lane);
@@ -1063,13 +1073,13 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 }
 
 #define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(13) X(14)
+#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(12) X(13) X(14)
 #define DM_PAIRS(X) \
     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
-    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8)
+    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8) X(23, 12) X(12, 12)
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 
