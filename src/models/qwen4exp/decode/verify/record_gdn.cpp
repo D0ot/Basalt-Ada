@@ -64,20 +64,35 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                          kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
     const bool ab_aligned = (((uintptr_t) wa->data | (uintptr_t) wb->data | (uintptr_t) xm) & 15u) == 0;
-    const int gdnf = ((!v_.batch_rec_ || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
+    const bool seg_split_ok = v_.batch_rec_ && v_.seg_gates_ != nullptr && n <= kDecMaxT;
+    const int gdnf = ((!v_.batch_rec_ || seg_split_ok || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
                       (N == 2560 || N == 2048) && ab_aligned && n <= kVerifyMaxT)
                          ? dec_gdnf_mode()
                          : 0;
 #if BASALT_CUDA_CC >= 90
-    auto rec = [&](const DecRecArgs& ra) {
-        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
-        else dec_gdn_rec(ra, n, cs);
+    auto rec = [&](DecRecArgs ra) {
+        if (v_.batch_rec_) {
+            if (v_.seg_gates_ != nullptr && n <= kDecMaxT) {
+                ra.o = v_.y_;
+                dec_gdn_gates(ra, n, v_.seg_gates_, cs);
+                dec_gdn_rec_seg_split(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, n, cs, nullptr, 0, 0, v_.seg_gates_, true);
+            } else {
+                dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
+            }
+        } else {
+            dec_gdn_rec(ra, n, cs);
+        }
     };
 #else
     auto rec = [&](DecRecArgs ra) {
         ra.o = v_.y_;
-        dec_gdn_rec_split(ra, n, cs);
-        dec_gdn_rec_norm(ra, n, cs);
+        if (v_.batch_rec_) {
+            dec_gdn_gates(ra, n, v_.seg_gates_, cs);
+            dec_gdn_rec_seg_split(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, n, cs, nullptr, 0, 0, v_.seg_gates_, true);
+        } else {
+            dec_gdn_rec_split(ra, n, cs);
+            dec_gdn_rec_norm(ra, n, cs);
+        }
     };
 #endif
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
@@ -157,7 +172,12 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         if (gdnf_fork) {
             if (gdnf == 2) gdnf_z_side();
             ra.o = v_.y_;
-            dec_gdn_rec_split(ra, n, cs);
+            if (v_.batch_rec_) {
+                dec_gdn_gates(ra, n, v_.seg_gates_, cs);
+                dec_gdn_rec_seg_split(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, n, cs, nullptr, 0, 0, v_.seg_gates_, false);
+            } else {
+                dec_gdn_rec_split(ra, n, cs);
+            }
             for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
             cudaStreamWaitEvent(cs, v_.ev_join_, 0);
             PdlScope pn(pdl, true);   // the norm follows the join
@@ -167,13 +187,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         } else {
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
             for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
-#if BASALT_CUDA_CC >= 90
-            dec_gdn_rec(ra, n, cs);
-#else
-            ra.o = v_.y_;
-            dec_gdn_rec_split(ra, n, cs);
-            dec_gdn_rec_norm(ra, n, cs);
-#endif
+            rec(ra);
             stamp(cur_step, 6);
             dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
         }

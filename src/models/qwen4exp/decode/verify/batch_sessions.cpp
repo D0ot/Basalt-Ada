@@ -90,7 +90,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     const uint64_t HSb = (uint64_t) NG_HIST * (uint64_t) ple_hc_dim() * sizeof(float);
     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
     const uint64_t b5 = (b4 + (uint64_t) max_t_ * HSb + 255) & ~255ull;
-    if (cudaMalloc(&d, b5 + (uint64_t) std::max<int64_t>(nQ, 1) * S * sizeof(QsaSegSlot)) != cudaSuccess) {
+    const uint64_t b6 = (b5 + (uint64_t) std::max<int64_t>(nQ, 1) * S * sizeof(QsaSegSlot) + 255) & ~255ull;
+    const uint64_t gates_b = (uint64_t) 2 * (uint64_t) max_t_ * (uint64_t) std::max<int64_t>(g_->ssm_v_heads, 1) * sizeof(float);
+    if (cudaMalloc(&d, b6 + gates_b) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
@@ -102,6 +104,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     d_qsegs_ = d_qrows_ + basalt::kernels::kQsaSegMaxRows;
     d_ple_slots_ = (float**) ((uint8_t*) d + b3);
     ple_work_ = (float*) ((uint8_t*) d + b4);
+    seg_gates_ = (float*) ((uint8_t*) d + b6);
     {   // static per-slot pointers: the PLE histories and, per QSA layer, the slots' caches and indexer state
         std::vector<float*> ph((size_t) S);
         for (int64_t i = 0; i < S; ++i) ph[(size_t) i] = slots[(size_t) i]->ple_hist;
