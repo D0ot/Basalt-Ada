@@ -2,6 +2,7 @@
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -451,17 +452,14 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     d_acc_ = (float*) dev_alloc((size_t) max_c * (size_t) hidden_size_ * sizeof(float), err);
     d_x_ = (float*) dev_alloc((size_t) block_size_ * (size_t) hidden_size_ * sizeof(float), err);
     d_xn_ = (float*) dev_alloc((size_t) max_c * (size_t) hidden_size_ * sizeof(float), err);
-    d_bh_ = (float*) dev_alloc((size_t) block_size_ * (size_t) hidden_size_ * sizeof(float), err);
-    d_tmp_ = (float*) dev_alloc((size_t) max_c * (size_t) hidden_size_ * sizeof(float), err);
+    d_tmp_ = (float*) dev_alloc((size_t) block_size_ * (size_t) hidden_size_ * sizeof(float), err);
     d_dyn_ = (float*) dev_alloc((size_t) block_size_ * (size_t) dyn_rows * sizeof(float), err);
     d_q_ = (float*) dev_alloc((size_t) block_size_ * (size_t) aq * sizeof(float), err);
     d_qo_ = (float*) dev_alloc((size_t) block_size_ * (size_t) aq * sizeof(float), err);
     d_k_ = (float*) dev_alloc((size_t) max_c * (size_t) kv * sizeof(float), err);
     d_v_ = (float*) dev_alloc((size_t) max_c * (size_t) kv * sizeof(float), err);
-    d_ao_ = (float*) dev_alloc((size_t) block_size_ * (size_t) aq * sizeof(float), err);
     d_gate_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
     d_up_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
-    d_h_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
     // Decide head scoring mode (#1423): Listed (4.9x faster, ~1.5 MiB) when Q8_0 non-planar head is available.
     // Uses pack's `mtp/draft_vocab` if present, otherwise default BPE base (40,960) + special tail (320) + 1,024 ctx rows.
     head_mode_ = Dflash2Head::Whole;
@@ -549,8 +547,8 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
             return false;
         }
     }
-    if (!d_act_ || !d_acc_ || !d_x_ || !d_xn_ || !d_bh_ || !d_tmp_ || !d_dyn_ || !d_q_ || !d_qo_ ||
-        !d_k_ || !d_v_ || !d_ao_ || !d_gate_ || !d_up_ || !d_h_ || !d_attn_scratch_ || !d_head_xq_ ||
+    if (!d_act_ || !d_acc_ || !d_x_ || !d_xn_ || !d_tmp_ || !d_dyn_ || !d_q_ || !d_qo_ ||
+        !d_k_ || !d_v_ || !d_gate_ || !d_up_ || !d_attn_scratch_ || !d_head_xq_ ||
         !d_logits_ || !d_sel_h_ || !d_lp_ || !d_lp_scratch_ || !d_tok_ || !d_pos_ || !d_out_ids_ || !d_out_probs_ ||
         !d_mask_x_ || !d_pairs_ || !d_c_act_ || !d_c_xn_ || !d_c_k_ || !d_c_v_ || !d_c_pos_) {
         return false;
@@ -667,6 +665,7 @@ bool QfnDflash2::commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, st
     fill_pos3(hp, n, pos0);
     cudaMemcpyAsync(d_c_pos_, hp, (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
+    basalt::kernels::PdlScope pdl(true, true);
     wg::norm_pack(d_acc_, hidden_norm_, eps_, hidden_size_, n, d_c_act_, d_c_xn_, stream);
     const int kv = n_kv_ * head_dim_;
     for (int l = 0; l < n_layers_; ++l) {
@@ -701,6 +700,7 @@ bool QfnDflash2::flush_commit_tail(int upto, cudaStream_t cstream, bool record_e
     const int n = commit_n_;
     const int64_t pos0 = commit_pos0_;
     const int kv = n_kv_ * head_dim_;
+    basalt::kernels::PdlScope pdl(true, true);
     if (commit_next_l_ == 0 && upto > 0) {
         wg::norm_pack(d_acc_, hidden_norm_, eps_, hidden_size_, n, d_c_act_, d_c_xn_, cstream);
     }
@@ -762,6 +762,7 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
     namespace wg = basalt::kernels::wgemm;
     fill_pos3(h_c_pos_, n_accepted, pos0);
     cudaMemcpyAsync(d_c_pos_, h_c_pos_, (size_t) n_accepted * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, commit_stream_);
+    basalt::kernels::PdlScope pdl(true, true);
     const int n_targets = (int) fc_.size();
     for (int j = 0; j < n_targets; ++j) {
         wg::pack(verify_tap_[(size_t) j], hidden_size_, hidden_size_, n_accepted, d_c_act_, commit_stream_);
@@ -833,17 +834,18 @@ bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaS
 
     for (int64_t off = 0; off < total; off += max_c) {
         const int c = (int) std::min<int64_t>(max_c, total - off);
-        for (int j = 0; j < n_targets; ++j) {
-            const uint16_t* src = prefill_tap_[(size_t) j] + (size_t) (base_dst + off) * (size_t) hidden_size_;
-            basalt::kernels::to_f32(src, d_tmp_, (int64_t) c * (int64_t) hidden_size_, stream);
-            wg::pack(d_tmp_, hidden_size_, hidden_size_, c, d_act_, stream);
-            wg::Call call;
-            call.fmt = wg::Format::Q8;
-            call.K = hidden_size_;
-            call.epi = (j == 0) ? wg::Epilogue::Store : wg::Epilogue::Add;
-            call.n = 1;
-            call.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
-            wg::gemm(call, d_act_, c, wg_ws_, stream);
+        {
+            basalt::kernels::PdlScope pdl(true, true);
+            for (int j = 0; j < n_targets; ++j) {
+                const uint16_t* src = prefill_tap_[(size_t) j] + (size_t) (base_dst + off) * (size_t) hidden_size_;
+                wg::Call call;
+                call.fmt = wg::Format::Q8;
+                call.K = hidden_size_;
+                call.epi = (j == 0) ? wg::Epilogue::Store : wg::Epilogue::Add;
+                call.n = 1;
+                call.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
+                wg::gemm(call, src, c, wg_ws_, stream);
+            }
         }
         if (!commit_kv_from_acc(c, ov_a + off, stream, err, base_dst + off)) return false;
     }
@@ -860,6 +862,7 @@ void QfnDflash2::draft_pre_attn(int l, cudaStream_t stream) {
     const int dyn_rows = 2 * 2 * groups;
     const LayerWeights& L = layers_[(size_t) l];
 
+    basalt::kernels::PdlScope pdl(true, true);
     wg::norm_pack(d_x_, L.attn_norm, eps_, H, B, d_act_, d_xn_, stream);
     {
         wg::Call c;
@@ -869,8 +872,7 @@ void QfnDflash2::draft_pre_attn(int l, cudaStream_t stream) {
         c.m[0] = {L.attn_conv, dyn_rows, nullptr, d_dyn_, dyn_rows};
         wg::gemm(c, d_act_, B, wg_ws_, stream);
     }
-    basalt::kernels::dyn_conv2(d_xn_, d_dyn_, dyn_rows, L.attn_conv_base, d_bh_, B, H, conv_group_, stream);
-    wg::pack(d_bh_, H, H, B, d_act_, stream);
+    basalt::kernels::dyn_conv2_bf16(d_xn_, d_dyn_, dyn_rows, L.attn_conv_base, d_act_, B, H, conv_group_, stream);
     {
         wg::Call c;
         c.fmt = wg::Format::Q8;
@@ -893,7 +895,7 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
     const int dyn_rows = 2 * 2 * groups;
     const LayerWeights& L = layers_[(size_t) l];
 
-    wg::pack(d_ao_, AQ, AQ, B, d_act_, stream);
+    basalt::kernels::PdlScope pdl(true, true);
     {
         wg::Call c;
         c.fmt = wg::Format::Q8;
@@ -902,8 +904,7 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
         c.m[0] = {L.attn_output, H, nullptr, d_tmp_, H};
         wg::gemm(c, d_act_, B, wg_ws_, stream);
     }
-    basalt::kernels::dyn_conv2(d_tmp_, d_dyn_ + 2 * groups, dyn_rows, L.attn_conv_base + 2 * H, d_bh_, B, H, conv_group_, stream);
-    basalt::kernels::add_scaled(d_x_, d_bh_, nullptr, (int64_t) B * H, stream);
+    basalt::kernels::dyn_conv2_add(d_tmp_, d_dyn_ + 2 * groups, dyn_rows, L.attn_conv_base + 2 * H, d_x_, B, H, conv_group_, stream);
 
     wg::norm_pack(d_x_, L.ffn_norm, eps_, H, B, d_act_, d_xn_, stream);
     {
@@ -914,8 +915,7 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
         c.m[0] = {L.ffn_conv, dyn_rows, nullptr, d_dyn_, dyn_rows};
         wg::gemm(c, d_act_, B, wg_ws_, stream);
     }
-    basalt::kernels::dyn_conv2(d_xn_, d_dyn_, dyn_rows, L.ffn_conv_base, d_bh_, B, H, conv_group_, stream);
-    wg::pack(d_bh_, H, H, B, d_act_, stream);
+    basalt::kernels::dyn_conv2_bf16(d_xn_, d_dyn_, dyn_rows, L.ffn_conv_base, d_act_, B, H, conv_group_, stream);
     {
         wg::Call c;
         c.fmt = wg::Format::Q8;
@@ -925,8 +925,7 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
         c.m[1] = {L.ffn_up, FF, nullptr, d_up_, FF};
         wg::gemm(c, d_act_, B, wg_ws_, stream);
     }
-    basalt::kernels::swiglu_scaled(d_gate_, d_up_, nullptr, nullptr, d_h_, B, FF, FF, stream);
-    wg::pack(d_h_, FF, FF, B, d_act_, stream);
+    basalt::kernels::swiglu_bf16(d_gate_, d_up_, d_act_, B, FF, FF, stream);
     {
         wg::Call c;
         c.fmt = wg::Format::Q8;
@@ -935,13 +934,13 @@ void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
         c.m[0] = {L.ffn_down, H, nullptr, d_tmp_, H};
         wg::gemm(c, d_act_, B, wg_ws_, stream);
     }
-    basalt::kernels::dyn_conv2(d_tmp_, d_dyn_ + 2 * groups, dyn_rows, L.ffn_conv_base + 2 * H, d_bh_, B, H, conv_group_, stream);
-    basalt::kernels::add_scaled(d_x_, d_bh_, nullptr, (int64_t) B * H, stream);
+    basalt::kernels::dyn_conv2_add(d_tmp_, d_dyn_ + 2 * groups, dyn_rows, L.ffn_conv_base + 2 * H, d_x_, B, H, conv_group_, stream);
 }
 
 void QfnDflash2::draft_head(int n_draft, cudaStream_t stream, bool& head_ok) {
     namespace wg = basalt::kernels::wgemm;
     const int H = hidden_size_;
+    basalt::kernels::PdlScope pdl(true, true);
     wg::norm_pack(d_x_ + H, norm_, eps_, H, n_draft, d_act_, d_xn_, stream);
     if (head_mode_ == Dflash2Head::Listed) {
         basalt::kernels::native_quantize_q8_1(d_xn_, d_head_xq_, H, n_draft, stream);
@@ -1068,9 +1067,12 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
             win = std::max<int64_t>(1, pos - kv_start_ + 1);
             block_win = true;
         }
-        basalt::kernels::gqa_window_attn(d_qo_, dk_[(size_t) l], dv_[(size_t) l], n_head_, n_kv_, head_dim_,
-                                         pos, B, pos + B, win, ring_cap_, d_attn_scratch_, ring_cap_,
-                                         d_ao_, stream, block_win, {}, is_causal_);
+        {
+            basalt::kernels::PdlScope pdl(true, true);
+            basalt::kernels::gqa_window_attn(d_qo_, dk_[(size_t) l], dv_[(size_t) l], n_head_, n_kv_, head_dim_,
+                                             pos, B, pos + B, win, ring_cap_, d_attn_scratch_, ring_cap_,
+                                             nullptr, stream, block_win, {}, is_causal_, (uint16_t*) d_act_);
+        }
     }
     if (forked) {
         commit_pending_ = false;

@@ -467,6 +467,48 @@ int main() {
             cudaFree(dy_3072);
         }
     }
+    {   // DFlash2 fused elementwise tails: swiglu_bf16, dyn_conv2_bf16, dyn_conv2_add bitwise parity
+        const int B = 8, H = 2048, FF = 6144, grp = 16, groups = H / grp, ld_dyn = 4 * groups;
+        auto g = randn((size_t) B * FF), u = randn((size_t) B * FF);
+        float *dg = up(g), *du = up(u), *dh_ref = nullptr;
+        uint16_t *dh_bf_ref = nullptr, *dh_bf = nullptr;
+        cudaMalloc(&dh_ref, (size_t) B * FF * 4);
+        cudaMalloc(&dh_bf_ref, (size_t) B * FF * 2);
+        cudaMalloc(&dh_bf, (size_t) B * FF * 2);
+        basalt::kernels::swiglu_scaled(dg, du, nullptr, nullptr, dh_ref, B, FF, FF, S);
+        basalt::kernels::to_bf16(dh_ref, dh_bf_ref, (int64_t) B * FF, S);
+        basalt::kernels::swiglu_bf16(dg, du, dh_bf, B, FF, FF, S);
+        std::vector<uint16_t> h1(B * FF), h2(B * FF);
+        cudaStreamSynchronize(S);
+        cudaMemcpy(h1.data(), dh_bf_ref, h1.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h2.data(), dh_bf, h2.size() * 2, cudaMemcpyDeviceToHost);
+        const bool sw_ok = std::memcmp(h1.data(), h2.data(), h1.size() * 2) == 0;
+        std::printf("swiglu_bf16           %s\n", sw_ok ? "bitwise" : "FAIL");
+        if (!sw_ok) ++fails;
+        cudaFree(dg); cudaFree(du); cudaFree(dh_ref); cudaFree(dh_bf_ref); cudaFree(dh_bf);
+
+        auto x = randn((size_t) B * H), dyn = randn((size_t) B * ld_dyn, 0.2f), base = randn((size_t) 2 * H, 0.5f), res = randn((size_t) B * H);
+        float *dx = up(x), *ddyn = up(dyn), *dbase = up(base), *dtmp = nullptr, *dr1 = up(res), *dr2 = up(res);
+        uint16_t *dc_ref = nullptr, *dc_bf = nullptr;
+        cudaMalloc(&dtmp, (size_t) B * H * 4);
+        cudaMalloc(&dc_ref, (size_t) B * H * 2);
+        cudaMalloc(&dc_bf, (size_t) B * H * 2);
+        basalt::kernels::dyn_conv2(dx, ddyn, ld_dyn, dbase, dtmp, B, H, grp, S);
+        basalt::kernels::to_bf16(dtmp, dc_ref, (int64_t) B * H, S);
+        basalt::kernels::dyn_conv2_bf16(dx, ddyn, ld_dyn, dbase, dc_bf, B, H, grp, S);
+        basalt::kernels::add_scaled(dr1, dtmp, nullptr, (int64_t) B * H, S);
+        basalt::kernels::dyn_conv2_add(dx, ddyn, ld_dyn, dbase, dr2, B, H, grp, S);
+        std::vector<uint16_t> c1(B * H), c2(B * H);
+        cudaStreamSynchronize(S);
+        cudaMemcpy(c1.data(), dc_ref, c1.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(c2.data(), dc_bf, c2.size() * 2, cudaMemcpyDeviceToHost);
+        auto r1 = down(dr1, (size_t) B * H), r2 = down(dr2, (size_t) B * H);
+        const bool cb_ok = std::memcmp(c1.data(), c2.data(), c1.size() * 2) == 0;
+        const bool ca_ok = std::memcmp(r1.data(), r2.data(), r1.size() * 4) == 0;
+        std::printf("dyn_conv2_bf16/add    %s\n", (cb_ok && ca_ok) ? "bitwise" : "FAIL");
+        if (!(cb_ok && ca_ok)) ++fails;
+        cudaFree(dx); cudaFree(ddyn); cudaFree(dbase); cudaFree(dtmp); cudaFree(dr1); cudaFree(dr2); cudaFree(dc_ref); cudaFree(dc_bf);
+    }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
