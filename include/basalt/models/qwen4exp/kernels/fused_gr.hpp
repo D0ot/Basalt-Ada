@@ -36,7 +36,6 @@ struct FusedGrArgs {
     float* rs = nullptr;               ///< workspace, hc floats
     float* inject_out = nullptr;       ///< hc floats (when w_inject)
     float* mixed = nullptr;            ///< n_embd
-    void* xq = nullptr;                ///< optional native q8_1 output row (n_embd/32 * 36 B), bitwise native_quantize_q8_1(mixed)
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);

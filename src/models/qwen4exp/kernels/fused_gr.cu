@@ -2,7 +2,6 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "smem_opt_in.cuh"
@@ -834,24 +833,6 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         basalt::log::error("basalt", "fused_gr_read_multi: %s", cudaGetErrorString(e));
         std::exit(1);
     }
-    bool any_xq = false, contig_xq = a[0].xq != nullptr && (cur_n % 32 == 0);
-    const size_t xq_row = cur_n % 32 == 0 ? native_q8_1_bytes(cur_n, 1) : 0;
-    for (int t = 0; t < n_tok; ++t) {
-        if (a[t].xq != nullptr) any_xq = true;
-        if (t > 0 && contig_xq) {
-            contig_xq = a[t].mixed == a[0].mixed + (size_t) t * cur_n &&
-                        a[t].xq == (uint8_t*) a[0].xq + (size_t) t * xq_row;
-        }
-    }
-    if (any_xq) {
-        void* const qst = stream != nullptr ? stream : (void*) cudaStreamLegacy;
-        if (contig_xq) {
-            native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, qst);
-        } else {
-            for (int t = 0; t < n_tok; ++t)
-                if (a[t].xq != nullptr) native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, qst);
-        }
-    }
 }
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
@@ -884,10 +865,6 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));
         std::exit(1);
-    }
-    if (a.xq != nullptr) {
-        void* const qst = stream != nullptr ? stream : (void*) cudaStreamLegacy;
-        native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, qst);
     }
 }
 
