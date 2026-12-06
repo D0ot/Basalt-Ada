@@ -792,6 +792,66 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
     return true;
 }
 
+bool QfnDflash2::commit_verify_early(cudaEvent_t after_taps, int n_window, int64_t pos0, std::string& err) {
+    if (!loaded_ || n_window <= 0) return true;
+    if (after_taps == nullptr) {
+        err = "dflash2 commit_verify_early: missing taps event";
+        return false;
+    }
+    if (n_window > max_verify_S_) {
+        err = "dflash2 commit_verify_early: n_window exceeds max_verify_S";
+        return false;
+    }
+    if (commit_pending_ && commit_next_l_ < n_layers_) {
+        if (!flush_commit_tail(n_layers_, commit_stream_, false, err)) return false;
+    }
+    commit_pending_ = false;
+    commit_next_l_ = 0;
+    if (cudaStreamWaitEvent(commit_stream_, after_taps, 0) != cudaSuccess) {
+        err = "dflash2: failed to wait on solo window taps event";
+        return false;
+    }
+
+    namespace wg = basalt::kernels::wgemm;
+    fill_pos3(h_c_pos_, n_window, pos0);
+    cudaMemcpyAsync(d_c_pos_, h_c_pos_, (size_t) n_window * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, commit_stream_);
+    {
+        basalt::kernels::PdlScope pdl(true, true);
+        const int n_targets = (int) fc_.size();
+        for (int j = 0; j < n_targets; ++j) {
+            wg::pack(verify_tap_[(size_t) j], hidden_size_, hidden_size_, n_window, d_c_act_, commit_stream_);
+            wg::Call c;
+            c.fmt = wg::Format::Q8;
+            c.K = hidden_size_;
+            c.epi = (j == 0) ? wg::Epilogue::Store : wg::Epilogue::Add;
+            c.n = 1;
+            c.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
+            wg::gemm(c, d_c_act_, n_window, c_wg_ws_, commit_stream_);
+        }
+    }
+    commit_n_ = n_window;
+    commit_pos0_ = pos0;
+    commit_next_l_ = 0;
+    commit_pending_ = true;
+    if (!flush_commit_tail(n_layers_, commit_stream_, true, err)) return false;
+    const cudaError_t e = cudaPeekAtLastError();
+    if (e != cudaSuccess) {
+        err = std::string("dflash2 commit_verify_early: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+void QfnDflash2::finish_early_commit(int n_accepted, int64_t pos0) {
+    if (!loaded_ || n_accepted <= 0) return;
+    if (!kv_valid_ || pos0 > kv_pos_ || pos0 + n_accepted < kv_start_) {
+        kv_start_ = pos0;
+    }
+    kv_pos_ = pos0 + n_accepted;
+    kv_start_ = std::max(kv_start_, kv_pos_ - sliding_window_);
+    kv_valid_ = true;
+}
+
 bool QfnDflash2::prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T, int64_t p0, int64_t prompt_end,
                                   cudaStream_t stream, std::string& err) {
     if (!loaded_ || slot < 0 || slot >= (int) prefill_tap_.size()) return true;

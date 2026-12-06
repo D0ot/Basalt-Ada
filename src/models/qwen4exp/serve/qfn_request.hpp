@@ -88,7 +88,10 @@ public:
         basalt::core::decode_events().stamp(9);
     }
     bool commit(int keep, std::string& e, int phase) {
-        if (phase == 2) last_keep_ = keep;
+        if (phase == 2) {
+            last_keep_ = keep;
+            if (df_early_) runtime_.dflash2.finish_early_commit(keep, p);
+        }
         if (phase == 1 && commit1_launched_) return true;
         const bool ok = cv->commit(keep, e, phase);
         if (phase == 1 && ok) commit1_launched_ = true;
@@ -141,6 +144,8 @@ private:
     int wprob_n{};
     bool draft_failed{};
     bool commit1_launched_{};
+    bool df_early_{};
+    std::string df_early_err_{};
     int last_keep_{1};
     using PfPart = QfnRuntime::PfPart;
     basalt::core::SessionState* rview{};

@@ -296,11 +296,31 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         // kept lists, which the drafter notes as candidates)
         if (first_window && e0 > 0 && ppl == nullptr && !runtime_.logit_hash && req_temperature <= 0.0f)
             cv->set_head_from(e0);
+        df_early_ = false;
+        df_early_err_.clear();
+        if (runtime_.dflash2_on && runtime_.S_mtp > 1 && !held.on && !try_pair && ppl == nullptr &&
+            cv->df_taps_event() != nullptr && T <= runtime_.dflash2.max_verify_S()) {
+            const int n_win = T;
+            const int64_t pos_win = p;
+            cv->set_taps_hook([this, n_win, pos_win] {
+                df_early_ = runtime_.dflash2.commit_verify_early(cv->df_taps_event(), n_win, pos_win, df_early_err_);
+                if (!df_early_ && df_early_err_.empty()) df_early_err_ = "dflash2: early commit failed";
+            });
+        }
         const bool ran_ok = held.on ? true
             : try_pair ? cv->run_pair(*ov, T, window.data(), p, guess, win_b.data(), TB, runtime_.win_pool_fn, user_c, user_o,
                                       outv.data(), runtime_.err)
                        : cv->run(T, window.data(), p, runtime_.win_pool_fn, user_c, outv.data(), runtime_.err);
-    return ran_ok;
+        cv->set_taps_hook(nullptr);
+        if (!ran_ok || !df_early_err_.empty()) {
+            if (!df_early_err_.empty() && runtime_.err.empty()) runtime_.err = df_early_err_;
+            if (df_early_) {
+                runtime_.dflash2.invalidate();
+                df_early_ = false;
+            }
+            return false;
+        }
+    return true;
 }
 
 inline bool QfnRequest::take_held(int T) {
@@ -461,7 +481,10 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             }
             cv->order_stream_after_commit(runtime_.main_stream);
             runtime_.dflash2.note_tokens(outv.data() + e0, a + 1 - e0);
-            drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
+            const bool committed = df_early_ ? true
+                : runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err);
+            df_early_ = false;
+            drafted = committed &&
                       runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
                                                     runtime_.main_stream, runtime_.err,
                                                     0.0f, req_sp.seed);
@@ -517,6 +540,11 @@ inline void QfnRequest::window_timing(int T, int a, bool from_sfx, Clock::time_p
 }
 
 void QfnRequest::decode_end() {
+    df_early_ = false;
+    if (runtime_.dflash2_on) {
+        std::string ignored;
+        (void) runtime_.dflash2.sync_commit(runtime_.ver.stream(), ignored);
+    }
     if (apply_thr.joinable()) apply_thr.join();
     if (copy_live) runtime_.src.commit_exchanges();   // swaps applied early: the rest of their copies
     copy_live = false;

@@ -106,6 +106,8 @@ bool Verifier::WindowRecorder::run() {
         if (!v_.batch_rec_ && v_.next_ != nullptr && v_.next_->m_flag_ != nullptr) signal_flag(v_.next_->m_flag_ + 12, 1, cs);
         return true;
     }
+    if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
+        cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
     return head();
 }
 

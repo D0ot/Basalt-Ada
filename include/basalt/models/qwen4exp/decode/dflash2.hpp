@@ -44,6 +44,7 @@ public:
     int block_size() const { return block_size_; }
     int max_drafts() const { return std::max(0, block_size_ - 1); }
     int sliding_window() const { return sliding_window_; }
+    int max_verify_S() const { return max_verify_S_; }
     int tap_slot(int layer) const;
 
     /// Device pointer [max_verify_S][hidden_size] written by Verifier on tapped layers.
@@ -51,6 +52,10 @@ public:
 
     /// Commit `n_accepted` tapped rows from verify_tap_ptr(0..4) into DFlash2 KV at [pos0, pos0 + n_accepted).
     bool commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err);
+    /// Start committing all `n_window` tapped rows on `commit_stream_` once `after_taps` fires (beside Verifier::head()),
+    /// before the host knows how many drafts are accepted; `finish_early_commit` later sets kv_pos_ to `pos0 + keep`.
+    bool commit_verify_early(cudaEvent_t after_taps, int n_window, int64_t pos0, std::string& err);
+    void finish_early_commit(int n_accepted, int64_t pos0);
     bool sync_commit(cudaStream_t stream, std::string& err) { return join_commit(stream, err); }
 
     /// Tap BF16 mixed residuals during batched prefill, keeping only [max(0, prompt_end - sliding_window), prompt_end).
