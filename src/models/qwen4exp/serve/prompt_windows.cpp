@@ -45,7 +45,8 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
         if (!runtime_.ver.commit(T, e) ||
             (runtime_.mtp_on && !runtime_.mtp.prefill(runtime_.ver.final_R_all(), nxt.data(), T, q, e))) return false;
         if (runtime_.dflash2_on) {
-            if (!runtime_.dflash2.commit_verify(T, q, runtime_.main_stream, e)) return false;
+            if (!runtime_.dflash2.commit_verify(T, q, runtime_.main_stream, e) ||
+                !runtime_.dflash2.sync_commit(runtime_.main_stream, e)) return false;
             const cudaError_t se = cudaStreamSynchronize(runtime_.main_stream);
             if (se != cudaSuccess) {
                 e = std::string("dflash2 commit_verify sync: ") + cudaGetErrorString(se);

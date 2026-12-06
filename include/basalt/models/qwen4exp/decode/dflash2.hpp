@@ -51,6 +51,7 @@ public:
 
     /// Commit `n_accepted` tapped rows from verify_tap_ptr(0..4) into DFlash2 KV at [pos0, pos0 + n_accepted).
     bool commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err);
+    bool sync_commit(cudaStream_t stream, std::string& err) { return join_commit(stream, err); }
 
     /// Tap BF16 mixed residuals during batched prefill, keeping only [max(0, prompt_end - sliding_window), prompt_end).
     bool prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T, int64_t p0, int64_t prompt_end,
@@ -96,6 +97,13 @@ private:
     void release();
     void* dev_alloc(size_t bytes, std::string& err);
     bool commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err, int64_t host_pos_off = 0);
+    bool flush_commit_tail(int upto, cudaStream_t cstream, bool record_ev, std::string& err);
+    bool join_commit(cudaStream_t stream, std::string& err);
+    void draft_pre_attn(int l, cudaStream_t stream);
+    void draft_post_attn(int l, cudaStream_t stream);
+    void draft_head(int n_draft, cudaStream_t stream, bool& head_ok);
+    void draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStream_t stream, bool& head_ok);
+    void run_draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStream_t stream, bool& head_ok);
 
     bool loaded_ = false;
     const NativeHead* head_ = nullptr;
@@ -170,6 +178,31 @@ private:
     int32_t* d_pos_ = nullptr;
     int32_t* d_out_ids_ = nullptr;
     float* d_out_probs_ = nullptr;
+    float* d_mask_x_ = nullptr;
+    bool mask_x_set_ = false;
+    float* d_pairs_ = nullptr;
+
+    // Dedicated overlapped commit stream & disjoint scratch (#1490).
+    cudaStream_t commit_stream_ = nullptr;
+    cudaEvent_t commit_start_ev_ = nullptr;
+    cudaEvent_t commit_done_ev_ = nullptr;
+    std::vector<cudaEvent_t> commit_ev_;
+    void* d_c_act_ = nullptr;
+    float* d_c_xn_ = nullptr;
+    float* d_c_k_ = nullptr;
+    float* d_c_v_ = nullptr;
+    int32_t* d_c_pos_ = nullptr;
+    int32_t* h_c_pos_ = nullptr;
+    basalt::kernels::wgemm::Workspace c_wg_ws_;
+    bool commit_pending_ = false;
+    int commit_n_ = 0;
+    int64_t commit_pos0_ = 0;
+    int commit_next_l_ = 0;
+
+    // Per-layer CUDA graphs for DFlash2 draft (#1488).
+    std::vector<cudaGraphExec_t> draft_graphs_;
+    bool graphs_on_ = true;
+    int64_t draft_rounds_ = 0;
 
     // Unified resident pinned host I/O slices for both commit_kv_from_acc and async draft_launch/draft_wait.
     void* host_io_ = nullptr;
