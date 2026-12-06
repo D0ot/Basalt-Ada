@@ -65,6 +65,8 @@ public:
     void observe_chances(const float* chance, int t, int accepted);
     /// Reset empirical chance-to-acceptance bins when sampling temperature shifts across requests, keeping learned round costs.
     void reset_chances();
+    /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
+    void observe_cost(int t, double round_ms);
 
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
