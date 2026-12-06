@@ -116,11 +116,40 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
         }
         dd[p] = up(dh[p]);
     }
+    int cc_major = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
     for (int p = 0; p < 2; ++p) {
         DecRecArgs b = a;
         b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq;
-        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
-        else {
+        if (p == 0) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+            const bool use_cluster_seg = false;
+#else
+            const bool use_cluster_seg = cc_major >= 9;
+#endif
+            if (use_cluster_seg) {
+                dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
+            } else {
+                for (size_t k = 0; k < first.size(); ++k) {
+                    const SegRow& r = first[k];
+                    DecRecArgs sb = b;
+                    const size_t vd = (size_t) SS * sb.h_v, r0 = (size_t) r.row0;
+                    sb.state = r.gdn;
+                    sb.qkv += r0 * sb.C; sb.x += r0 * sb.n_embd; sb.z += r0 * vd;
+                    if (!use_dst) {
+                        sb.h += r0 * sb.C;
+                        sb.gate += r0 * sb.h_v; sb.beta += r0 * sb.h_v;
+                    } else {
+                        const SegDst d = dh[0][k];
+                        sb.h = d.h; sb.gate = d.gate; sb.beta = d.beta; sb.qkv_out = d.qkv;
+                    }
+                    sb.y += r0 * vd; sb.y16 += r0 * vd; sb.o = o[0].o + r0 * vd;
+                    sb.yq = static_cast<char*>(sb.yq) + r0 * (vd / 32) * 36;
+                    dec_gdn_rec_split(sb, r.n, S0);
+                    dec_gdn_rec_norm(sb, r.n, S0);
+                }
+            }
+        } else {
             b.o = o[p].o;
             dec_gdn_gates(b, rows, gates, S0);
             dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[1], 0, 0, gates);
@@ -158,10 +187,11 @@ int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
-    const Geo big{5120, 16, 48}, small{2560, 16, 32};
+    const Geo big{5120, 16, 48}, small{2560, 16, 32}, qwen4{2048, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
-    for (const Geo& g : {big, small})
+    for (const Geo& g : {qwen4, small, big})
         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
+    for (const auto& m : mixes) run(qwen4, m, true, GdnGate::Sigmoid, true);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
