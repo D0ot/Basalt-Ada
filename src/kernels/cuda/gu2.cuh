@@ -308,6 +308,7 @@ template<int TY>
 __device__ __forceinline__ const uint32_t* table_grid() {
     if constexpr (TY == 16) return (const uint32_t*) iq2xxs_grid;
     else if constexpr (TY == 17) return (const uint32_t*) iq2xs_grid;
+    else if constexpr (TY == 19) return (const uint32_t*) iq1s_grid_gpu;
     else if constexpr (TY == 22) return (const uint32_t*) iq2s_grid;
     else if constexpr (TY == 18) return (const uint32_t*) iq3xxs_grid;
     else if constexpr (TY == 21) return (const uint32_t*) iq3s_grid;

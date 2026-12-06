@@ -133,12 +133,17 @@ std::vector<uint8_t> nvfp4_blobs(const K::NativeExpertLayout& L, int nx, std::mt
 // first half of the others; IQ3_S / IQ4_XS keep d in the block's first two bytes)
 void kq_fix_scales(uint8_t* p, size_t bytes, int type, std::mt19937& rng) {
     const size_t bs = type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 7 ? 24 : type == 6 ? 22
-                    : type == 16 ? 66 : type == 22 ? 82 : type == 18 ? 98 : type == 21 ? 110 : type == 23 ? 136 : 34;
-    std::uniform_int_distribution<int> ex(2, 5), man(0, 1023);
+                    : type == 19 ? 50 : type == 29 ? 56 : type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82
+                    : type == 18 ? 98 : type == 21 ? 110 : type == 23 ? 136 : 34;
+    std::uniform_int_distribution<int> ex(2, 5), man(0, 1023), nib_e(1, 2);
     for (size_t o = 0; o + bs <= bytes; o += bs) {
         if (type == 14) {   // Q6_K: the fp16 scale ends the block
             const uint16_t h = (uint16_t) ((ex(rng) << 10) | man(rng));
             std::memcpy(p + o + 208, &h, 2);
+            continue;
+        }
+        if (type == 29) {   // IQ1_M: the fp16 scale's sign + top exponent bits sit in the upper nibble of byte 55
+            p[o + 55] = (uint8_t) ((p[o + 55] & 0x0Fu) | ((uint8_t) nib_e(rng) << 4));
             continue;
         }
         for (int j = 0; j < (type == 12 || type == 13 || type == 7 ? 2 : 1); ++j) {
@@ -563,7 +568,8 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n");
+                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n"
+                     "       dec_moe_parity --kq [--bench]\n       dec_moe_parity --gsq [layer,layer,...] [--bench]\n");
         return 2;
     }
     bool bench = false;
@@ -583,8 +589,9 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
-    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
-    const bool synth = nvfp4 || kq;
+    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0,
+               gsq = std::strcmp(argv[1], "--gsq") == 0;
+    const bool synth = nvfp4 || kq || gsq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
     int ndev = 0;
@@ -601,6 +608,22 @@ int main(int argc, char** argv) {
         fmt[9] = {21, 8}; fmt[10] = {23, 8};
         fmt[11] = {22, 7}; fmt[12] = {18, 7}; fmt[13] = {21, 7};
         auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}; stress_n = 0;
+    }
+    if (gsq) {   // Qwen4-35B-A3B GSQ-RCO: 2048 x 512, 256 experts top-8, all 27 (TG, TD) pairs across IQ2_S..IQ3_S
+        H = 2048; FF = 512; NE = 256; KK = 8; stress_n = 0;
+        const std::pair<int, int> gsq_pairs[] = {
+            {16, 16}, {16, 17}, {16, 18}, {16, 19}, {16, 21}, {16, 22},
+            {17, 17}, {17, 18}, {17, 21}, {17, 22},
+            {18, 17}, {18, 18}, {18, 21},
+            {19, 16}, {19, 22},
+            {21, 16}, {21, 17}, {21, 18}, {21, 21}, {21, 22},
+            {22, 18}, {22, 21}, {22, 22},
+            {29, 16}, {29, 17}, {29, 21}, {29, 22},
+        };
+        for (size_t i = 0; i < sizeof(gsq_pairs) / sizeof(gsq_pairs[0]); ++i) {
+            fmt[i] = gsq_pairs[i];
+            auto_layers.push_back((int) i);
+        }
     }
     for (int l = 0; !synth && l < 64; ++l) {
         const basalt::GgufFile& gguf = *gguf_p;
@@ -647,8 +670,8 @@ int main(int argc, char** argv) {
         if (!K::dec_moe_formats_ok(gt, dt, H, FF)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
-        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
-                                                                    : std::vector<uint8_t>((size_t) NX * L.bytes);
+        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : (kq || gsq) ? kq_blobs(L, NX, rng)
+                                                                             : std::vector<uint8_t>((size_t) NX * L.bytes);
         for (int x = 0; !synth && x < NX; ++x) {
             const basalt::GgufFile& gguf = *gguf_p;
             const auto* tg = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
@@ -718,6 +741,15 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "peer math");
             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
+            if (gsq) {
+                ck(cudaMemsetAsync(dv[d].out2, 0xff, (size_t) K::kDmCap * H * 4, s), "memset");
+                K::dec_moe_peer_math_test(L, G.d_ptr, G.d_start, (int) G.ptr.size(), G.d_tok, G.d_dst, dv[d].xq,
+                                          dv[d].scr2, dv[d].out2, s, true);
+                ck(cudaStreamSynchronize(s), "peer math gu2");
+                const auto b_gu2 = down(dv[d].out2, (size_t) K::kDmCap * H);
+                report(d ? "peer math gu2 (device 1)" : "peer math gu2 (device 0)", l, ndiff_rows(a, b_gu2, rows),
+                       rows.size() * H);
+            }
             if (d == 0 && kq && dt == GGML_TYPE_Q5_1 &&
                 (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S)) {
                 const auto xq = down(static_cast<const uint8_t*>(dv[d].xq), (size_t) MT * H / 32 * 36);
@@ -1966,9 +1998,18 @@ int main(int argc, char** argv) {
         for (int d = 0; d < (two ? 2 : 1); ++d) {
             ck(cudaSetDevice(d), "dev");
             ck(cudaDeviceSynchronize(), "sync");
-            cudaFree(dv[d].blob);
+            for (void* p : {(void*) dv[d].blob, (void*) dv[d].x, dv[d].xq, dv[d].scr, dv[d].scr2,
+                            (void*) dv[d].out, (void*) dv[d].out2})
+                cudaFree(p);
         }
         ck(cudaSetDevice(0), "dev0");
+        for (void* p : {(void*) d_res0, (void*) d_res1, (void*) d_plan, d_xq2, (void*) d_ids, (void*) d_w,
+                        (void*) d_sh, (void*) d_bo, (void*) d_bo2, (void*) d_parts, (void*) d_hit,
+                        (void*) d_ctr, d_vscr, (void*) d_vsync})
+            cudaFree(p);
+        for (void* p : {(void*) h_rings, (void*) h_x, (void*) h_xq, (void*) h_words,
+                        (void*) h_cpu, (void*) h_peer, (void*) h_ymiss})
+            cudaFreeHost(p);
     }
     std::printf("dec_moe_parity: %s\n", g_fail ? "FAILED" : "all bitwise equal");
     return g_fail ? 1 : 0;
