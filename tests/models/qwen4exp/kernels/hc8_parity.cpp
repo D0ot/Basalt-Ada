@@ -189,6 +189,53 @@ int main(int argc, char** argv) {
             std::printf("  token count / column independence: %s\n", same ? "bitwise" : "DIFFERS");
             expect(same, "token count / column independence");
         }
+    {   // Qwen4-35B-A3B geometry (N=2048, HC=4, LR=256): bitwise token/column & null-xn independence
+        const int N2 = 2048, D2 = N2 * HC, LR2 = 256;
+        uint16_t *dwd2, *dwu2, *dwi2;
+        cudaMalloc((void**) &dwd2, (size_t) LR2 * D2 * 2);
+        cudaMalloc((void**) &dwu2, (size_t) D2 * LR2 * 2);
+        cudaMalloc((void**) &dwi2, (size_t) HC * D2 * 2);
+        cudaMemcpy(dwd2, wd.data(), (size_t) LR2 * D2 * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwu2, wu.data(), (size_t) D2 * LR2 * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwi2, wi.data(), (size_t) HC * D2 * 2, cudaMemcpyHostToDevice);
+        const void* kd2 = K::hc8_adopt(dwd2, LR2, D2);
+        const void* ku2 = K::hc8_adopt(dwu2, D2, LR2);
+        const void* ki2 = K::hc8_adopt(dwi2, HC, D2);
+        expect(kd2 && ku2 && ki2, "adopt 2048");
+        auto run2048 = [&](Out& out, const std::vector<int>& tok, bool apply, float* xn_buf) {
+            cudaMemcpy(out.R, R.data(), (size_t) TM * D2 * 4, cudaMemcpyHostToDevice);
+            K::FusedGrArgs a[K::kFusedGrMaxT];
+            for (size_t c = 0; c < tok.size(); ++c) {
+                const int t = tok[c];
+                K::FusedGrArgs& x = a[c];
+                x.R = out.R + (size_t) t * D2; x.R_out = out.R + (size_t) t * D2; x.apply = apply;
+                x.bo_prev = dbo + (size_t) t * N2; x.inj_prev = dinj + (size_t) t * HC;
+                x.w_norm = dwn;
+                x.w_down = (const uint16_t*) kd2; x.w_up = (const uint16_t*) ku2; x.w_inject = (const uint16_t*) ki2;
+                x.eps = EPS; x.lo = out.lo + (size_t) t * LR2; x.rs = out.rs + (size_t) t * HC;
+                x.inject_out = out.io + (size_t) t * HC; x.mixed = out.mix + (size_t) t * N2;
+            }
+            expect(K::hc8_gr_read_multi(a, (int) tok.size(), N2, HC, nullptr, xn_buf), "hc8_gr_read_multi 2048");
+            cudaDeviceSynchronize();
+        };
+        run2048(o[0], all, true, o[0].xn);
+        const std::vector<float> ref_mix = get(o[0].mix, (size_t) TM * N2);
+        const std::vector<float> ref_lo = get(o[0].lo, (size_t) TM * LR2);
+        run2048(o[2], {5, 1, 7, 0}, true, o[2].xn);
+        const std::vector<float> sub_mix = get(o[2].mix, (size_t) TM * N2);
+        const std::vector<float> sub_lo = get(o[2].lo, (size_t) TM * LR2);
+        bool ok2 = true;
+        for (int t : {5, 1, 7, 0}) {
+            ok2 = ok2 && std::memcmp(sub_mix.data() + t * N2, ref_mix.data() + t * N2, N2 * 4) == 0;
+            ok2 = ok2 && std::memcmp(sub_lo.data() + t * LR2, ref_lo.data() + t * LR2, LR2 * 4) == 0;
+        }
+        run2048(o[2], {3}, true, nullptr);
+        const std::vector<float> noxn_mix = get(o[2].mix + 3 * N2, N2);
+        ok2 = ok2 && std::memcmp(noxn_mix.data(), ref_mix.data() + 3 * N2, N2 * 4) == 0;
+        std::printf("read 2048x256 token/column & null-xn independence: %s\n", ok2 ? "bitwise" : "DIFFERS");
+        expect(ok2, "2048x256 bitwise independence");
+        cudaFree(dwd2); cudaFree(dwu2); cudaFree(dwi2);
+    }
     {   // gr_read on the copies: the one-token read
         const K::GrShapes gs{N, HC, LR};
         void* wsb = nullptr;
@@ -309,8 +356,40 @@ int main(int argc, char** argv) {
                 }
             const double u8 = time_us([&] { K::fused_gr_read_multi(a[0], T, o[0].xn, st); }, 50, true);
             const double u16 = time_us([&] { K::fused_gr_read_multi(a[1], T, o[1].xn, st); }, 50, true);
-            std::printf("read T %d (cold L2): 8-bit %.1f us (%.0f GB/s of %.1f MB) | bf16 fused_gr %.1f us (%.0f GB/s of %.1f MB)\n",
+            std::printf("read 2560x320 T %d (cold L2): 8-bit %.1f us (%.0f GB/s of %.1f MB) | bf16 fused_gr %.1f us (%.0f GB/s of %.1f MB)\n",
                         T, u8, b8 / u8 / 1e3, b8 / 1e6, u16, b16 / u16 / 1e3, b16 / 1e6);
+        }
+        {
+            const int N2 = 2048, D2 = N2 * HC, LR2 = 256;
+            uint16_t *dwd2, *dwu2, *dwi2;
+            cudaMalloc((void**) &dwd2, (size_t) LR2 * D2 * 2);
+            cudaMalloc((void**) &dwu2, (size_t) D2 * LR2 * 2);
+            cudaMalloc((void**) &dwi2, (size_t) HC * D2 * 2);
+            cudaMemcpy(dwd2, wd.data(), (size_t) LR2 * D2 * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dwu2, wu.data(), (size_t) D2 * LR2 * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dwi2, wi.data(), (size_t) HC * D2 * 2, cudaMemcpyHostToDevice);
+            const void* kd2 = K::hc8_adopt(dwd2, LR2, D2);
+            const void* ku2 = K::hc8_adopt(dwu2, D2, LR2);
+            const void* ki2 = K::hc8_adopt(dwi2, HC, D2);
+            K::Hc8View vd2, vu2, vi2;
+            K::hc8_view(kd2, vd2); K::hc8_view(ku2, vu2); K::hc8_view(ki2, vi2);
+            const double b8_2 = (double) (vd2.bytes + vu2.bytes + vi2.bytes);
+            for (int T : {1, 2, 4, 8}) {
+                K::FusedGrArgs a2[K::kFusedGrMaxT];
+                for (int t = 0; t < T; ++t) {
+                    K::FusedGrArgs& x = a2[t];
+                    x.R = o[0].R + (size_t) t * D2; x.R_out = o[0].R + (size_t) t * D2; x.apply = true;
+                    x.bo_prev = dbo + (size_t) t * N2; x.inj_prev = dinj + (size_t) t * HC; x.w_norm = dwn;
+                    x.w_down = (const uint16_t*) kd2; x.w_up = (const uint16_t*) ku2; x.w_inject = (const uint16_t*) ki2;
+                    x.eps = EPS; x.lo = o[0].lo + (size_t) t * LR2; x.rs = o[0].rs + (size_t) t * HC;
+                    x.inject_out = o[0].io + (size_t) t * HC; x.mixed = o[0].mix + (size_t) t * N2;
+                }
+                const double u8_cold = time_us([&] { K::hc8_gr_read_multi(a2, T, N2, HC, st, o[0].xn); }, 50, true);
+                const double u8_warm = time_us([&] { K::hc8_gr_read_multi(a2, T, N2, HC, st, o[0].xn); }, 50, false);
+                std::printf("read 2048x256 T %d: cold L2 %.2f us (%.0f GB/s of %.2f MB) | warm %.2f us\n",
+                            T, u8_cold, b8_2 / u8_cold / 1e3, b8_2 / 1e6, u8_warm);
+            }
+            cudaFree(dwd2); cudaFree(dwu2); cudaFree(dwi2);
         }
         for (int64_t T : {512, 2048, 8192}) {
             uint16_t* dX;

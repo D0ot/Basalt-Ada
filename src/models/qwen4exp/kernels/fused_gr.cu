@@ -809,7 +809,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     const auto& geo = basalt::core::active_geometry();
     const int cur_n = (int) geo.n_embd;
     const int cur_lr = (int) geo.hc_lr;
-    if (hc8_gr_read_multi(a, n_tok, cur_n, HC, stream)) return;
+    if (hc8_gr_read_multi(a, n_tok, cur_n, HC, stream, xn_scratch)) return;
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
