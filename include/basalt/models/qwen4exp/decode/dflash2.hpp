@@ -202,10 +202,11 @@ private:
     int64_t commit_pos0_ = 0;
     int commit_next_l_ = 0;
 
-    // Per-layer CUDA graphs for DFlash2 draft (#1488).
+    // Per-layer + multi-width head CUDA graphs for DFlash2 draft (#1488).
     std::vector<cudaGraphExec_t> draft_graphs_;
     bool graphs_on_ = true;
     int64_t draft_rounds_ = 0;
+    uint32_t head_warm_mask_ = 0;
 
     // Unified resident pinned host I/O slices for both commit_kv_from_acc and async draft_launch/draft_wait.
     void* host_io_ = nullptr;

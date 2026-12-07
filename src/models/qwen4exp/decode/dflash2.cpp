@@ -79,6 +79,7 @@ void QfnDflash2::release() {
     draft_graphs_.clear();
     graphs_on_ = true;
     draft_rounds_ = 0;
+    head_warm_mask_ = 0;
     commit_pending_ = false;
     commit_n_ = 0;
     commit_pos0_ = 0;
@@ -1101,8 +1102,14 @@ void QfnDflash2::draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStre
 }
 
 void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStream_t stream, bool& head_ok) {
-    if (graphs_on_ && n_draft == block_size_ - 1 && draft_graphs_.size() == (size_t) n_layers_ + 1) {
-        cudaGraphExec_t& g = draft_graphs_[(size_t) k];
+    const int D1 = block_size_ - 1;
+    const bool is_head = (k == n_layers_);
+    const uint32_t wbit = (is_head && n_draft >= 1 && n_draft <= 31) ? (1u << n_draft) : 0u;
+    const bool width_ok = is_head ? (n_draft >= 1 && n_draft <= D1 && (head_warm_mask_ & wbit) != 0u)
+                                  : (n_draft == D1);
+    if (graphs_on_ && D1 > 0 && width_ok && draft_graphs_.size() == (size_t) (n_layers_ + D1)) {
+        const size_t slot = is_head ? (size_t) (n_layers_ + n_draft - 1) : (size_t) k;
+        cudaGraphExec_t& g = draft_graphs_[slot];
         if (!g) {
             cudaGraph_t graph = nullptr;
             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
@@ -1125,6 +1132,7 @@ void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int n_draft, cuda
         graphs_on_ = false;
     }
     draft_part(k, emb, n_draft, stream, head_ok);
+    if (is_head && head_ok && wbit != 0u) head_warm_mask_ |= wbit;
 }
 
 bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
@@ -1165,9 +1173,10 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
     }
 
     const int n_draft = std::min(D1, max_drafts);
-    // Run full-width round 0 ungraphed so every kernel initializes once before CUDA graph capture (#1488).
-    if (draft_graphs_.empty() && draft_rounds_ > 0) draft_graphs_.assign((size_t) n_layers_ + 1, nullptr);
-    if (n_draft == D1) ++draft_rounds_;
+    // Run round 0 ungraphed (plus 1 ungraphed head pass per distinct n_draft via head_warm_mask_) so every kernel
+    // initializes once before CUDA graph capture (#1488).
+    if (draft_graphs_.empty() && draft_rounds_ > 0 && D1 > 0) draft_graphs_.assign((size_t) (n_layers_ + D1), nullptr);
+    if (n_draft > 0) ++draft_rounds_;
 
     bool head_ok = true;
     for (int l = 0; l < n_layers_; ++l) {

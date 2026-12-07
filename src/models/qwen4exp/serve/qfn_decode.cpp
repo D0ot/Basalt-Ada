@@ -19,6 +19,16 @@ FILE* tk_log_file() {
         ? std::fopen((basalt::core::diagnostics().draft_log + ".tk").c_str(), "a") : nullptr;
     return f;
 }
+// BASALT_DF2_DYN_HEAD (default 1): adaptively score 4 vs 7 Listed draft-head columns in low-acceptance thinking
+// regimes (full_ema < 0.15, T <= 3, a <= 1, and low 3rd-draft confidence), keeping 100% lossless target verification;
+// set BASALT_DF2_DYN_HEAD=0 to force full 7-column head scoring on every round for A/B ablation.
+bool df2_dyn_head_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_DF2_DYN_HEAD");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
 }  // namespace
 
 QfnRequest::DecSnap QfnRequest::dec_snap() {
@@ -78,6 +88,7 @@ void QfnRequest::decode_state_begin() {
     if (runtime_.pipe_on) runtime_.mtp.set_max_drafts((pair_req ? basalt::core::kMtpChainMax : runtime_.S_mtp) - 1);
     pair_runs = 0;
     pair_holds = 0;
+    df_drafts_avail_ = runtime_.dflash2_on ? std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()) : 0;
 }
 
 void QfnRequest::decode_stats_begin() {
@@ -118,7 +129,8 @@ inline int QfnRequest::draft_window() {
     int T = 1;
         if (held.on) T = held.T;
         else if (runtime_.dflash2_on) {
-            const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+            const int max_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+            const int n_dr = df_drafts_avail_ > 0 ? std::min(max_dr, df_drafts_avail_) : max_dr;
             T = n_dr > 0 ? std::clamp(runtime_.policy->window(dprob.data(), n_dr), 1, 1 + n_dr) : 1;
         } else
         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
@@ -130,7 +142,8 @@ inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
             const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
             sfx_match = runtime_.sfx->last_match();
             if (runtime_.dflash2_on) {
-                const int n_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+                const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+                const int n_df = df_drafts_avail_ > 0 ? std::min(max_df, df_drafts_avail_) : max_df;
                 const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && dprob[0] < 0.85f;
                 if (k > 0 && (sbuf[0] == drafts[0] || allow_override)) {
                     const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose_window(dprob.data(), n_df, k, sfx_match);
@@ -484,14 +497,27 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             const bool committed = df_early_ ? true
                 : runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err);
             df_early_ = false;
+            const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+            int n_req = max_df;
+            if (df2_dyn_head_enabled() && max_df >= 7 && windows > 1 && e0 == 0 && !from_sfx &&
+                full_ema < 0.15 && T <= 3 && a <= 1 && (wprob_n < 3 || dprob_prev_[2] < 0.35f)) {
+                n_req = 4;
+            }
             drafted = committed &&
-                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
+                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_req,
                                                     runtime_.main_stream, runtime_.err,
                                                     0.0f, req_sp.seed);
             after_launch();
             if (drafted) {
-                drafted = runtime_.dflash2.draft_wait(runtime_.S_mtp - 1, drafts.data(), dprob.data(),
+                drafted = runtime_.dflash2.draft_wait(n_req, drafts.data(), dprob.data(),
                                                       runtime_.main_stream, runtime_.err);
+                if (drafted) {
+                    df_drafts_avail_ = n_req;
+                    for (int i = n_req; i < max_df; ++i) {
+                        drafts[(size_t) i] = 0;
+                        dprob[(size_t) i] = 0.0f;
+                    }
+                }
             }
             if (!drafted) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
