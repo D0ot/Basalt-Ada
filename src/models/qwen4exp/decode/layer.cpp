@@ -83,6 +83,16 @@ constexpr int TPR = 32;
 void project_bf16(const float* x, const uint16_t* weights, float* out, int64_t n_in, int64_t n_out, void* stream) {
     basalt::kernels::bf16_gemv_fp32_mmvf(x, weights, out, n_in, n_out, stream);
 }
+bool is_bf16_proj(const WeightRef& w) {
+    return !w.quantized() && w.kind == WeightKind::Bf16InF32 && w.data != nullptr;
+}
+bool needs_canonical_act(const WeightRef& w) {
+    return !w.native_data && !is_bf16_proj(w);
+}
+bool prep_proj(const WeightRef& w, basalt::kernels::SForm& f, Planes& p, const std::string& name, std::string& err) {
+    if (is_bf16_proj(w)) return true;
+    return sform_of(w, f, name, err) && plane_ptrs(w, name, p, err);
+}
 // The doorbell ring kernel lives in src/kernels/cuda/elementwise.cu; this file is HOST code.
 //
 // WHICH ACTIVATION A QUANTIZED WEIGHT WANTS is a property of the **TENSOR**, not of its role: the same name is
@@ -99,6 +109,14 @@ void project_bf16(const float* x, const uint16_t* weights, float* out, int64_t n
 // picks.  Producing only the one it thinks it needs is how the assumption gets baked in.
 bool gemv_quantized(const WeightRef& w, const Planes& p, const basalt::kernels::SForm& f, const uint8_t* x80, const uint8_t* xq8k,                    float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,                    std::string& err, const float* x_f32 = nullptr, bool x_q8_1_ready = false) {
     using namespace basalt::kernels;
+    if (is_bf16_proj(w)) {
+        if (!x_f32 || !stream || n_in != w.ne0 || n_out != w.ne1) {
+            err = name + ": BF16 projection requires matching FP32 input and stream";
+            return false;
+        }
+        project_bf16(x_f32, (const uint16_t*) w.data, y, n_in, n_out, stream);
+        return true;
+    }
     if (w.native_data) {
         if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
             err = name + ": native projection requires matching FP32 input and session scratch";
@@ -180,13 +198,16 @@ bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = v.get("attn_gate.weight");    const WeightRef* w_out = v.get("ssm_out.weight");    const WeightRef* w_alpha = v.get("ssm_alpha.weight");    const WeightRef* w_beta = v.get("ssm_beta.weight");    const WeightRef* w_conv = v.get("ssm_conv1d.weight");    const WeightRef* w_norm = v.get("ssm_norm.weight");    const WeightRef* w_dt = v.get("ssm_dt.bias");    const WeightRef* w_a = v.get("ssm_a");    const char* missing = !w_qkv ? "attn_qkv.weight" : !w_gate ? "attn_gate.weight"                          : !w_out ? "ssm_out.weight" : !w_alpha ? "ssm_alpha.weight"                          : !w_beta ? "ssm_beta.weight" : !w_conv ? "ssm_conv1d.weight"                          : !w_norm ? "ssm_norm.weight" : !w_dt ? "ssm_dt.bias"                          : !w_a ? "ssm_a" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
 // The conv kernel and the two norms are F32 source types, and the loader copied them verbatim - so their
 // device bytes ARE f32 and can be handed straight to the kernels that want `const float*`.
-const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    basalt::kernels::SForm f_qkv, f_gate, f_out;    if (!sform_of(*w_qkv, f_qkv, v.name("attn_qkv.weight"), err)) return false;    if (!sform_of(*w_gate, f_gate, v.name("attn_gate.weight"), err)) return false;    if (!sform_of(*w_out, f_out, v.name("ssm_out.weight"), err)) return false;    Planes p_qkv, p_gate, p_out;    if (!plane_ptrs(*w_qkv, v.name("attn_qkv.weight"), p_qkv, err)) return false;    if (!plane_ptrs(*w_gate, v.name("attn_gate.weight"), p_gate, err)) return false;    if (!plane_ptrs(*w_out, v.name("ssm_out.weight"), p_out, err)) return false;    using namespace basalt::kernels;
+const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    basalt::kernels::SForm f_qkv, f_gate, f_out;    Planes p_qkv, p_gate, p_out;
+    if (!prep_proj(*w_qkv, f_qkv, p_qkv, v.name("attn_qkv.weight"), err)) return false;
+    if (!prep_proj(*w_gate, f_gate, p_gate, v.name("attn_gate.weight"), err)) return false;
+    if (!prep_proj(*w_out, f_out, p_out, v.name("ssm_out.weight"), err)) return false;    using namespace basalt::kernels;
 // ---- 1. the activation, in EVERY format a weight on this layer might ask for.  BOTH quantized images are
 //         produced, because which one is wanted is a property of the TENSOR and the pack mixes them by
 //         layer - producing only the "right" one is how the per-role assumption gets baked back in.
 st_begin(layer, 8, stream);
     // the canonical activation images only when a canonical projection reads them.
-    if (!w_qkv->native_data || !w_gate->native_data) {
+    if (needs_canonical_act(*w_qkv) || needs_canonical_act(*w_gate)) {
         quantize_q8_K(mixed, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(mixed, b.x_q8_0, g.n_embd, stream);
     }
@@ -255,7 +276,7 @@ try {
 st_end(layer, 14, stream);
 // ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
 st_begin(layer, 15, stream);
-    if (!w_out->native_data) {
+    if (needs_canonical_act(*w_out)) {
         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
     }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
@@ -975,7 +996,7 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
 // ---- 1. the three activation formats, once each
-if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+if (needs_canonical_act(*w_attnk) || needs_canonical_act(*w_attnv) || needs_canonical_act(*w_attnq)) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
@@ -998,7 +1019,11 @@ if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
 // ---- 3. the indexer's RAW key: appended before any norm, pooled later once per block
 project_bf16(x, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, stream);
 // ---- 4. K and V, in Q8_K, then norm and rotate K only
-SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
+SForm f_k, f_v, f_o, f_q;    Planes p_k, p_v, p_o, p_q;
+    if (!prep_proj(*w_attnk, f_k, p_k, v.name("attn_k.weight"), err)) return false;
+    if (!prep_proj(*w_attnv, f_v, p_v, v.name("attn_v.weight"), err)) return false;
+    if (!prep_proj(*w_attno, f_o, p_o, v.name("attn_output.weight"), err)) return false;
+    if (!prep_proj(*w_attnq, f_q, p_q, v.name("attn_q.weight"), err)) return false;
 // k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
 // artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
 // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
@@ -1034,7 +1059,7 @@ if (st.kv_q4) {
 // **`attn_q` IS *NOT* ALWAYS Q2_0.**  It is Q2_0 on two of the twelve QSA layers, Q3_K on six and IQ4_XS on four, so the
 // projection must be chosen by the tensor's own form: an S4 code plane read with a Q8_0 activation would still produce
 // a plausible vector, off by a percent.
-if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
+if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, (w_attnk->native_data != nullptr || w_attnv->native_data != nullptr) && w_attnq->native_data != nullptr)) return false;
 // `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
 // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
 // case A) and needs no kernel.
@@ -1075,8 +1100,8 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
 try {
     native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
-    if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
-    if (w_attno->native_data) {
+    if (needs_canonical_act(*w_attno)) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
+    if (w_attno->native_data || is_bf16_proj(*w_attno)) {
     if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
         g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32)) return false;
 } else {

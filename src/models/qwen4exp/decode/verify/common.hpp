@@ -55,12 +55,20 @@ inline bool native_of(const WeightRef* w, const std::string& name, std::string& 
     return true;
 }
 
+inline bool proj_ok(const WeightRef* w, const std::string& name, std::string& err) {
+    if (w == nullptr) return false;
+    if (w->native_data != nullptr || (w->kind == WeightKind::Bf16InF32 && w->data != nullptr)) return true;
+    err = "verify: " + name + " is neither served natively nor resident BF16";
+    return false;
+}
+
 // The commit graph is two launches, its GDN part from 32 persistent blocks so it trickles beside the draft instead of
 // filling the card
 constexpr int kCommitBlocks = 32;
 extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
+void dense_proj_w(int bit, const WeightRef* w, const float* x_f32, const void* xq, float* y, int n_in, int n_out, int n, void* s);
 double card_bandwidth(int dev);
 
 }  // namespace basalt::core::verify_detail
