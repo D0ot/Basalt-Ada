@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/fused_gr.cu - see include/basalt/models/qwen4exp/kernels/fused_gr.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -809,7 +810,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     const auto& geo = basalt::core::active_geometry();
     const int cur_n = (int) geo.n_embd;
     const int cur_lr = (int) geo.hc_lr;
-    if (hc8_gr_read_multi(a, n_tok, cur_n, HC, stream)) return;
+    if (hc8_gr_read_multi(a, n_tok, cur_n, HC, stream, xn_scratch)) return;
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
@@ -827,6 +828,21 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     } else {
         // v1, or the bitwise-equal v2 / v3 this card's check accepted
         launch_multi(m, fused_gr_variant(), st, stamp_buf, stamp_i0);
+    }
+    if (a[0].xq != nullptr) {
+        const size_t xq_row = (size_t) (cur_n / 32) * 36;
+        bool contig = (cur_n % 32 == 0);
+        for (int t = 1; contig && t < n_tok; ++t) {
+            contig = (a[t].mixed == a[0].mixed + (size_t) t * cur_n) &&
+                     (reinterpret_cast<const uint8_t*>(a[t].xq) == reinterpret_cast<const uint8_t*>(a[0].xq) + (size_t) t * xq_row);
+        }
+        if (contig) {
+            native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
+        } else {
+            for (int t = 0; t < n_tok; ++t) {
+                if (a[t].xq != nullptr) native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, stream);
+            }
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -861,6 +877,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         basalt::log::error("basalt", "fused_gr_read: unsupported geometry (n_embd %d, hc_lr %d)", cur_n, cur_lr);
         std::exit(1);
     }
+    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));
