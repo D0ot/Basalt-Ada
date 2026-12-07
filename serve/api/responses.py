@@ -4,7 +4,8 @@ A request becomes the chat path's template messages and tools; Service.run's eve
 typed SSE events.
   * Stateless: the client resends the whole conversation in `input` (`store: false`).
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
-  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped.
+  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped; `additional_tools` items,
+    the tool declarations Codex replays from a session's history, are skipped.
   * Thinking returns as `reasoning_text` (no summaries) and, on request, as an opaque `encrypted_content` (base64,
     not encrypted); either form sent back is restored into the prompt.
   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
@@ -230,6 +231,8 @@ def input_messages(req: dict) -> list[dict]:
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
+        elif kind == "additional_tools":
+            continue                                # replayed tool declarations; the request's tools are the live set
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
