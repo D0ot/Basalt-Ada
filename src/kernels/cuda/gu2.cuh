@@ -1,4 +1,4 @@
-// src/kernels/cuda/gu2.cuh - DEC_GU2=1: the grouped gate/up rows of the grid formats (IQ1_S, IQ2_XXS, IQ2_XS,
+// src/kernels/cuda/gu2.cuh - DEC_GU2=1: the grouped gate/up rows of the grid formats (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
 // IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2560 or 5120, two rows a warp.  Included by iq_kernels.cu (its
 // Split / Fmt / grid helpers).
 //
@@ -98,6 +98,53 @@ template<> struct Fmt2<19> {   // IQ1_S: 50-byte blocks (d, qs[32], qh[8] as 16-
         }
         d = __fmul_rn(r.dw * r.ls, __low2float(x->ds));
         f = __fmaf_rn(r.delta, (float) sumy, (float) sumi);
+    }
+};
+
+template<> struct Fmt2<29> {   // IQ1_M: 56-byte blocks (qs[32], qh[16], scales[8])
+    static constexpr int kGridWords = 2048;
+    using W = Split<29>::W;
+    __device__ static W load(const uint8_t* row, int k, const uint32_t* grid) {
+        const uint8_t* b = row + (k >> 3) * 56;
+        const int j = k & 7;
+        const uint32_t qs = ldw(b + 4 * j);
+        const uint32_t qh = __ldg((const unsigned short*) (b + 32 + 2 * j));
+        const uint32_t scw0 = ldw(b + 48), scw1 = ldw(b + 52);
+        W r;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int qhl = (int) ((qh >> (4 * p)) & 0x0fu);
+            const uint32_t g = grid[((qs >> (8 * p)) & 0xffu) | ((uint32_t) (qhl & 0x07) << 8)];
+            r.g[2 * p + 0] = (int) (g & 0x0F0F0F0Fu);
+            r.g[2 * p + 1] = (int) ((g >> 4) & 0x0F0F0F0Fu);
+            r.delta[p] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
+        }
+        iq1m_scale_t scale;
+        scale.u16 = (uint16_t) (((scw0 >> 12) & 0x000Fu) | ((scw0 >> 24) & 0x00F0u) |
+                                ((scw1 >> 4) & 0x0F00u) | ((scw1 >> 16) & 0xF000u));
+        r.dw = __half2float(scale.f16);
+        const uint32_t sc16 = ((j < 4 ? scw0 : scw1) >> (16 * ((j >> 1) & 1))) & 0xffffu;
+        const int tmp = (int) (sc16 >> (6 * (j & 1)));
+        r.sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+        r.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+        return r;
+    }
+    __device__ static void apply(const W& r, const block_q8_1* __restrict__ x, float& d, float& f) {
+        int sumi[2] = {0, 0};
+        float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int u0 = get_int_b4(x->qs, l0 + 0);
+            const int u1 = get_int_b4(x->qs, l0 + 1);
+            sumi[l0 / 4] = ggml_cuda_dp4a(r.g[l0 + 0], u0, sumi[l0 / 4]);
+            sumi[l0 / 4] = ggml_cuda_dp4a(r.g[l0 + 1], u1, sumi[l0 / 4]);
+            int sumy = 0;
+            sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
+            sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+            sumf[l0 / 4] += r.delta[l0 / 2] * sumy;
+        }
+        d = r.dw * __low2float(x->ds);
+        f = (sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1;
     }
 };
 
@@ -308,7 +355,7 @@ template<int TY>
 __device__ __forceinline__ const uint32_t* table_grid() {
     if constexpr (TY == 16) return (const uint32_t*) iq2xxs_grid;
     else if constexpr (TY == 17) return (const uint32_t*) iq2xs_grid;
-    else if constexpr (TY == 19) return (const uint32_t*) iq1s_grid_gpu;
+    else if constexpr (TY == 19 || TY == 29) return (const uint32_t*) iq1s_grid_gpu;
     else if constexpr (TY == 22) return (const uint32_t*) iq2s_grid;
     else if constexpr (TY == 18) return (const uint32_t*) iq3xxs_grid;
     else if constexpr (TY == 21) return (const uint32_t*) iq3s_grid;
@@ -420,13 +467,13 @@ __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, in
 
 }  // namespace gu2
 
-template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22 || TG == 23;
+template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22 || TG == 23 || TG == 29;
 // the grid formats and Q2_0 (the grouped launch and the peer kernel's Q2_0 build)
 template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
-// three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
-// IQ3_S's would spill); the 2560-value rows as they were
-template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;
+// three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ1_M's, IQ2_S's
+// and IQ3_S's would spill); the 2560-value rows as they were
+template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 && TG != 29 ? 3 : 1;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>
