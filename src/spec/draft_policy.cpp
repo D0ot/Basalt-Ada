@@ -12,6 +12,9 @@ namespace {
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                     3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
 constexpr double kResidentRow = 0.14;
+constexpr double kBlockResidentRow = 0.08;
+constexpr double kBlockShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.10, 1.20, 1.30, 1.40, 1.50, 1.60, 1.70,
+                                                        1.80, 1.90, 2.00, 2.10, 2.20, 2.30, 2.40, 2.50};
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
 // lately move with the ones taken
@@ -39,15 +42,22 @@ constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter w
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool block_drafter)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
+    const double res_row = block_drafter ? kBlockResidentRow : kResidentRow;
+    const double* spilled = block_drafter ? kBlockShape : kShape;
     shape_[0] = 0.0;
     shape_[1] = 1.0;
     for (int t = 2; t <= kMaxT; ++t) {
-        const double res = 1.0 + kResidentRow * (double) (t - 1);
-        shape_[t] = (1.0 - w) * res + w * kShape[t];
+        const double res = 1.0 + res_row * (double) (t - 1);
+        shape_[t] = (1.0 - w) * res + w * spilled[t];
     }
+}
+
+void DraftPolicy::reset_chances() {
+    c_ok_.fill(0.0);
+    c_n_.fill(0.0);
 }
 
 int DraftPolicy::bucket(int match) {

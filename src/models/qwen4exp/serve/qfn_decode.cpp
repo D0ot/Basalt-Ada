@@ -48,6 +48,12 @@ void QfnRequest::seed_tiers() {
 }
 
 void QfnRequest::decode_state_begin() {
+    if (runtime_.dflash2_on && runtime_.policy.has_value()) {
+        if (runtime_.policy_temp >= 0.0f && std::fabs(req_temperature - runtime_.policy_temp) > 0.15f) {
+            runtime_.policy->reset_chances();
+        }
+        runtime_.policy_temp = req_temperature;
+    }
     drafts = std::vector<int32_t>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0);
     dprob = std::vector<float>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0.0f);
     sbuf = std::vector<int32_t>((size_t) runtime_.S, 0);
@@ -113,7 +119,7 @@ inline int QfnRequest::draft_window() {
         if (held.on) T = held.T;
         else if (runtime_.dflash2_on) {
             const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
-            T = n_dr > 0 ? runtime_.policy->window(dprob.data(), n_dr) : 1;
+            T = n_dr > 0 ? std::clamp(runtime_.policy->window(dprob.data(), n_dr), 1, 1 + n_dr) : 1;
         } else
         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
     return T;
@@ -123,10 +129,15 @@ inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
         if (runtime_.o.suffix_draft > 0 && !first_window && ppl == nullptr && !held.on) {
             const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
             sfx_match = runtime_.sfx->last_match();
-            if (k > 0 && sbuf[0] == drafts[0]) {
-                const basalt::spec::DraftPolicy::Pick pk = runtime_.dflash2_on
-                    ? runtime_.policy->choose_window(dprob.data(), std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()), k, sfx_match)
-                    : runtime_.policy->choose(T, k, sfx_match);
+            if (runtime_.dflash2_on) {
+                const int n_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+                const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && dprob[0] < 0.85f;
+                if (k > 0 && (sbuf[0] == drafts[0] || allow_override)) {
+                    const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose_window(dprob.data(), n_df, k, sfx_match);
+                    if (pk.lookup) { T = pk.t; from_sfx = true; }
+                }
+            } else if (k > 0 && sbuf[0] == drafts[0]) {
+                const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
                 if (pk.lookup) { T = pk.t; from_sfx = true; }
             }
         }
@@ -285,11 +296,31 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         // kept lists, which the drafter notes as candidates)
         if (first_window && e0 > 0 && ppl == nullptr && !runtime_.logit_hash && req_temperature <= 0.0f)
             cv->set_head_from(e0);
+        df_early_ = false;
+        df_early_err_.clear();
+        if (runtime_.dflash2_on && runtime_.S_mtp > 1 && !held.on && !try_pair && ppl == nullptr &&
+            cv->df_taps_event() != nullptr && T <= runtime_.dflash2.max_verify_S()) {
+            const int n_win = T;
+            const int64_t pos_win = p;
+            cv->set_taps_hook([this, n_win, pos_win] {
+                df_early_ = runtime_.dflash2.commit_verify_early(cv->df_taps_event(), n_win, pos_win, df_early_err_);
+                if (!df_early_ && df_early_err_.empty()) df_early_err_ = "dflash2: early commit failed";
+            });
+        }
         const bool ran_ok = held.on ? true
             : try_pair ? cv->run_pair(*ov, T, window.data(), p, guess, win_b.data(), TB, runtime_.win_pool_fn, user_c, user_o,
                                       outv.data(), runtime_.err)
                        : cv->run(T, window.data(), p, runtime_.win_pool_fn, user_c, outv.data(), runtime_.err);
-    return ran_ok;
+        cv->set_taps_hook(nullptr);
+        if (!ran_ok || !df_early_err_.empty()) {
+            if (!df_early_err_.empty() && runtime_.err.empty()) runtime_.err = df_early_err_;
+            if (df_early_) {
+                runtime_.dflash2.invalidate();
+                df_early_ = false;
+            }
+            return false;
+        }
+    return true;
 }
 
 inline bool QfnRequest::take_held(int T) {
@@ -440,11 +471,23 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             for (int i = 0; i < TB; ++i) held.win[(size_t) i] = win_b[(size_t) i];
             std::swap(cv, ov);
         } else if (will_draft && runtime_.dflash2_on) {
-            // Launch DFlash2 KV commit + 5-layer block draft onto GPU first, then overlap CPU commit/emit/adapt.
-            drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
+            // 1. Enqueue Verifier's lightweight async commit graph onto cm_ immediately (~5 us host) and chain
+            //    main_stream behind cm_ via GPU event: eliminates GPU idle gap while host enqueues DFlash2 and prevents
+            //    cm_ CTAs from contending with DFlash2's wgemm split-K barriers, keeping 100% of host overlap below.
+            if (!commit(last_keep_, runtime_.err, 1)) {
+                std::printf("ERR %s\n", runtime_.err.c_str());
+                draft_failed = true;
+                return false;
+            }
+            cv->order_stream_after_commit(runtime_.main_stream);
+            runtime_.dflash2.note_tokens(outv.data() + e0, a + 1 - e0);
+            const bool committed = df_early_ ? true
+                : runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err);
+            df_early_ = false;
+            drafted = committed &&
                       runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
                                                     runtime_.main_stream, runtime_.err,
-                                                    req_temperature, req_sp.seed);
+                                                    0.0f, req_sp.seed);
             after_launch();
             if (drafted) {
                 drafted = runtime_.dflash2.draft_wait(runtime_.S_mtp - 1, drafts.data(), dprob.data(),
@@ -497,6 +540,11 @@ inline void QfnRequest::window_timing(int T, int a, bool from_sfx, Clock::time_p
 }
 
 void QfnRequest::decode_end() {
+    df_early_ = false;
+    if (runtime_.dflash2_on) {
+        std::string ignored;
+        (void) runtime_.dflash2.sync_commit(runtime_.ver.stream(), ignored);
+    }
     if (apply_thr.joinable()) apply_thr.join();
     if (copy_live) runtime_.src.commit_exchanges();   // swaps applied early: the rest of their copies
     copy_live = false;

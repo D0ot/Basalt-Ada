@@ -38,7 +38,8 @@ public:
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
     /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
-    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0);
+    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0,
+                         bool block_drafter = false);
 
     struct Pick {
         bool lookup = false;
@@ -62,6 +63,8 @@ public:
     void observe_window(const float* chance, int t, int accepted, double round_ms);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
     void observe_chances(const float* chance, int t, int accepted);
+    /// Reset empirical chance-to-acceptance bins when sampling temperature shifts across requests, keeping learned round costs.
+    void reset_chances();
     /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
     void observe_cost(int t, double round_ms);
 

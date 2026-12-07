@@ -107,6 +107,13 @@ void Verifier::order_after_commit(bool solo) {
     if (commit_pending_) cudaStreamWaitEvent(cs_, commit_done_, 0);
 }
 
+void Verifier::order_stream_after_commit(cudaStream_t s) const {
+    if (commit_pending_ && s != nullptr && s != cm_ && commit_done_ != nullptr) {
+        const OnDevice on_device(device_);
+        cudaStreamWaitEvent(s, commit_done_, 0);
+    }
+}
+
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
 bool Verifier::capture_commit(std::string& err) {

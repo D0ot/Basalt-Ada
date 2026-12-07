@@ -38,11 +38,13 @@ public:
     /// Note prompt tokens into the DFlash2 listed-head context ring (no-op in Whole mode).
     void note_prompt(const int32_t* ids, int64_t n);
     void note_prompt(const int64_t* ids, int64_t n);
+    void note_tokens(const int32_t* ids, int64_t n);
 
     bool loaded() const { return loaded_; }
     int block_size() const { return block_size_; }
     int max_drafts() const { return std::max(0, block_size_ - 1); }
     int sliding_window() const { return sliding_window_; }
+    int max_verify_S() const { return max_verify_S_; }
     int tap_slot(int layer) const;
 
     /// Device pointer [max_verify_S][hidden_size] written by Verifier on tapped layers.
@@ -50,6 +52,11 @@ public:
 
     /// Commit `n_accepted` tapped rows from verify_tap_ptr(0..4) into DFlash2 KV at [pos0, pos0 + n_accepted).
     bool commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err);
+    /// Start committing all `n_window` tapped rows on `commit_stream_` once `after_taps` fires (beside Verifier::head()),
+    /// before the host knows how many drafts are accepted; `finish_early_commit` later sets kv_pos_ to `pos0 + keep`.
+    bool commit_verify_early(cudaEvent_t after_taps, int n_window, int64_t pos0, std::string& err);
+    void finish_early_commit(int n_accepted, int64_t pos0);
+    bool sync_commit(cudaStream_t stream, std::string& err) { return join_commit(stream, err); }
 
     /// Tap BF16 mixed residuals during batched prefill, keeping only [max(0, prompt_end - sliding_window), prompt_end).
     bool prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T, int64_t p0, int64_t prompt_end,
@@ -67,6 +74,7 @@ public:
                       float temp = 0.0f, uint64_t seed = 0);
     bool draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err);
 
+    void invalidate();
     void reset(int64_t resume_pos = 0);
 
     uint64_t vram_bytes() const { return vram_bytes_; }
@@ -93,7 +101,8 @@ private:
 
     void release();
     void* dev_alloc(size_t bytes, std::string& err);
-    bool commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err);
+    bool prewarm_commit(std::string& err);
+    bool commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err, int64_t host_pos_off = 0);
     bool flush_commit_tail(int upto, cudaStream_t cstream, bool record_ev, std::string& err);
     bool join_commit(cudaStream_t stream, std::string& err);
     void draft_pre_attn(int l, cudaStream_t stream);
@@ -153,19 +162,17 @@ private:
     float* d_acc_ = nullptr;
     float* d_x_ = nullptr;
     float* d_xn_ = nullptr;
-    float* d_bh_ = nullptr;
     float* d_tmp_ = nullptr;
     float* d_dyn_ = nullptr;
     float* d_q_ = nullptr;
     float* d_qo_ = nullptr;
     float* d_k_ = nullptr;
     float* d_v_ = nullptr;
-    float* d_ao_ = nullptr;
     float* d_gate_ = nullptr;
     float* d_up_ = nullptr;
-    float* d_h_ = nullptr;
     float* d_attn_scratch_ = nullptr;
     void* d_head_xq_ = nullptr;
+    void* d_vhead_scratch_ = nullptr;
     float* d_logits_ = nullptr;
     float* d_sel_h_ = nullptr;
     float* d_lp_ = nullptr;
@@ -200,9 +207,11 @@ private:
     bool graphs_on_ = true;
     int64_t draft_rounds_ = 0;
 
-    // Pinned host staging for zero-alloc async H2D/D2H in draft_launch/draft_wait.
+    // Unified resident pinned host I/O slices for both commit_kv_from_acc and async draft_launch/draft_wait.
+    void* host_io_ = nullptr;
+    int32_t* h_commit_pos_ = nullptr;
+    int32_t* h_draft_pos_ = nullptr;
     int32_t* h_tok_ = nullptr;
-    int32_t* h_pos_ = nullptr;
     int32_t* h_out_ids_ = nullptr;
     float* h_out_probs_ = nullptr;
 
@@ -220,6 +229,7 @@ private:
     uint64_t vram_bytes_ = 0;
     uint64_t host_bytes_ = 0;
 
+    bool kv_valid_ = false;
     int64_t kv_pos_ = 0;
     int64_t kv_start_ = 0;
 };

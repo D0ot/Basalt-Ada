@@ -249,7 +249,7 @@ int QfnRuntime::capture_windows() {
     if (dflash2_on) {
         const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
         const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
-        policy.emplace(S, 0.03, true, off_card);   // timed online-calibrated DFlash2 confidence window policy
+        policy.emplace(S, 0.03, true, off_card, true);   // timed online-calibrated DFlash2 block-drafter policy
     } else {
         policy.emplace(S, 0.03, false);   // MTP or lookup window, learned over the whole process
     }

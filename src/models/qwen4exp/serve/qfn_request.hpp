@@ -83,8 +83,20 @@ public:
     }
     bool after_accept(int T, int& a, int e0, bool from_sfx, bool from_grammar, bool held_run, bool paired, bool& hold);
     void note_draft_probs(bool from_sfx, int n_neural);
-    void stamp_before_commit() { basalt::core::decode_events().stamp(9); }
-    bool commit(int keep, std::string& e, int phase) { return cv->commit(keep, e, phase); }
+    void stamp_before_commit() {
+        commit1_launched_ = false;
+        basalt::core::decode_events().stamp(9);
+    }
+    bool commit(int keep, std::string& e, int phase) {
+        if (phase == 2) {
+            last_keep_ = keep;
+            if (df_early_) runtime_.dflash2.finish_early_commit(keep, p);
+        }
+        if (phase == 1 && commit1_launched_) return true;
+        const bool ok = cv->commit(keep, e, phase);
+        if (phase == 1 && ok) commit1_launched_ = true;
+        return ok;
+    }
     void on_token(int32_t tok) { if (runtime_.o.suffix_draft > 0) runtime_.sfx->append(tok); }
     void count_round() { ++runtime_.rounds; }
     template <class After>
@@ -97,6 +109,7 @@ public:
         basalt::core::decode_gaps().mark(16);
     }
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
+        if (ppl != nullptr) return;
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
         if (!from_grammar) {
             if (runtime_.dflash2_on && !from_sfx) {
@@ -130,6 +143,10 @@ private:
     float dprob_prev_[16]{};
     int wprob_n{};
     bool draft_failed{};
+    bool commit1_launched_{};
+    bool df_early_{};
+    std::string df_early_err_{};
+    int last_keep_{1};
     using PfPart = QfnRuntime::PfPart;
     basalt::core::SessionState* rview{};
     int64_t kv_need{};

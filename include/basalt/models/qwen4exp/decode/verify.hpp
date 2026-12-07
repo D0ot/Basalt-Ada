@@ -215,6 +215,13 @@ public:
     /// Skip exact head scoring below this row for the next window.
     void set_head_from(int t) { head_from_ = t; if (next_) next_->set_head_from(t); }
     void set_dflash2(QfnDflash2* d) { dflash2_ = d; if (next_) next_->set_dflash2(d); }
+    /// A solo one-card window's graph records this external event once all layers (and DFlash2 taps) finish,
+    /// right before the LM head projection, so DFlash2 can commit the window's rows concurrently with the head.
+    cudaEvent_t df_taps_event() const {
+        return lb_ == 0 && next_ == nullptr && dflash2_ != nullptr ? df_taps_ev_ : nullptr;
+    }
+    /// Invoked once on the calling thread right after the next solo window's graph is launched.
+    void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// On: a sampled window also leaves draft_prob(t), the probability row t's final distribution gives the window's
     /// token t + 1 (t < T - 1), for relaxed acceptance.  The picks are unchanged.  Off by default; set per request.
     void set_draft_probe(bool on) { draft_probe_ = on; if (next_) next_->set_draft_probe(on); }
@@ -341,6 +348,9 @@ public:
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
     /// false with `err` when it failed.  Free when nothing is pending.
     bool wait_commit(std::string& err);
+    /// Orders external stream `s` (e.g. DFlash2's stream) behind the in-flight async commit graph on `cm_` via GPU event
+    /// without blocking the host or flushing lazy GDN layers (`lz_pending_` stays deferred to the next verify window).
+    void order_stream_after_commit(cudaStream_t s) const;
     /// The solo windows (run, commit) work on session `s` from here on: a session carved like init's, kept at one
     /// address (its graphs are keyed by it).  Back to init's session: bind_session(&ss).  No copy of any state; a
     /// session's graphs are captured on its first use, or ahead of it by warm_session.
@@ -598,6 +608,8 @@ private:
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
     std::function<void()> post_launch_;
     std::function<void()> served_hook_;
+    std::function<void()> taps_hook_;
+    cudaEvent_t df_taps_ev_ = nullptr;
     cudaEvent_t fence_ev_ = nullptr;      // dm_fence
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit

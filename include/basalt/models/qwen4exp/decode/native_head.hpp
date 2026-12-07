@@ -29,6 +29,8 @@ public:
     static bool plan_bytes(const std::vector<std::string>& shards, uint64_t& out, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     bool run_rows(const float* mixed, int n_rows, void* xq_scratch, float* logits, void* stream, std::string& err) const;
+    bool run_rows_approx(const float* mixed, int n_rows, void* xq_scratch, void* vhead_scratch,
+                         float* logits, void* stream, std::string& err) const;
     int n_in() const { return n_in_; }
     int n_out() const { return n_out_; }
     uint64_t weight_bytes() const { return bytes_; }
