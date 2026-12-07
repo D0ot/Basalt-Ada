@@ -758,37 +758,41 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
 // from the group's q8_1 rows in s_hq
 // (entry e at s_hq + (e - e0) * 20); row r of entry e lands in s_out[(e - e0) * ROWS + r - rb * R], R the item's
 // rows (dm_down_rows) and ROWS the stride of s_out's entries.  `blob` is the expert's blob (expert_out_scale).
-template<int TD>
+template<int TD, bool STAGE_GRID = false>
 __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1, const block_q8_1* s_hq,
                                              const NativeExpertLayout& L, int rb, float* s_out, int tid, int ROWS,
-                                             unsigned long long blob) {
+                                             unsigned long long blob, const uint32_t* __restrict__ s_grid = nullptr) {
     const int nb = (int) (L.n_ff / Fmt<TD>::qk);
-    (void) nb;
+    const int hb = (int) (L.n_ff / 32);
     [[maybe_unused]] const float sc = expert_out_scale<TD>(blob, L, 2);
-    if constexpr (kDown40<TD>) {   // K = 40 calls per row: 8 lanes a row
+    if constexpr (kDown40<TD>) {   // 32 rows/item (8 lanes a row): K=40 at n_ff 640, generic sub8 otherwise
         const int rl = tid >> 3, r = rb * 32 + rl, t = tid & 7;
         if (r >= L.n_embd) return;
         const uint8_t* wr = rows + (size_t) rl * L.d_row;
+        const int K = nb * Fmt<TD>::ipb;
         for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+            const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
-                row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                if (L.n_ff == 640) row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                else row_dot_sub8<TD, 1, true, 0, STAGE_GRID>(wr, s_hq, off1, 1, K, t, s1, s_grid);
                 tail_scale<TD>(s1, sc);
                 if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
-                row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                if (L.n_ff == 640) row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                else row_dot_sub8<TD, 2, true, 0, STAGE_GRID>(wr, s_hq, off2, 2, K, t, s2, s_grid);
                 tail_scale<TD>(s2, sc);
                 if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
             } else {
                 int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
-                row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                if (L.n_ff == 640) row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                else row_dot_sub8<TD, GRP_NC, false, 0, STAGE_GRID>(wr, s_hq, off, n, K, t, s, s_grid);
                 tail_scale<TD>(s, sc);
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)
@@ -796,52 +800,72 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
             }
         }
     } else if constexpr (TD == 42) {
-        const int rl = tid >> 4, r = rb * 16 + rl, t = tid & 15;
-        if (r >= L.n_embd) return;
-        const uint8_t* wr = rows + (size_t) rl * L.d_row;
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
-            if (n == 1) {
-                const int off1[1] = { b };
-                float s1[1];
-                row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
-                tail_scale<TD>(s1, sc);
-                if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
-            } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
-                float s2[2];
-                row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
-                tail_scale<TD>(s2, sc);
-                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
-            } else {
-                int off[GRP_NC];
+        if (L.n_ff == 640) {
+            const int rl = tid >> 4, r = rb * 16 + rl, t = tid & 15;
+            if (r >= L.n_embd) return;
+            const uint8_t* wr = rows + (size_t) rl * L.d_row;
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+                if (n == 1) {
+                    const int off1[1] = { b };
+                    float s1[1];
+                    row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                    tail_scale<TD>(s1, sc);
+                    if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = { b, b + 20 };
+                    float s2[2];
+                    row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                    tail_scale<TD>(s2, sc);
+                    if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
+                } else {
+                    int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
-                float s[GRP_NC];
-                row_dot_20_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
-                tail_scale<TD>(s, sc);
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                    float s[GRP_NC];
+                    row_dot_20_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                    tail_scale<TD>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
-                    if (c < n && t == c) s_out[(e - e0 + c) * ROWS + rl] = s[c];
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && t == c) s_out[(e - e0 + c) * ROWS + rl] = s[c];
+                }
+            }
+        } else {   // 16 rows/item via 2 passes of 8 warps across 32 lanes
+            const int warp = tid >> 5, lane = tid & 31;
+            for (int p = 0; p < 2; ++p) {
+                const int rl = p * 8 + warp, r = rb * 16 + rl;
+                if (r >= L.n_embd) break;
+                const uint8_t* wr = rows + (size_t) rl * L.d_row;
+                for (int e = e0; e < e1; e += GRP_NC) {
+                    const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
+                    int off[GRP_NC];
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
+                    float s[GRP_NC];
+                    row_dot_multi<TD, GRP_NC, false, STAGE_GRID>(wr, s_hq, off, n, nb, lane, s, s_grid);
+                    tail_scale<TD>(s, sc);
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && lane == c) s_out[(e - e0 + c) * ROWS + rl] = s[c];
+                }
             }
         }
     } else {
         const int warp = tid >> 5, lane = tid & 31, r = rb * 8 + warp;
         if (r >= L.n_embd) return;
-        const int hb = (int) (L.n_ff / 32);
         const uint8_t* wr = rows + (size_t) warp * L.d_row;
         for (int e = e0; e < e1; e += GRP_NC) {
             const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
-                row_dot_multi<TD, 1, true>(wr, s_hq, off1, 1, nb, lane, s1);
+                row_dot_multi<TD, 1, true, STAGE_GRID>(wr, s_hq, off1, 1, nb, lane, s1, s_grid);
                 tail_scale<TD>(s1, sc);
                 if (lane == 0) s_out[(e - e0) * ROWS + warp] = s1[0];
             } else if (n == 2) {
                 const int off2[2] = { b, b + hb };
                 float s2[2];
-                row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
+                row_dot_multi<TD, 2, true, STAGE_GRID>(wr, s_hq, off2, 2, nb, lane, s2, s_grid);
                 tail_scale<TD>(s2, sc);
                 if (lane < 2) s_out[(e - e0 + lane) * ROWS + warp] = s2[lane];
             } else {
@@ -849,7 +873,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
-                row_dot_multi<TD, GRP_NC>(wr, s_hq, off, n, nb, lane, s);
+                row_dot_multi<TD, GRP_NC, false, STAGE_GRID>(wr, s_hq, off, n, nb, lane, s, s_grid);
                 tail_scale<TD>(s, sc);
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)
@@ -1009,6 +1033,9 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
                                                 float* out, unsigned int* done, int b, int nb, DmGuItems gu,
                                                 const DmWatch* watch) {
     const int tid = threadIdx.x;
+    constexpr bool SG = kStageIqGrid<TD>;
+    __syncthreads();   // ensure gate/up phase reads of sm.grid finished before staging TD's grid
+    const uint32_t* s_grid = stage_iq_grid<TD, SG>(sm.grid, tid, kDmThreads);
     const int ng = gu.ng, nrb = gu.nrb;
     constexpr int R = dm_down_rows<TD>(), SUB = kDmSpan / R;
     const int nsp = (int) ((L.n_embd + kDmSpan - 1) / kDmSpan);
@@ -1033,8 +1060,8 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
             __syncthreads();
         }
         for (int sb = 0; sb < SUB; ++sb)
-            dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
-                             sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kDmSpan, sm.gptr[g]);
+            dm_down_item<TD, SG>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
+                                 sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kDmSpan, sm.gptr[g], s_grid);
         __syncthreads();
         constexpr int q = kDmSpan / 4;           // kDmSpan floats per entry, 16 bytes per thread
         const int nq = (e1 - e0) * q;
