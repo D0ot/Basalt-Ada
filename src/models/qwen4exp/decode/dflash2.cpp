@@ -618,34 +618,96 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     return true;
 }
 
-bool QfnDflash2::finish(std::string& err) {
-    if (pending_q8_.empty()) {
-        loaded_ = true;
-        return true;
-    }
-    uint64_t max_bytes = 0;
-    for (const auto& q : pending_q8_) max_bytes = std::max(max_bytes, q8_bytes(q.rows, q.cols));
-    void* tmp = nullptr;
-    if (cudaMalloc(&tmp, (size_t) max_bytes) != cudaSuccess) {
-        err = "dflash2: out of VRAM converting Q8_0 weights to planes";
+bool QfnDflash2::prewarm_commit(std::string& err) {
+    if (fc_.empty() || layers_.empty() || verify_tap_.empty() || commit_stream_ == nullptr) return true;
+    namespace wg = basalt::kernels::wgemm;
+    const int cap = std::min(max_verify_S_, wg::kRows);
+    const int kv = n_kv_ * head_dim_;
+    const LayerWeights& L0 = layers_[0];
+    // Prewarm every CUDA module and kernel launched inside commit_verify_early() while the GPU is idle:
+    // commit_verify_early() runs from Verifier::run_begin's taps_hook_ while the verify graph's spin
+    // kernels are already active on the device, so a first-ever lazy module load there (e.g. dense_ops.cu's
+    // attn_qk_prepare when a fresh process restores from the disk conversation cache and skips prefill)
+    // synchronizes the CUDA context waiting for the GPU to drain while the GPU waits for the host to enter
+    // serve_poll() — a circular deadlock under CUDA_MODULE_LOADING=LAZY.
+    if (cudaMemsetAsync(verify_tap_[0], 0, (size_t) cap * (size_t) hidden_size_ * sizeof(float),
+                        commit_stream_) != cudaSuccess) {
+        err = std::string("dflash2 prewarm memset: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    for (const auto& q : pending_q8_) {
-        const uint64_t nb = q8_bytes(q.rows, q.cols);
-        if (cudaMemcpy(tmp, q.ptr, (size_t) nb, cudaMemcpyDeviceToDevice) != cudaSuccess) {
-            cudaFree(tmp);
-            err = "dflash2: cudaMemcpy failed during q8_planes";
+    fill_pos3(h_c_pos_, cap, 0);
+    if (cudaMemcpyAsync(d_c_pos_, h_c_pos_, (size_t) cap * 3 * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, commit_stream_) != cudaSuccess) {
+        err = std::string("dflash2 prewarm pos copy: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int widths[] = {1, 9, 17, 33};
+    for (int n_test : widths) {
+        if (n_test > cap) break;
+        {
+            basalt::kernels::PdlScope pdl(true, true);
+            wg::pack(verify_tap_[0], hidden_size_, hidden_size_, n_test, d_c_act_, commit_stream_);
+            wg::Call c_fc;
+            c_fc.fmt = wg::Format::Q8;
+            c_fc.K = hidden_size_;
+            c_fc.epi = wg::Epilogue::Store;
+            c_fc.n = 1;
+            c_fc.m[0] = {fc_[0], hidden_size_, nullptr, d_acc_, hidden_size_};
+            wg::gemm(c_fc, d_c_act_, n_test, c_wg_ws_, commit_stream_);
+            if (fc_.size() > 1) {
+                c_fc.epi = wg::Epilogue::Add;
+                c_fc.m[0] = {fc_[1], hidden_size_, nullptr, d_acc_, hidden_size_};
+                wg::gemm(c_fc, d_c_act_, n_test, c_wg_ws_, commit_stream_);
+            }
+            wg::norm_pack(d_acc_, hidden_norm_, eps_, hidden_size_, n_test, d_c_act_, d_c_xn_, commit_stream_);
+            wg::Call c_kv;
+            c_kv.fmt = wg::Format::Q8;
+            c_kv.K = hidden_size_;
+            c_kv.n = 2;
+            c_kv.m[0] = {L0.attn_k, kv, nullptr, d_c_k_, kv};
+            c_kv.m[1] = {L0.attn_v, kv, nullptr, d_c_v_, kv};
+            wg::gemm(c_kv, d_c_act_, n_test, c_wg_ws_, commit_stream_);
+        }
+        basalt::kernels::attn_qk_prepare(nullptr, d_c_k_, d_c_v_, nullptr, L0.k_norm, eps_, rope_, d_c_pos_,
+                                         n_test, 0, n_kv_, nullptr, dk_[0], dv_[0], 0, commit_stream_,
+                                         head_dim_, false, ring_cap_);
+    }
+    const cudaError_t e = cudaStreamSynchronize(commit_stream_);
+    if (e != cudaSuccess) {
+        err = std::string("dflash2 prewarm_commit: ") + cudaGetErrorString(e);
+        return false;
+    }
+    invalidate();
+    return true;
+}
+
+bool QfnDflash2::finish(std::string& err) {
+    if (!pending_q8_.empty()) {
+        uint64_t max_bytes = 0;
+        for (const auto& q : pending_q8_) max_bytes = std::max(max_bytes, q8_bytes(q.rows, q.cols));
+        void* tmp = nullptr;
+        if (cudaMalloc(&tmp, (size_t) max_bytes) != cudaSuccess) {
+            err = "dflash2: out of VRAM converting Q8_0 weights to planes";
             return false;
         }
-        basalt::kernels::wgemm::q8_planes(tmp, q.rows, q.cols, q.ptr, nullptr);
+        for (const auto& q : pending_q8_) {
+            const uint64_t nb = q8_bytes(q.rows, q.cols);
+            if (cudaMemcpy(tmp, q.ptr, (size_t) nb, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                cudaFree(tmp);
+                err = "dflash2: cudaMemcpy failed during q8_planes";
+                return false;
+            }
+            basalt::kernels::wgemm::q8_planes(tmp, q.rows, q.cols, q.ptr, nullptr);
+        }
+        const cudaError_t e = cudaDeviceSynchronize();
+        cudaFree(tmp);
+        pending_q8_.clear();
+        if (e != cudaSuccess) {
+            err = std::string("dflash2 finish: ") + cudaGetErrorString(e);
+            return false;
+        }
     }
-    const cudaError_t e = cudaDeviceSynchronize();
-    cudaFree(tmp);
-    pending_q8_.clear();
-    if (e != cudaSuccess) {
-        err = std::string("dflash2 finish: ") + cudaGetErrorString(e);
-        return false;
-    }
+    if (!prewarm_commit(err)) return false;
     loaded_ = true;
     basalt::log::info("basalt", "dflash2: %d layers, block=%d, window=%d, causal=%d, taps=[%d,%d,%d,%d,%d], "
                       "%.1f MiB VRAM + %.1f MiB mapped host codebooks",

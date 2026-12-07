@@ -101,6 +101,7 @@ private:
 
     void release();
     void* dev_alloc(size_t bytes, std::string& err);
+    bool prewarm_commit(std::string& err);
     bool commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err, int64_t host_pos_off = 0);
     bool flush_commit_tail(int upto, cudaStream_t cstream, bool record_ev, std::string& err);
     bool join_commit(cudaStream_t stream, std::string& err);
