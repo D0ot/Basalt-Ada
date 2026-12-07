@@ -121,6 +121,12 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
+        else if (a == "--conversation-cache-eviction") {
+            const std::string v = next("--conversation-cache-eviction");
+            if (v != "lru" && v != "value") { basalt::log::error("basalt", "--conversation-cache-eviction: lru or value"); return 2; }
+            o.conversation_cache_eviction = v == "lru" ? CommonOptions::ConversationEviction::Lru
+                                                       : CommonOptions::ConversationEviction::Value;
+        }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
