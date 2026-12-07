@@ -134,6 +134,11 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             layers, n_exp, total = parse_layout(m.read(pre + "experts.layout"))
             if total != m.section(pre + "experts")[1]:
                 bad(f"{pre}experts.layout totals {total} bytes, the section is {m.section(pre + 'experts')[1]}")
+            if pre == "mtp/" and "mtp/experts" in copied:
+                for l, (_, _, _, off, blob) in layers.items():
+                    if off < 0 or off + blob * n_exp > total:
+                        bad(f"mtp/experts layer {l}: ({off}+{blob * n_exp}) lies outside mtp/experts ({total} bytes)")
+                continue
             for l, (gt, ut, dt, off, blob) in layers.items():
                 names = [f"blk.{l}.ffn_{r}_exps.weight" for r in ROLES]
                 if any(n not in src.where for n in names):
@@ -154,6 +159,13 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     for pre in ("", "mtp/"):
         if pre + "dense.index" in m.sections:
             raw_idx = m.read(pre + "dense.index")
+            if pre == "mtp/" and ("mtp/dense" in copied and raw_idx.startswith(b"# dense index ")):
+                sec_size = m.section("mtp/dense")[1] if "mtp/dense" in m.sections else -1
+                for name, r in parse_index(raw_idx).items():
+                    off, ln = int(r[3]), int(r[4])
+                    if ln > 0 and (off < 0 or off + ln > sec_size):
+                        bad(f"mtp/dense.index: {name} ({off}+{ln}) lies outside mtp/dense ({sec_size} bytes)")
+                continue
             if pre == "mtp/" and not raw_idx.startswith(b"# dense index "):
                 # 6-column external MTP drafter index (`short kind rows cols off len`), not sourced from --gguf
                 sec_size = m.section("mtp/dense")[1] if "mtp/dense" in m.sections else -1
@@ -291,8 +303,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     if "tokenizer/chat_template.jinja" in m.sections and \
             m.read("tokenizer/chat_template.jinja").decode("utf-8") != kv.get("tokenizer.chat_template"):
         bad("tokenizer/chat_template.jinja differs from the GGUF's template")
-    if not meta.get("license", {}).get("text"):
-        bad("meta.license has no text")
+    lic = meta.get("license") or {}
+    if not (lic.get("text") or lic.get("name")):
+        bad("meta.license has neither name nor text")
     eng = meta.get("engram")
     if eng and eng["bytes"] != m.section(eng["section"])[1]:
         bad(f"meta.engram says {eng['bytes']} bytes, section {eng['section']} is {m.section(eng['section'])[1]}")

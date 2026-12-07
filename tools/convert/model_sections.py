@@ -70,6 +70,15 @@ def check_split(files) -> None:
     if "general.architecture" not in meta0:
         raise ConvertError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
                            "carries the metadata")
+    if n == 2 and [t.name for t in files[1].tensors] == ["per_layer_token_embd.weight"]:
+        sc0 = int(meta0.get("split.count", 1))
+        if sc0 not in (1, 2) or int(meta0.get("split.no", 0)) != 0:
+            raise ConvertError(f"{files[0].path.name} is not shard 1 of a 1- or 2-shard model")
+        total = meta0.get("split.tensors.count")
+        if sc0 == 2 and total is not None and sum(len(g.tensors) for g in files) != total:
+            raise ConvertError(f"the 2 shards hold {sum(len(g.tensors) for g in files)} tensors, but "
+                               f"split.tensors.count is {total}")
+        return
     total = meta0.get("split.tensors.count")
     for i, g in enumerate(files):
         md = g.metadata

@@ -610,7 +610,7 @@ def convert(a) -> None:
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
             if base is not None:
-                prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
+                prefixes = ("vision/", "dspark/", "dflash2/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/", "dflash2/")
                 for name in base.names():
                     if name != "vision/text_vocab" and (name == "dfly" or name.startswith(prefixes)):
                         off, size = base.section(name)
@@ -691,6 +691,7 @@ def convert(a) -> None:
                 **({"dspark": dspark_record(dspark)} if dspark else {}),
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
+                **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
             }
             if mtp_gguf is not None:
                 mtp_secs = ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"]
@@ -716,7 +717,8 @@ def convert(a) -> None:
             if base is not None:
                 meta["sections_from"] = {"path": Path(a.sections_from).name, "size": Path(a.sections_from).stat().st_size,
                                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(Path(a.sections_from)),
-                                         "copied": copied, "regenerated": ["vision/text_vocab"]}
+                                         "copied": copied,
+                                         "regenerated": ["vision/text_vocab"] if "vision/text_vocab" in base.sections else []}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -1148,15 +1150,16 @@ def main():
             ap.error("--mmproj is required unless --no-vision")
         convert_bf16(a)
         return
-    arch = A.for_architecture(source_architecture(Path(a.gguf[0])))
+    from gguf_reader import GGUFFile
+    first_kv = GGUFFile(Path(a.gguf[0])).metadata
+    arch = A.for_architecture(first_kv.get("general.architecture"))
     if arch.side_sections:
-        a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
+        a.name = a.name or arch.default_name(a.gguf[0], first_kv, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
         warn_unofficial()
     else:
-        from gguf_reader import GGUFFile
-        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
+        a.name = a.name or arch.default_name(a.gguf[0], first_kv)
     convert(a)
 
 
