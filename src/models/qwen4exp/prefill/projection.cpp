@@ -27,7 +27,11 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     return r;
 }
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy) {
+                 std::string& err, int64_t ldy, const uint16_t* X_bf16) {
+    if (!w->native_data && w->kind == core::WeightKind::Bf16InF32 && w->data != nullptr && X_bf16 != nullptr) {
+        gm.bf16_w(X_bf16, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
+        return true;
+    }
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (the model pack must carry them)"; return false; }
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy);
     return true;

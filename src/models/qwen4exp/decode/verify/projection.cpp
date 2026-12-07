@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -29,6 +30,14 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
         if (kernels::dense_tc_mask() & bit) note_fallback("dense_tc projection on native_mmvq", bit, type);
         kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, s);
     }
+}
+
+void dense_proj_w(int bit, const WeightRef* w, const float* x_f32, const void* xq, float* y, int n_in, int n_out, int n, void* s) {
+    if (w->native_data == nullptr && w->kind == WeightKind::Bf16InF32 && w->data != nullptr) {
+        kernels::bf16_gemv_fp32_mmvf_cols(x_f32, (const uint16_t*) w->data, y, n_in, n_out, n, s);
+        return;
+    }
+    dense_proj(bit, w->native_type, w->native_data, xq, y, n_in, n_out, n, s);
 }
 
 // Memory bandwidth of a card from its attributes, bytes per second.
