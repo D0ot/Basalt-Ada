@@ -99,6 +99,67 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < TOPK) weights[lane] = selected * inverse_selected_sum;
 }
+// Multi-token router softmax + top-K packing up to 8 tokens (1 warp per token) into a single CTA instead of launching
+// n_tok 256-thread __launch_bounds__(256, 1) CTAs with 7/8 idle warps; preserves the exact per-lane float arithmetic
+// and warp butterfly reductions of `route<ITEMS, TOPK>` so every token's ids and weights are bit-identical.
+constexpr unsigned kRouteWarpsPerCta = 8;
+template <int ITEMS, int TOPK = 10>
+__launch_bounds__(256, 8)
+__global__ void route_warps(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                            float* __restrict__ weights, int n_tok) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int tok = (int) (blockIdx.x * blockDim.y + threadIdx.y);
+    if (tok >= n_tok) return;
+    logits += (size_t) tok * (ITEMS * 32);
+    ids += (size_t) tok * TOPK;
+    weights += (size_t) tok * TOPK;
+    const int lane = threadIdx.x;
+    float values[ITEMS];
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) values[i] = logits[lane + i * 32];
+    __syncwarp();
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    for (int rank = 0; rank < TOPK; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < ITEMS; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            ids[rank] = expert;
+            selected_sum += best;
+        }
+        if (rank == lane) selected = best;
+    }
+    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < TOPK) weights[lane] = selected * inverse_selected_sum;
+}
 // The residency-biased router: the weights are `route`'s, the selection ranks the resident experts' probabilities times
 // `boost`. One warp a token.
 template <int ITEMS, int TOPK = 10>
@@ -215,14 +276,17 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
         !valid(weights, (size_t) n_tok * (size_t) k * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,256|512]/[n,8|10] buffers");
     auto st = static_cast<cudaStream_t>(stream);
+    const unsigned warps_cta = (unsigned) n_tok < kRouteWarpsPerCta ? (unsigned) n_tok : kRouteWarpsPerCta;
+    const dim3 grid(((unsigned) n_tok + warps_cta - 1u) / warps_cta);
+    const dim3 block(32u, warps_cta);
     if (n_expert == 256 && k == 8)
-        launch_pdl(route<8, 8>, dim3((unsigned) n_tok), dim3(32, 8), 0, st, logits, ids, weights);
+        launch_pdl(route_warps<8, 8>, grid, block, 0, st, logits, ids, weights, n_tok);
     else if (n_expert == 256)
-        launch_pdl(route<8, 10>, dim3((unsigned) n_tok), dim3(32, 8), 0, st, logits, ids, weights);
+        launch_pdl(route_warps<8, 10>, grid, block, 0, st, logits, ids, weights, n_tok);
     else if (k == 8)
-        launch_pdl(route<16, 8>, dim3((unsigned) n_tok), dim3(32, 8), 0, st, logits, ids, weights);
+        launch_pdl(route_warps<16, 8>, grid, block, 0, st, logits, ids, weights, n_tok);
     else
-        launch_pdl(route<16, 10>, dim3((unsigned) n_tok), dim3(32, 8), 0, st, logits, ids, weights);
+        launch_pdl(route_warps<16, 10>, grid, block, 0, st, logits, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -342,7 +406,9 @@ void fused_router_bf16_256_top8_multi(const float* x, const uint16_t* w_bf16, fl
         else
             launch_pdl(router_bf16_256_gemv_multi_kernel<8>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, nc);
     }
-    launch_pdl(route<8, 8>, dim3((unsigned) n_tok), dim3(32, 8), 0, st, logits, ids, weights);
+    const unsigned warps_cta = (unsigned) n_tok < kRouteWarpsPerCta ? (unsigned) n_tok : kRouteWarpsPerCta;
+    launch_pdl(route_warps<8, 8>, dim3(((unsigned) n_tok + warps_cta - 1u) / warps_cta), dim3(32u, warps_cta), 0, st,
+               logits, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
