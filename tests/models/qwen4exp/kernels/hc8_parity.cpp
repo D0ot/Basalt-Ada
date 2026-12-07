@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -234,6 +235,56 @@ int main(int argc, char** argv) {
         ok2 = ok2 && std::memcmp(noxn_mix.data(), ref_mix.data() + 3 * N2, N2 * 4) == 0;
         std::printf("read 2048x256 token/column & null-xn independence: %s\n", ok2 ? "bitwise" : "DIFFERS");
         expect(ok2, "2048x256 bitwise independence");
+
+        // Inline q8_1 activation quantization parity against native_quantize_q8_1 (incl. subnormals & subsets)
+        const size_t xq_row = K::native_q8_1_bytes(N2, 1);
+        uint8_t *dxq_fused = nullptr, *dxq_ref = nullptr;
+        cudaMalloc((void**) &dxq_fused, (size_t) TM * xq_row);
+        cudaMalloc((void**) &dxq_ref, (size_t) TM * xq_row);
+        auto run2048_q8 = [&](Out& out, uint8_t* xq_buf, const std::vector<int>& tok, bool apply, float* xn_buf, bool inject) {
+            cudaMemcpy(out.R, R.data(), (size_t) TM * D2 * 4, cudaMemcpyHostToDevice);
+            cudaMemset(xq_buf, 0xa5, (size_t) TM * xq_row);
+            K::FusedGrArgs a[K::kFusedGrMaxT];
+            for (size_t c = 0; c < tok.size(); ++c) {
+                const int t = tok[c];
+                K::FusedGrArgs& x = a[c];
+                x.R = out.R + (size_t) t * D2; x.R_out = out.R + (size_t) t * D2; x.apply = apply;
+                x.bo_prev = dbo + (size_t) t * N2; x.inj_prev = dinj + (size_t) t * HC;
+                x.w_norm = dwn;
+                x.w_down = (const uint16_t*) kd2; x.w_up = (const uint16_t*) ku2;
+                x.w_inject = inject ? (const uint16_t*) ki2 : nullptr;
+                x.eps = EPS; x.lo = out.lo + (size_t) t * LR2; x.rs = out.rs + (size_t) t * HC;
+                x.inject_out = out.io + (size_t) t * HC; x.mixed = out.mix + (size_t) t * N2;
+                x.xq = xq_buf + (size_t) t * xq_row;
+            }
+            expect(K::hc8_gr_read_multi(a, (int) tok.size(), N2, HC, nullptr, xn_buf), "hc8_gr_read_multi 2048 q8");
+            cudaDeviceSynchronize();
+        };
+        bool ok_q8 = true;
+        for (int inject : {1, 0}) {
+            run2048_q8(o[2], dxq_fused, all, true, o[2].xn, inject != 0);
+            const std::vector<float> q8_mix = get(o[2].mix, (size_t) TM * N2);
+            ok_q8 = ok_q8 && std::memcmp(q8_mix.data(), ref_mix.data(), (size_t) TM * N2 * 4) == 0;
+            K::native_quantize_q8_1(o[2].mix, dxq_ref, N2, TM, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<uint8_t> hq_f((size_t) TM * xq_row), hq_r((size_t) TM * xq_row);
+            cudaMemcpy(hq_f.data(), dxq_fused, hq_f.size(), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hq_r.data(), dxq_ref, hq_r.size(), cudaMemcpyDeviceToHost);
+            ok_q8 = ok_q8 && std::memcmp(hq_f.data(), hq_r.data(), hq_f.size()) == 0;
+
+            for (const auto& sub : std::vector<std::vector<int>>{{0}, {6, 2}, {5, 1, 7, 0}}) {
+                run2048_q8(o[2], dxq_fused, sub, true, (sub.size() == 1 ? nullptr : o[2].xn), inject != 0);
+                std::vector<uint8_t> hq_sub((size_t) TM * xq_row);
+                cudaMemcpy(hq_sub.data(), dxq_fused, hq_sub.size(), cudaMemcpyDeviceToHost);
+                for (int t : sub) {
+                    ok_q8 = ok_q8 && std::memcmp(hq_sub.data() + (size_t) t * xq_row,
+                                                 hq_r.data() + (size_t) t * xq_row, xq_row) == 0;
+                }
+            }
+        }
+        std::printf("read 2048x256 inline q8_1 vs native_quantize_q8_1: %s\n", ok_q8 ? "bitwise" : "DIFFERS");
+        expect(ok_q8, "2048x256 inline q8_1 bitwise parity");
+        cudaFree(dxq_fused); cudaFree(dxq_ref);
         cudaFree(dwd2); cudaFree(dwu2); cudaFree(dwi2);
     }
     {   // gr_read on the copies: the one-token read
@@ -374,8 +425,11 @@ int main(int argc, char** argv) {
             K::Hc8View vd2, vu2, vi2;
             K::hc8_view(kd2, vd2); K::hc8_view(ku2, vu2); K::hc8_view(ki2, vi2);
             const double b8_2 = (double) (vd2.bytes + vu2.bytes + vi2.bytes);
+            const size_t xq_row = K::native_q8_1_bytes(N2, 1);
+            uint8_t* dxq2 = nullptr;
+            cudaMalloc((void**) &dxq2, (size_t) TM * xq_row);
             for (int T : {1, 2, 4, 8}) {
-                K::FusedGrArgs a2[K::kFusedGrMaxT];
+                K::FusedGrArgs a2[K::kFusedGrMaxT], a2_q8[K::kFusedGrMaxT];
                 for (int t = 0; t < T; ++t) {
                     K::FusedGrArgs& x = a2[t];
                     x.R = o[0].R + (size_t) t * D2; x.R_out = o[0].R + (size_t) t * D2; x.apply = true;
@@ -383,12 +437,28 @@ int main(int argc, char** argv) {
                     x.w_down = (const uint16_t*) kd2; x.w_up = (const uint16_t*) ku2; x.w_inject = (const uint16_t*) ki2;
                     x.eps = EPS; x.lo = o[0].lo + (size_t) t * LR2; x.rs = o[0].rs + (size_t) t * HC;
                     x.inject_out = o[0].io + (size_t) t * HC; x.mixed = o[0].mix + (size_t) t * N2;
+                    a2_q8[t] = x;
+                    a2_q8[t].xq = dxq2 + (size_t) t * xq_row;
                 }
                 const double u8_cold = time_us([&] { K::hc8_gr_read_multi(a2, T, N2, HC, st, o[0].xn); }, 50, true);
                 const double u8_warm = time_us([&] { K::hc8_gr_read_multi(a2, T, N2, HC, st, o[0].xn); }, 50, false);
-                std::printf("read 2048x256 T %d: cold L2 %.2f us (%.0f GB/s of %.2f MB) | warm %.2f us\n",
-                            T, u8_cold, b8_2 / u8_cold / 1e3, b8_2 / 1e6, u8_warm);
+                const double sep_cold = time_us([&] {
+                    K::hc8_gr_read_multi(a2, T, N2, HC, st, o[0].xn);
+                    K::native_quantize_q8_1(o[0].mix, dxq2, N2, T, st);
+                }, 50, true);
+                const double fus_cold = time_us([&] { K::hc8_gr_read_multi(a2_q8, T, N2, HC, st, o[0].xn); }, 50, true);
+                const double sep_warm = time_us([&] {
+                    K::hc8_gr_read_multi(a2, T, N2, HC, st, o[0].xn);
+                    K::native_quantize_q8_1(o[0].mix, dxq2, N2, T, st);
+                }, 50, false);
+                const double fus_warm = time_us([&] { K::hc8_gr_read_multi(a2_q8, T, N2, HC, st, o[0].xn); }, 50, false);
+                std::printf("read 2048x256 T %d: cold %.2f us (%.0f GB/s of %.2f MB) | warm %.2f us | "
+                            "cold+q8 sep %.2f vs fused %.2f (%+.2f us) | warm+q8 sep %.2f vs fused %.2f (%+.2f us)\n",
+                            T, u8_cold, b8_2 / u8_cold / 1e3, b8_2 / 1e6, u8_warm,
+                            sep_cold, fus_cold, fus_cold - sep_cold,
+                            sep_warm, fus_warm, fus_warm - sep_warm);
             }
+            cudaFree(dxq2);
             cudaFree(dwd2); cudaFree(dwu2); cudaFree(dwi2);
         }
         for (int64_t T : {512, 2048, 8192}) {

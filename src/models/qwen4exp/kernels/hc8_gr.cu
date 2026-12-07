@@ -12,6 +12,8 @@
 // Every token's values come from the same operations in the same order whatever the token count, column, or xn_scratch.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -34,6 +36,14 @@ constexpr int DOWN_WPR = 4;
 constexpr int DOWN_THREADS = DOWN_WPR * 32;
 constexpr int UP_WARPS = 4;                    // 4 warps x 4 cols = 16 cols/CTA -> 128 CTAs at N=2048 (92.8% wave balance on 46 SMs)
 constexpr int UP_THREADS = UP_WARPS * 32;      // 128 threads
+constexpr int UP_Q8_WARPS = 8;                 // 8 warps x 4 cols = 32 cols/CTA = 1 full block_q8_1 -> 64 CTAs at N=2048
+constexpr int UP_Q8_THREADS = UP_Q8_WARPS * 32;// 256 threads
+
+struct Hc8Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Hc8Q81Block) == 36 && alignof(Hc8Q81Block) == 4);
 
 struct Hc8Gr {
     const float* R[MT];
@@ -44,6 +54,7 @@ struct Hc8Gr {
     float* rs[MT];
     float* inj_out[MT];
     float* mixed[MT];
+    Hc8Q81Block* xq[MT];
     float* xn;
     const float* w_norm;
     const int8_t* qd;
@@ -55,12 +66,55 @@ struct Hc8Gr {
     int sd_row, su_row, si_row;
     int T, n, hc, lr, ninj;
     bool apply;
+    bool write_q8;
     float eps;
 };
 
 __device__ __forceinline__ const float* src_of(const Hc8Gr& p, int t) { return p.apply ? p.R_out[t] : p.R[t]; }
 __device__ __forceinline__ float s8(uint32_t w, int j) { return (float) (int) (int8_t) (w >> (8 * j)); }
 __device__ __forceinline__ float f16f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+
+// Exact FTZ PTX primitives matching native_mmvq.cu (--use_fast_math) bit for bit on every finite/subnormal block.
+__device__ __forceinline__ float abs_ftz(float a) {
+    float r;
+    asm("abs.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
+    return r;
+}
+__device__ __forceinline__ float add_ftz(float a, float b) {
+    float r;
+    asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+__device__ __forceinline__ float max_ftz(float a, float b) {
+    float r;
+    asm("max.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+__device__ __forceinline__ float div_approx_ftz(float a, float b) {
+    float r;
+    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+__device__ __forceinline__ float q8_1_finite_ftz(float v) {
+    return abs_ftz(v) > kHalfMax ? copysignf(kHalfMax, v) : v;
+}
+__device__ __forceinline__ void hc8_q8_1_store_native(float xi, Hc8Q81Block* dst_row, int blk_idx, int lane) {
+    float amax = abs_ftz(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = max_ftz(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
+        sum = add_ftz(sum, __shfl_xor_sync(0xffffffffu, sum, o, 32));
+    }
+    const float d = q8_1_finite_ftz(div_approx_ftz(amax, 127.0f));
+    int8_t q = 0;
+    if (amax != 0.0f) {
+        const float qf = roundf(div_approx_ftz(xi, d));
+        q = (int8_t) (qf > 127.0f ? 127.0f : qf < -127.0f ? -127.0f : qf);
+    }
+    Hc8Q81Block* blk = dst_row + blk_idx;
+    blk->qs[lane] = q;
+    if (lane == 0) blk->ds = make_half2(__float2half(q8_1_finite_ftz(d)), __float2half(q8_1_finite_ftz(sum)));
+}
 
 // one CTA per (stream, token), vectorized float4 with register residency up to n <= 4096
 __device__ void hc8_norm(const Hc8Gr& p, int c, int t) {
@@ -373,6 +427,106 @@ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) {
     }
 }
 
+// 32-column (8-warp) variant of hc8_up_kernel for Half-0 / output_hc reads where mixed is immediately quantized to
+// block_q8_1: preserves the exact 8-lane sub-warp dot accumulation (bitwise identical mixed), stages the 32 columns per
+// token in conflict-free padded smix[TB][33], writes coalesced 32-lane mixed rows, and quantizes 1 block_q8_1 per token
+// inline without a separate native_quantize_q8_1 launch or global-memory round-trip.
+template <int TB>
+__global__ void __launch_bounds__(UP_Q8_THREADS) hc8_up_q8_kernel(Hc8Gr p) {
+    extern __shared__ __align__(16) float4 slo4[];   // [TB][ng * 9]
+    __shared__ float smix[TB][33];
+    constexpr int COLS_CTA = UP_Q8_WARPS * 4;        // 32 == G8
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int sub = lane >> 3, lane8 = lane & 7;
+    const int lr = p.lr, lr4 = lr >> 2, ng = lr >> 5;
+    const int stride_t = ng * 9;
+
+#pragma unroll
+    for (int t = 0; t < TB; ++t) {
+        const float* lo_t = p.lo[t];
+        float4* dst = slo4 + t * stride_t;
+        if ((reinterpret_cast<uintptr_t>(lo_t) & 15u) == 0) {
+            const float4* src = reinterpret_cast<const float4*>(lo_t);
+            for (int i = tid; i < lr4; i += UP_Q8_THREADS) {
+                const int g = i >> 3, k = i & 7;
+                dst[g * 9 + k] = __ldg(src + i);
+            }
+        } else {
+            for (int i = tid; i < lr4; i += UP_Q8_THREADS) {
+                const int g = i >> 3, k = i & 7;
+                const int off = i << 2;
+                dst[g * 9 + k] = make_float4(__ldg(lo_t + off + 0), __ldg(lo_t + off + 1),
+                                             __ldg(lo_t + off + 2), __ldg(lo_t + off + 3));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int col_local = warp * 4 + sub;
+    const int d0 = (int) blockIdx.x * COLS_CTA;
+    const int d = d0 + col_local;
+    const int D = p.n * p.hc;
+    float mix_t = 0.0f;
+
+#pragma unroll
+    for (int c = 0; c < MAX_HC; ++c) {
+        if (c >= p.hc) break;
+        const size_t row = (size_t) c * p.n + d;
+        const uint4* qr = reinterpret_cast<const uint4*>(p.qu + row * lr);
+        const uint16_t* sr = p.su + row * p.su_row;
+
+        float acc[TB];
+#pragma unroll
+        for (int t = 0; t < TB; ++t) acc[t] = 0.0f;
+
+        for (int g = lane8; g < ng; g += 8) {
+            const uint4 wa = __ldg(qr + 2 * g + 0);
+            const uint4 wb = __ldg(qr + 2 * g + 1);
+            const float sc = f16f(__ldg(sr + g));
+            const int goff = g * 9;
+            auto accum_u32 = [&](uint32_t wk, int k) {
+                const float q0 = s8(wk, 0) * sc, q1 = s8(wk, 1) * sc, q2 = s8(wk, 2) * sc, q3 = s8(wk, 3) * sc;
+#pragma unroll
+                for (int t = 0; t < TB; ++t) {
+                    const float4 l = slo4[t * stride_t + goff + k];
+                    float a = acc[t];
+                    a = fmaf(q0, l.x, a);
+                    a = fmaf(q1, l.y, a);
+                    a = fmaf(q2, l.z, a);
+                    a = fmaf(q3, l.w, a);
+                    acc[t] = a;
+                }
+            };
+            accum_u32(wa.x, 0); accum_u32(wa.y, 1); accum_u32(wa.z, 2); accum_u32(wa.w, 3);
+            accum_u32(wb.x, 4); accum_u32(wb.y, 5); accum_u32(wb.z, 6); accum_u32(wb.w, 7);
+        }
+        float my_dot = 0.0f;
+#pragma unroll
+        for (int t = 0; t < TB; ++t) {
+            float v = acc[t];
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane8 == t) my_dot = v;
+        }
+        if (lane8 < TB) {
+            const float xni = p.xn != nullptr
+                ? __ldg(p.xn + (size_t) lane8 * D + row)
+                : (src_of(p, lane8)[row] * __ldg(p.w_norm + row)) * p.rs[lane8][c];
+            mix_t = fmaf(xni, 1.0f / (1.0f + expf(-my_dot)), mix_t);
+        }
+    }
+    if (lane8 < TB) {
+        smix[lane8][col_local] = mix_t / (float) p.hc;
+    }
+    __syncthreads();
+    if (warp < TB) {
+        const float xi = smix[warp][lane];
+        p.mixed[warp][d0 + lane] = xi;
+        hc8_q8_1_store_native(xi, p.xq[warp], (int) blockIdx.x, lane);
+    }
+}
+
 // Generic fallback for non-32-aligned lr (rare synthetic geometries)
 __global__ void __launch_bounds__(256) hc8_up_generic_kernel(Hc8Gr p) {
     __shared__ __align__(16) float slo[MT * MAX_LR];
@@ -434,9 +588,16 @@ void launch_hc8_down_up(const Hc8Gr& p, cudaStream_t st) {
     }
     if (p.lr % G8 == 0) {
         const size_t up_smem = (size_t) TB * (size_t) (p.lr / G8) * 9 * sizeof(float4);
-        hc8_up_kernel<TB><<<(unsigned) ((p.n + UP_WARPS * 4 - 1) / (UP_WARPS * 4)), UP_THREADS, up_smem, st>>>(p);
+        if (p.write_q8) {
+            hc8_up_q8_kernel<TB><<<(unsigned) (p.n / (UP_Q8_WARPS * 4)), UP_Q8_THREADS, up_smem, st>>>(p);
+        } else {
+            hc8_up_kernel<TB><<<(unsigned) ((p.n + UP_WARPS * 4 - 1) / (UP_WARPS * 4)), UP_THREADS, up_smem, st>>>(p);
+        }
     } else {
         hc8_up_generic_kernel<<<(unsigned) ((p.n + 7) / 8), 256, 0, st>>>(p);
+        if (p.write_q8) {
+            for (int t = 0; t < TB; ++t) native_quantize_q8_1(p.mixed[t], p.xq[t], p.n, 1, st);
+        }
     }
 }
 
@@ -467,12 +628,13 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         const FusedGrArgs& x = a[t];
         if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed || (inj && !x.inject_out) || x.apply != a[0].apply ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
-            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm) {
+            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || ((x.xq != nullptr) != (a[0].xq != nullptr))) {
             basalt::log::error("basalt", "hc8_gr_read: invalid arguments for token %d", t);
             std::exit(1);
         }
         p.R[t] = x.R; p.R_out[t] = x.R_out; p.bo[t] = x.bo_prev; p.inj_prev[t] = x.inj_prev;
         p.lo[t] = x.lo; p.rs[t] = x.rs; p.inj_out[t] = x.inject_out; p.mixed[t] = x.mixed;
+        p.xq[t] = reinterpret_cast<Hc8Q81Block*>(x.xq);
     }
     p.xn = xn_scratch;
     p.w_norm = a[0].w_norm;
@@ -480,7 +642,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.qu = vu.q; p.su = vu.s; p.su_row = vu.srow;
     if (inj) { p.qi = vi.q; p.si = vi.s; p.si_row = vi.srow; }
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
-    p.apply = a[0].apply; p.eps = a[0].eps;
+    p.apply = a[0].apply; p.write_q8 = (a[0].xq != nullptr); p.eps = a[0].eps;
     cudaStream_t st = (cudaStream_t) stream;
     hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), NORM_THREADS, 0, st>>>(p);
     switch (n_tok) {

@@ -27,6 +27,9 @@ bool Verifier::WindowRecorder::head() {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
+        const bool head_gr_q8 = fuse_head_gr && !dec_hc && (N % 32 == 0) && v_.xq_ != nullptr &&
+                                v_.head_ != nullptr && v_.head_->loaded() && hc8_inline_q8_enabled();
+        const size_t xq_row_bytes = (size_t) (N / 32) * 36;
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -42,6 +45,7 @@ bool Verifier::WindowRecorder::head() {
                 a.rs = v_.rs_ + t * HC;
                 a.inject_out = v_.head_inj_;
                 a.mixed = v_.head_mixed_ + t * N;
+                a.xq = head_gr_q8 ? static_cast<uint8_t*>(v_.xq_) + (size_t) t * xq_row_bytes : nullptr;
             }
             if (dec_hc) {
                 HcFusedArgs h;
@@ -66,7 +70,7 @@ bool Verifier::WindowRecorder::head() {
         }
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
-                native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (!head_gr_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;

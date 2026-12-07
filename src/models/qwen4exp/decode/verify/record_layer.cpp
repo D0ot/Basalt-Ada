@@ -98,7 +98,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         }
         pending = false;
     }
-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+    const size_t xq_row_bytes = (size_t) (N / 32) * 36;
+    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr) {
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
@@ -108,6 +109,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+            a.xq = xq_out != nullptr ? static_cast<uint8_t*>(xq_out) + (size_t) t * xq_row_bytes : nullptr;
         }
         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (step * kProfPer + (half == 0 ? 27 : 30)));
@@ -123,6 +125,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         return h;
     };
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
+    const bool gr0_q8 = !dec_hc && (N % 32 == 0) && v_.xq_ != nullptr && hc8_inline_q8_enabled();
+    const bool have_xq = read_q8 || gr0_q8;
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && (NE == 512 || NE == 256) && (K == 10 || K == 8);
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
@@ -182,7 +186,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             h.pf[0] = wn[1]->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float);
             hc_fused_read(h, cs);
         } else {
-            gr_read_group(0, pending, v_.inj2_, v_.inj_);
+            gr_read_group(0, pending, v_.inj2_, v_.inj_, gr0_q8 ? v_.xq_ : nullptr);
         }
     }
     stamp(step, 1);
@@ -193,7 +197,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         }
     }
     if (gs_ring) {
-        if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+        if (!have_xq) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = step - step_lo;
         dec_moe_mix_publish(v_.xq_, v_.mixed_, n, (int) N, v_.gs_m_xq_ + (size_t) r * v_.dm_->xq_stride,
                             v_.gs_m_x_ + (size_t) r * v_.dm_->x_stride, v_.dm_->m_w + 48, (uint32_t) (r + 1), gs_split, cs);
@@ -217,9 +221,9 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         if (mid_ok) {
             // the middle ran in the mid chain
         } else if (!is_qsa_layer(g, l)) {
-            if (!gdn(l, v, read_q8, gs_split)) return false;
+            if (!gdn(l, v, have_xq, gs_split)) return false;
         } else {
-            if (!qsa(l, v, read_q8)) return false;
+            if (!qsa(l, v, have_xq)) return false;
         }
     } catch (const std::exception& e) {
         err = "verify layer " + std::to_string(l) + ": " + e.what();

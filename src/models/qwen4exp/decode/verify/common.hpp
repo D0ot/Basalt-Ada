@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -70,5 +71,15 @@ void note_fallback(const char* what, int a, int b);
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
 void dense_proj_w(int bit, const WeightRef* w, const float* x_f32, const void* xq, float* y, int n_in, int n_out, int n, void* s);
 double card_bandwidth(int dev);
+
+// BASALT_HC8_ATTN_Q8 (default 1): fuse inline block_q8_1 activation quantization into hc8_up on Half-0 (GDN/QSA) and
+// output_hc reads where mixed is immediately quantized to v_.xq_; set BASALT_HC8_ATTN_Q8=0 for zero-rebuild A/B checks.
+inline bool hc8_inline_q8_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_HC8_ATTN_Q8");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
 
 }  // namespace basalt::core::verify_detail
