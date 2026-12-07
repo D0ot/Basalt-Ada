@@ -126,6 +126,13 @@ int main() {
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
     }
     {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
+        int cc_major = 0;
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+        const bool has_clusters = false;
+#else
+        const bool has_clusters = cc_major >= 9;
+#endif
         const int HV = 48, N = 2 * HV;
         std::vector<uint16_t> w((size_t) N * H);
         for (auto& v : w) v = bf(0.02f * nd(rng));
@@ -142,11 +149,12 @@ int main() {
             cudaMalloc(&dg0, (size_t) Tc * HV * 4);
             cudaMalloc(&db0, (size_t) Tc * HV * 4);
             cudaMalloc(&dab, (size_t) Tc * N * 4);
-            basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
+            if (has_clusters) basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
             basalt::kernels::bf16_rows_dot(dx, dw, dab, Tc, N, H, S);
             basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S);
-            auto g = down(dg, (size_t) Tc * HV), b = down(db, (size_t) Tc * HV), g0 = down(dg0, (size_t) Tc * HV),
-                 b0 = down(db0, (size_t) Tc * HV);
+            auto g = has_clusters ? down(dg, (size_t) Tc * HV) : std::vector<float>();
+            auto b = has_clusters ? down(db, (size_t) Tc * HV) : std::vector<float>();
+            auto g0 = down(dg0, (size_t) Tc * HV), b0 = down(db0, (size_t) Tc * HV);
             std::vector<float> gg, bb, gg0, bb0;
             std::vector<double> wg, wb;
             for (int t = 0; t < Tc; t += (Tc > 100 ? 7 : 1))
@@ -159,12 +167,18 @@ int main() {
                     const double v = a + dt[h];
                     wg.push_back((v > 20 ? v : std::log1p(std::exp(v))) * sa[h]);
                     wb.push_back(1.0 / (1.0 + std::exp(-bs)));
-                    gg.push_back(g[(size_t) t * HV + h]); bb.push_back(b[(size_t) t * HV + h]);
+                    if (has_clusters) {
+                        gg.push_back(g[(size_t) t * HV + h]); bb.push_back(b[(size_t) t * HV + h]);
+                    }
                     gg0.push_back(g0[(size_t) t * HV + h]); bb0.push_back(b0[(size_t) t * HV + h]);
                 }
-            std::printf("T = %d  new kernel:\n", Tc);
-            report("  gdn_gating_proj g", gg, wg, 3e-4);
-            report("  gdn_gating_proj beta", bb, wb, 3e-5);
+            if (has_clusters) {
+                std::printf("T = %d  new kernel:\n", Tc);
+                report("  gdn_gating_proj g", gg, wg, 3e-4);
+                report("  gdn_gating_proj beta", bb, wb, 3e-5);
+            } else {
+                std::printf("T = %d  gdn_gating_proj: SKIP (requires sm_90+ thread-block clusters)\n", Tc);
+            }
             std::printf("T = %d  old bf16_rows_dot + gdn_gates:\n", Tc);
             report("  old g", gg0, wg, 3e-4);
             report("  old beta", bb0, wb, 3e-5);
@@ -172,7 +186,7 @@ int main() {
                 cudaEvent_t e0, e1;
                 cudaEventCreate(&e0); cudaEventCreate(&e1);
                 const int R = 200;
-                for (int pass = 0; pass < 2; ++pass) {
+                for (int pass = 0; pass < (has_clusters ? 2 : 1); ++pass) {
                     cudaEventRecord(e0, S);
                     for (int r = 0; r < R; ++r) {
                         if (pass == 0) {
@@ -466,6 +480,48 @@ int main() {
             cudaFree(dy_1024);
             cudaFree(dy_3072);
         }
+    }
+    {   // DFlash2 fused elementwise tails: swiglu_bf16, dyn_conv2_bf16, dyn_conv2_add bitwise parity
+        const int B = 8, H = 2048, FF = 6144, grp = 16, groups = H / grp, ld_dyn = 4 * groups;
+        auto g = randn((size_t) B * FF), u = randn((size_t) B * FF);
+        float *dg = up(g), *du = up(u), *dh_ref = nullptr;
+        uint16_t *dh_bf_ref = nullptr, *dh_bf = nullptr;
+        cudaMalloc(&dh_ref, (size_t) B * FF * 4);
+        cudaMalloc(&dh_bf_ref, (size_t) B * FF * 2);
+        cudaMalloc(&dh_bf, (size_t) B * FF * 2);
+        basalt::kernels::swiglu_scaled(dg, du, nullptr, nullptr, dh_ref, B, FF, FF, S);
+        basalt::kernels::to_bf16(dh_ref, dh_bf_ref, (int64_t) B * FF, S);
+        basalt::kernels::swiglu_bf16(dg, du, dh_bf, B, FF, FF, S);
+        std::vector<uint16_t> h1(B * FF), h2(B * FF);
+        cudaStreamSynchronize(S);
+        cudaMemcpy(h1.data(), dh_bf_ref, h1.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h2.data(), dh_bf, h2.size() * 2, cudaMemcpyDeviceToHost);
+        const bool sw_ok = std::memcmp(h1.data(), h2.data(), h1.size() * 2) == 0;
+        std::printf("swiglu_bf16           %s\n", sw_ok ? "bitwise" : "FAIL");
+        if (!sw_ok) ++fails;
+        cudaFree(dg); cudaFree(du); cudaFree(dh_ref); cudaFree(dh_bf_ref); cudaFree(dh_bf);
+
+        auto x = randn((size_t) B * H), dyn = randn((size_t) B * ld_dyn, 0.2f), base = randn((size_t) 2 * H, 0.5f), res = randn((size_t) B * H);
+        float *dx = up(x), *ddyn = up(dyn), *dbase = up(base), *dtmp = nullptr, *dr1 = up(res), *dr2 = up(res);
+        uint16_t *dc_ref = nullptr, *dc_bf = nullptr;
+        cudaMalloc(&dtmp, (size_t) B * H * 4);
+        cudaMalloc(&dc_ref, (size_t) B * H * 2);
+        cudaMalloc(&dc_bf, (size_t) B * H * 2);
+        basalt::kernels::dyn_conv2(dx, ddyn, ld_dyn, dbase, dtmp, B, H, grp, S);
+        basalt::kernels::to_bf16(dtmp, dc_ref, (int64_t) B * H, S);
+        basalt::kernels::dyn_conv2_bf16(dx, ddyn, ld_dyn, dbase, dc_bf, B, H, grp, S);
+        basalt::kernels::add_scaled(dr1, dtmp, nullptr, (int64_t) B * H, S);
+        basalt::kernels::dyn_conv2_add(dx, ddyn, ld_dyn, dbase, dr2, B, H, grp, S);
+        std::vector<uint16_t> c1(B * H), c2(B * H);
+        cudaStreamSynchronize(S);
+        cudaMemcpy(c1.data(), dc_ref, c1.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(c2.data(), dc_bf, c2.size() * 2, cudaMemcpyDeviceToHost);
+        auto r1 = down(dr1, (size_t) B * H), r2 = down(dr2, (size_t) B * H);
+        const bool cb_ok = std::memcmp(c1.data(), c2.data(), c1.size() * 2) == 0;
+        const bool ca_ok = std::memcmp(r1.data(), r2.data(), r1.size() * 4) == 0;
+        std::printf("dyn_conv2_bf16/add    %s\n", (cb_ok && ca_ok) ? "bitwise" : "FAIL");
+        if (!(cb_ok && ca_ok)) ++fails;
+        cudaFree(dx); cudaFree(ddyn); cudaFree(dbase); cudaFree(dtmp); cudaFree(dr1); cudaFree(dr2); cudaFree(dc_ref); cudaFree(dc_bf);
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
