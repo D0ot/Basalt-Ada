@@ -24,7 +24,6 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head
 constexpr int CHUNK = 64;        // cells per block (the reference's chunk: the partial sums depend on it)
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -89,7 +88,7 @@ __device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::); }
 
 // Shared chunk rows hold the pool's fp16, int8 or packed Q4_0 data. Only int8 stages separate scales.
-template <int KV_MODE> struct ChunkSmem {
+template <int KV_MODE, int G = 12> struct ChunkSmem {
     static constexpr int Q4_ROW = (HD / QK4_0) * sizeof(block_q4_0);
     static constexpr int ROW = KV_MODE == 0 ? HD * 2 : KV_MODE == 5 ? Q4_ROW : HD;
     static constexpr int NS = KV_MODE == 5 ? 1 : NSC;
@@ -120,8 +119,8 @@ struct AttnArgs {
 };
 
 // k8 of the row's dimensions [d0, d0+8) as the reference's load8 computes them
-template <int KV_MODE>
-__device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE>& sm, int c, int d0, float* out) {
+template <int KV_MODE, int G>
+__device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE, G>& sm, int c, int d0, float* out) {
     if constexpr (KV_MODE == 0) {
         const uint4 raw = *reinterpret_cast<const uint4*>(&sm.k[c][d0 * 2]);
         const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
@@ -152,10 +151,10 @@ __device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE>& sm, int c, int
 }
 
 // One chunk of one query and KV head: partial acc / max / sum for the 12 query heads, as attn_chunk_kernel.
-template <int KV_MODE, bool SEG>
-__device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int kvh, int qi, ChunkSmem<KV_MODE>& sm) {
+template <int KV_MODE, bool SEG, int G = 12>
+__device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int kvh, int qi, ChunkSmem<KV_MODE, G>& sm) {
     const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[qi].slot].pools() : a.p;
-    constexpr int ROW = ChunkSmem<KV_MODE>::ROW;
+    constexpr int ROW = ChunkSmem<KV_MODE, G>::ROW;
     constexpr int PER = ROW / 16;
     const float* q = a.q + (size_t) qi * (size_t) (a.n_kv_heads * G) * HD;
     const int32_t* ids = a.ids + (size_t) qi * (size_t) a.cap;
@@ -314,10 +313,12 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
             v0 = (float) (int8_t) (raw & 0xff) * sc;
             v1 = (float) (int8_t) (raw >> 8) * sc;
         }
-        const float4 w0 = *reinterpret_cast<const float4*>(&sm.spt[c][0]);
-        const float4 w1 = *reinterpret_cast<const float4*>(&sm.spt[c][4]);
-        const float4 w2 = *reinterpret_cast<const float4*>(&sm.spt[c][8]);
-        const float w[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
+        float w[G];
+#pragma unroll
+        for (int i = 0; i < G; i += 4) {
+            const float4 wf = *reinterpret_cast<const float4*>(&sm.spt[c][i]);
+            w[i + 0] = wf.x; w[i + 1] = wf.y; w[i + 2] = wf.z; w[i + 3] = wf.w;
+        }
 #pragma unroll
         for (int i = 0; i < G; ++i) {
             acc[i][0] = fmaf(w[i], v0, acc[i][0]);
@@ -351,6 +352,7 @@ __device__ __forceinline__ float gate_fast(float x, float raw) {
 
 
 // One query head of one query: merge the chunks the width reaches, as attn_merge_kernel (which skips the rest).
+template <int G = 12>
 __device__ __forceinline__ void attn_merge_dev(const AttnArgs& a, int h, int qi, float* s_w, float* s_l, float* s_red) {
     const float* part_acc = a.scratch + (size_t) qi * (size_t) a.stride;
     const float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
@@ -457,6 +459,7 @@ __device__ __forceinline__ void mma_16816(float* d, const uint32_t* a, uint32_t 
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
+template <int G = 12>
 __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     DSmem& sm = *reinterpret_cast<DSmem*>(smem_raw);
@@ -637,6 +640,7 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
 
 // The draft kernel's merge: four chunk groups per head work in parallel (thread: 4 dimensions of one group), then the
 // groups are added.  The order differs from attn_merge_dev's, which only the draft layer sees.
+template <int G = 12>
 __global__ void __launch_bounds__(THREADS) draft_merge(AttnArgs a) {
     extern __shared__ __align__(16) float msm[];
     float* s_w = msm;
@@ -704,19 +708,20 @@ __global__ void __launch_bounds__(THREADS) draft_merge(AttnArgs a) {
 
 // the int8 rows' block is small enough for two per multiprocessor: a decode window's chunk blocks (3 queries x 2 KV heads x
 // 33 chunks) then all run at once
-template <int KV_MODE, bool SEG>
+template <int KV_MODE, bool SEG, int G = 12>
 __global__ void __launch_bounds__(THREADS, KV_MODE == 1 ? 2 : 1) attn_chunk_v2(AttnArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     pdl_launch_dependents();
     pdl_wait();
-    attn_chunk_dev<KV_MODE, SEG>(a, blockIdx.x, blockIdx.y, blockIdx.z, *reinterpret_cast<ChunkSmem<KV_MODE>*>(smem_raw));
+    attn_chunk_dev<KV_MODE, SEG, G>(a, blockIdx.x, blockIdx.y, blockIdx.z, *reinterpret_cast<ChunkSmem<KV_MODE, G>*>(smem_raw));
 }
 
+template <int G = 12>
 __global__ void __launch_bounds__(THREADS) attn_merge_v2(AttnArgs a) {
     extern __shared__ __align__(16) float msm[];
     pdl_launch_dependents();
     pdl_wait();
-    attn_merge_dev(a, blockIdx.x, blockIdx.y, msm, msm + a.n_chunks, msm + 2 * a.n_chunks);
+    attn_merge_dev<G>(a, blockIdx.x, blockIdx.y, msm, msm + a.n_chunks, msm + 2 * a.n_chunks);
 }
 
 bool a16(const void* p) { return ((uintptr_t) p & 15) == 0; }
@@ -730,7 +735,7 @@ int kv_mode_of(const QsaAttnPools& p) {
     return (p.k_pool != nullptr && p.v_pool != nullptr && a16(p.k_pool) && a16(p.v_pool)) ? 0 : -1;
 }
 // the dynamic shared memory opt-in, once per device
-template <int MODE> void opt_in(void (*kernel)(AttnArgs), size_t bytes) {
+template <int MODE, int G = 12> void opt_in(void (*kernel)(AttnArgs), size_t bytes) {
     static std::atomic<bool> done[64];
     const int dev = opt_in_device("qsa_dec_attn");
     if (!done[dev].load(std::memory_order_acquire)) {
@@ -740,10 +745,58 @@ template <int MODE> void opt_in(void (*kernel)(AttnArgs), size_t bytes) {
     }
 }
 
+bool qsa_g_supported(const QsaShapes& s) {
+    return s.n_head_kv > 0 && (s.n_head == 8 * s.n_head_kv || s.n_head == 12 * s.n_head_kv);
+}
+
+template <int G>
+void launch_qsa_dec_attn_g(int mode, AttnArgs& a, const QsaShapes& s, int64_t n_q, int64_t cap, cudaStream_t st,
+                           void* merge_after) {
+    const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    if (mode == 5) {
+        constexpr size_t bytes = sizeof(ChunkSmem<5, G>);
+        opt_in<5, G>(attn_chunk_v2<5, false, G>, bytes);
+        launch_pdl(attn_chunk_v2<5, false, G>, grid, dim3(THREADS), bytes, st, a);
+    } else if (mode == 1 && n_q == 1 && cap >= 8192) {
+        a.chunk = 0;
+        constexpr size_t bytes = sizeof(DSmem);
+        opt_in<9, G>(draft_attn_chunk<G>, bytes);
+        launch_pdl(draft_attn_chunk<G>, dim3((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u), dim3(DTHREADS), bytes, st, a);
+    } else if (mode == 1) {
+        constexpr size_t bytes = sizeof(ChunkSmem<1, G>);
+        opt_in<1, G>(attn_chunk_v2<1, false, G>, bytes);
+        launch_pdl(attn_chunk_v2<1, false, G>, grid, dim3(THREADS), bytes, st, a);
+    } else {
+        constexpr size_t bytes = sizeof(ChunkSmem<0, G>);
+        opt_in<0, G>(attn_chunk_v2<0, false, G>, bytes);
+        launch_pdl(attn_chunk_v2<0, false, G>, grid, dim3(THREADS), bytes, st, a);
+    }
+    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);
+    if (merge_after != nullptr) cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
+    if (a.chunk == 0) launch_pdl(draft_merge<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+    else launch_pdl(attn_merge_v2<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+}
+
+template <int G>
+void launch_qsa_dec_attn_seg_g(bool int8, const AttnArgs& a, const QsaShapes& s, int64_t n_q, cudaStream_t st) {
+    const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    if (int8) {
+        constexpr size_t bytes = sizeof(ChunkSmem<1, G>);
+        opt_in<2, G>(attn_chunk_v2<1, true, G>, bytes);
+        launch_pdl(attn_chunk_v2<1, true, G>, grid, dim3(THREADS), bytes, st, a);
+    } else {
+        constexpr size_t bytes = sizeof(ChunkSmem<0, G>);
+        opt_in<3, G>(attn_chunk_v2<0, true, G>, bytes);
+        launch_pdl(attn_chunk_v2<0, true, G>, grid, dim3(THREADS), bytes, st, a);
+    }
+    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);
+    launch_pdl(attn_merge_v2<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+}
+
 }  // namespace
 
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
-    return s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && kv_mode_of(pools) >= 0 &&
+    return s.head_dim == HD && qsa_g_supported(s) && kv_mode_of(pools) >= 0 &&
            pools.page_table != nullptr;
 }
 
@@ -767,36 +820,8 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
-    const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (mode == 5) {   // Q4_0 stores rotated keys, so the unrotated draft path never uses it.
-        constexpr size_t bytes = sizeof(ChunkSmem<5>);
-        opt_in<5>(attn_chunk_v2<5, false>, bytes);
-        launch_pdl(attn_chunk_v2<5, false>, grid, dim3(THREADS), bytes, st, a);
-    } else if (mode == 1 && n_q == 1 && cap >= 8192) {   // the draft layer's wide window (verify's cap is a few thousand cells)
-        a.chunk = 0;
-        constexpr size_t bytes = sizeof(DSmem);
-        static std::atomic<bool> done[64];
-        const int dev = opt_in_device("draft_attn");
-        if (!done[dev].load(std::memory_order_acquire)) {
-            opt_in_check(cudaFuncSetAttribute(draft_attn_chunk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes),
-                         "draft_attn");
-            cudaFuncSetAttribute(draft_attn_chunk, cudaFuncAttributePreferredSharedMemoryCarveout, 100);   // a hint
-            done[dev].store(true, std::memory_order_release);
-        }
-        launch_pdl(draft_attn_chunk, dim3((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u), dim3(DTHREADS), bytes, st, a);
-    } else if (mode == 1) {
-        constexpr size_t bytes = sizeof(ChunkSmem<1>);
-        opt_in<1>(attn_chunk_v2<1, false>, bytes);
-        launch_pdl(attn_chunk_v2<1, false>, grid, dim3(THREADS), bytes, st, a);
-    } else {
-        constexpr size_t bytes = sizeof(ChunkSmem<0>);
-        opt_in<0>(attn_chunk_v2<0, false>, bytes);
-        launch_pdl(attn_chunk_v2<0, false>, grid, dim3(THREADS), bytes, st, a);
-    }
-    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);
-    if (merge_after != nullptr) cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
-    if (a.chunk == 0) launch_pdl(draft_merge, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
-    else launch_pdl(attn_merge_v2, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+    if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_g<8>(mode, a, s, n_q, cap, st, merge_after);
+    else launch_qsa_dec_attn_g<12>(mode, a, s, n_q, cap, st, merge_after);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_dec_attn: %s", cudaGetErrorString(e));
@@ -808,7 +833,7 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                       const float* q_full, float* attn_gated, void* xq) {
     if (n_q <= 0) return;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+    if (s.head_dim != HD || !qsa_g_supported(s) || cap <= 0 || !scratch || !ids || !steps ||
         n_q > 65535 || t.n_rows < n_q) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported geometry, table or buffers");
         std::exit(1);
@@ -824,18 +849,8 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
-    const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (int8) {
-        constexpr size_t bytes = sizeof(ChunkSmem<1>);
-        opt_in<2>(attn_chunk_v2<1, true>, bytes);
-        launch_pdl(attn_chunk_v2<1, true>, grid, dim3(THREADS), bytes, st, a);
-    } else {
-        constexpr size_t bytes = sizeof(ChunkSmem<0>);
-        opt_in<3>(attn_chunk_v2<0, true>, bytes);
-        launch_pdl(attn_chunk_v2<0, true>, grid, dim3(THREADS), bytes, st, a);
-    }
-    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);
-    launch_pdl(attn_merge_v2, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+    if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_seg_g<8>(int8, a, s, n_q, st);
+    else launch_qsa_dec_attn_seg_g<12>(int8, a, s, n_q, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: %s", cudaGetErrorString(e));
