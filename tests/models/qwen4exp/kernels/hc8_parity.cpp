@@ -237,6 +237,8 @@ int main(int argc, char** argv) {
         expect(ok2, "2048x256 bitwise independence");
 
         // Inline q8_1 activation quantization parity against native_quantize_q8_1 (incl. subnormals & subsets)
+        cudaStream_t st_q8 = nullptr;
+        cudaStreamCreate(&st_q8);
         const size_t xq_row = K::native_q8_1_bytes(N2, 1);
         uint8_t *dxq_fused = nullptr, *dxq_ref = nullptr;
         cudaMalloc((void**) &dxq_fused, (size_t) TM * xq_row);
@@ -257,16 +259,16 @@ int main(int argc, char** argv) {
                 x.inject_out = out.io + (size_t) t * HC; x.mixed = out.mix + (size_t) t * N2;
                 x.xq = xq_buf + (size_t) t * xq_row;
             }
-            expect(K::hc8_gr_read_multi(a, (int) tok.size(), N2, HC, nullptr, xn_buf), "hc8_gr_read_multi 2048 q8");
-            cudaDeviceSynchronize();
+            expect(K::hc8_gr_read_multi(a, (int) tok.size(), N2, HC, st_q8, xn_buf), "hc8_gr_read_multi 2048 q8");
+            cudaStreamSynchronize(st_q8);
         };
         bool ok_q8 = true;
         for (int inject : {1, 0}) {
             run2048_q8(o[2], dxq_fused, all, true, o[2].xn, inject != 0);
             const std::vector<float> q8_mix = get(o[2].mix, (size_t) TM * N2);
             ok_q8 = ok_q8 && std::memcmp(q8_mix.data(), ref_mix.data(), (size_t) TM * N2 * 4) == 0;
-            K::native_quantize_q8_1(o[2].mix, dxq_ref, N2, TM, nullptr);
-            cudaDeviceSynchronize();
+            K::native_quantize_q8_1(o[2].mix, dxq_ref, N2, TM, st_q8);
+            cudaStreamSynchronize(st_q8);
             std::vector<uint8_t> hq_f((size_t) TM * xq_row), hq_r((size_t) TM * xq_row);
             cudaMemcpy(hq_f.data(), dxq_fused, hq_f.size(), cudaMemcpyDeviceToHost);
             cudaMemcpy(hq_r.data(), dxq_ref, hq_r.size(), cudaMemcpyDeviceToHost);
@@ -284,6 +286,7 @@ int main(int argc, char** argv) {
         }
         std::printf("read 2048x256 inline q8_1 vs native_quantize_q8_1: %s\n", ok_q8 ? "bitwise" : "DIFFERS");
         expect(ok_q8, "2048x256 inline q8_1 bitwise parity");
+        cudaStreamDestroy(st_q8);
         cudaFree(dxq_fused); cudaFree(dxq_ref);
         cudaFree(dwd2); cudaFree(dwu2); cudaFree(dwi2);
     }
