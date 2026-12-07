@@ -82,4 +82,15 @@ inline bool hc8_inline_q8_enabled() {
     return on;
 }
 
+// BASALT_HC8_FFN_Q8 (default 1): fuse inline IEEE block_q8_1 quantization into hc8_up on Half-1 (MoE FFN, writing
+// v_.nat_xq_) and unlock 40-layer dec_moe_glue on NE=256 (eliminating 2 dm_route_kernel launches + 2 inter-stream
+// event waits per layer); set BASALT_HC8_FFN_Q8=0 for zero-rebuild A/B ablation against the v11 route+grouped path.
+inline bool hc8_ffn_q8_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_HC8_FFN_Q8");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 }  // namespace basalt::core::verify_detail

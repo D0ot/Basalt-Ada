@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/fused_gr.cu - see include/basalt/models/qwen4exp/kernels/fused_gr.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
@@ -836,11 +837,15 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             contig = (a[t].mixed == a[0].mixed + (size_t) t * cur_n) &&
                      (reinterpret_cast<const uint8_t*>(a[t].xq) == reinterpret_cast<const uint8_t*>(a[0].xq) + (size_t) t * xq_row);
         }
-        if (contig) {
-            native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
+        if (contig && a[0].xq_ieee == a[n_tok - 1].xq_ieee) {
+            if (a[0].xq_ieee) quantize_q8_1_rows(a[0].mixed, n_tok, cur_n, a[0].xq, stream);
+            else native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
         } else {
             for (int t = 0; t < n_tok; ++t) {
-                if (a[t].xq != nullptr) native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, stream);
+                if (a[t].xq != nullptr) {
+                    if (a[t].xq_ieee) quantize_q8_1_rows(a[t].mixed, 1, cur_n, a[t].xq, stream);
+                    else native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, stream);
+                }
             }
         }
     }
@@ -877,7 +882,10 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         basalt::log::error("basalt", "fused_gr_read: unsupported geometry (n_embd %d, hc_lr %d)", cur_n, cur_lr);
         std::exit(1);
     }
-    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, stream);
+    if (a.xq != nullptr) {
+        if (a.xq_ieee) quantize_q8_1_rows(a.mixed, 1, cur_n, a.xq, stream);
+        else native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, stream);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));

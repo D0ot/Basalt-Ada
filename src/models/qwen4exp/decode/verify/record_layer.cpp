@@ -99,7 +99,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         pending = false;
     }
     const size_t xq_row_bytes = (size_t) (N / 32) * 36;
-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr) {
+    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr, bool xq_ieee = false) {
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
@@ -110,6 +110,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
             a.xq = xq_out != nullptr ? static_cast<uint8_t*>(xq_out) + (size_t) t * xq_row_bytes : nullptr;
+            a.xq_ieee = xq_out != nullptr && xq_ieee;
         }
         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (step * kProfPer + (half == 0 ? 27 : 30)));
@@ -242,17 +243,21 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     // the ring on its own stream, forked after the router, joined where the side branch is
     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
     ring_fork = pk_ring;
+    const bool can_gr1_q8 = !dec_hc_ffn && (N % 32 == 0) && v_.nat_xq_ != nullptr && hc8_ffn_q8_enabled();
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc_ffn && router_multi && NE == 512 && hc_fused_q8_rows_ok()) {
+    if (pk_ring && v_.dm_->ptab0 != nullptr && router_multi &&
+        ((dec_hc_ffn && NE == 512 && hc_fused_q8_rows_ok()) || (can_gr1_q8 && NE == 256))) {
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
-    // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
-    // its three projections (gate and up side by side), and post's combine applies the gate
+    const bool gr1_q8 = can_gr1_q8 && (glue_on || (!dm && basalt::kernels::cpu::expert_layout().native));
+    // the read's router items also dot the shared expert's gate input and write its q8_1 rows (hc_fused_read only):
+    // on !dec_hc_ffn, shared_expert_multi runs concurrently on sh_stream using its own disjoint v_.sh_xq_ scratch.
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
-    sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    sh_read = glue_on && dec_hc_ffn && NE == 512 && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
+              ((uintptr_t) w_gi->data & 15u) == 0;
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc_ffn) {
@@ -279,7 +284,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             if (next_norm != nullptr) { h.pf[0] = next_norm->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float); }
             hc_fused_read(h, cs);
         } else {
-            gr_read_group(1, true, v_.inj_, v_.inj2_);
+            gr_read_group(1, true, v_.inj_, v_.inj2_, gr1_q8 ? v_.nat_xq_ : nullptr, gr1_q8);
         }
     }
     if (sh_fork) {
@@ -346,10 +351,11 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         PdlScope pr(false);   // after the router's kernel: a plain launch
-        if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
+        if (glue_on) {   // the ring's work inside post's gate/up launch (counted on hc_fused, direct dm_glue_ring on hc8)
             glue_ring = ra;
             glue_ring.mode = 2; glue_ring.kinds = true;
-            glue_ring.pub_ctr = v_.dm_->pub + 4 * r; glue_ring.pub_target = hc_fused_pub_arrivals();
+            glue_ring.pub_ctr = dec_hc_ffn ? (v_.dm_->pub + 4 * r) : nullptr;
+            glue_ring.pub_target = dec_hc_ffn ? hc_fused_pub_arrivals() : 0;
             ring_fork = false;
         } else if (pk_ring) {   // the ring beside, CUDA0's plan and rows here
             cudaEventRecord(v_.ev_ring_, cs);
@@ -408,9 +414,10 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
         }
     }
-    if (dm) {}   // the route kernel wrote nat_xq_
-    else if (basalt::kernels::cpu::expert_layout().native)
-        quantize_q8_1_rows(xm, n, N, v_.nat_xq_, cs);
+    if (dm) {}   // the route kernel (or gr1_q8 inline hc8_up_q8) wrote nat_xq_
+    else if (basalt::kernels::cpu::expert_layout().native) {
+        if (!gr1_q8) quantize_q8_1_rows(xm, n, N, v_.nat_xq_, cs);
+    }
     else
         quantize_q8_0_scaled(xm, v_.hit_xq_, v_.hit_xs_, (int64_t) n * N, cs);
     stamp(step, 18);
