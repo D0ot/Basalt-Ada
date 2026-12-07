@@ -24,6 +24,8 @@ int model(Context& context) {
                 g = geometry_from_gguf(model_gguf);
                 K = g.n_expert_used;
                 basalt::core::set_active_geometry(g);
+                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.context_length"); v && v->is_num() && v->num() >= 1.0)
+                    rope_cfg.orig_ctx = v->num();
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's geometry from %s: %s",

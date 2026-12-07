@@ -516,7 +516,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) s.idx_dim * 4;                                             // dead
     if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope && !elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
+    (void) with_rope;   // every qwen4exp runtime RoPE kernel computes angles analytically (rope_table_for() returns {})
     n += basalt::kernels::qsa_step_bytes();                                    // counts
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -547,7 +547,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_arena = nullptr;
-    std::vector<uint8_t> rope_cos_host, rope_sin_host;   // the rope table, kept to fill the arena as it grows
+    (void) share_rope;   // every qwen4exp runtime RoPE kernel is analytic; cos_tab/sin_tab are never read
     if (kv_elastic_state(s, p)) {
         // the same arrays, each in its own reserved range: per page, the row bytes of each array
         const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
@@ -558,34 +558,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         else if (st.kv_int8) page_bytes = {code, code, scale, scale};
         else page_bytes = {code * 2, code * 2};
         const size_t n_kv = page_bytes.size();
-        // then the indexer's pooled keys (one row per idx_block cells, two spare rows past the last block) and, for
-        // the state that owns the rope table, its cos and sin rows
-        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+        // then the indexer's pooled keys (one row per idx_block cells, two spare rows past the last block)
+        const uint64_t row = (uint64_t) s.idx_dim * 4;
         page_bytes.push_back((uint64_t) (s.page_size / s.idx_block) * row);
         std::vector<uint64_t> tails(page_bytes.size(), 0);
         tails.back() = 2 * row;
-        if (share_rope == nullptr) {
-            page_bytes.push_back((uint64_t) s.page_size * rope_row);
-            page_bytes.push_back((uint64_t) s.page_size * rope_row);
-            tails.resize(page_bytes.size(), 0);
-        }
-        // the table is built on the host (as below) and kept by the arena, which fills each page it maps from it
-        if (share_rope == nullptr) {
-            rope_cos_host.resize((size_t) max_cells * rope_row);
-            rope_sin_host.resize((size_t) max_cells * rope_row);
-            basalt::kernels::build_rope_table((int) s.n_rot, basalt::kernels::rope_scaling(), (int) max_cells,
-                                              (float*) rope_cos_host.data(), (float*) rope_sin_host.data());
-        }
         KvArena* a = new KvArena();
         std::string err;
         if (!a->open(page_bytes, pages, s.page_size, err, tails)) {
             basalt::log::error("basalt", "elastic KV: %s", err.c_str());
             delete a;
             return 0;
-        }
-        if (share_rope == nullptr) {
-            a->set_contents(n_kv + 1, std::move(rope_cos_host));
-            a->set_contents(n_kv + 2, std::move(rope_sin_host));
         }
         // mapped on the floor's grid: a deep request's pages go back to a shallower one, or to a streamed slot pool
         a->set_extent_cells(g_kv_elastic);
@@ -596,10 +579,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         st.kv_arena = a;
         st.idx_pooled = (float*) a->array(n_kv);
-        if (share_rope == nullptr) {
-            st.cos_tab = (float*) a->array(n_kv + 1);
-            st.sin_tab = (float*) a->array(n_kv + 2);
-        }
         if (st.kv_hybrid) {
             st.k_q = (int8_t*) a->array(0); st.k_scale = (uint16_t*) a->array(1); st.v_q4 = a->array(2);
         } else if (st.kv_q4) {
@@ -651,13 +630,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_pooled_rows = p.pooled_rows;
     if (st.kv_arena == nullptr) st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
     st.idx_block_pos = c.take<int32_t>(1);
-    if (share_rope != nullptr) {
-        st.cos_tab = share_rope->cos_tab;
-        st.sin_tab = share_rope->sin_tab;
-    } else if (st.kv_arena == nullptr) {
-        st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
-        st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
-    }
+    st.cos_tab = nullptr;
+    st.sin_tab = nullptr;
+    st.owns_rope = false;
     st.step = c.take<int32_t>((uint64_t) basalt::kernels::kStepCount);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
@@ -698,22 +673,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
         }
     }
-    // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
-    // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
-    // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
-    // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
-    if (share_rope == nullptr) {
-        if (st.kv_arena == nullptr) {   // an elastic state's arena is filled from the table as it maps
-            std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
-            basalt::kernels::build_rope_table((int) s.n_rot, basalt::kernels::rope_scaling(), (int) max_cells,
-                                              hc.data(), hs.data());
-            basalt::core::device_copy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
-            basalt::core::device_copy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
-        }
-        st.owns_rope = true;
-        if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp)
-            basalt::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, basalt::kernels::rope_scaling());
-    }
+    // Every qwen4exp runtime RoPE kernel computes angles analytically (`rope_table_for()` returns `{}`), so QsaState
+    // skips building, retaining in host RAM, and mapping into VRAM the unused float64 cos/sin table (128 MiB at 512K).
     // a whole state's page table is the shared IDENTITY (identity_page_table); a streamed state starts with
     // nothing resident, a ring at `block % n_slots`.
     if (p.mode == 1) {
