@@ -44,7 +44,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 struct Range {
     int64_t pos0 = 0, hi = 0, window = 0, cap = 0;
     int causal = 1, base = 0, block = 0;
-    const int32_t* pos_dev = nullptr;   // pos0 read from the device (a captured window)
+    const int32_t* pos_dev = nullptr;       // pos0 read from the device (a captured window)
+    const int32_t* kv_start_dev = nullptr;  // optional sliding-window kv_start read from device
 };
 __device__ __forceinline__ int64_t row_pos0(const Range& r) { return r.pos_dev ? (int64_t) *r.pos_dev : r.pos0; }
 // A split cache (KvFar): true when cell c lives in the far buffers, `c` then its row there
@@ -76,9 +77,37 @@ __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
 }
 __device__ __forceinline__ int64_t i64_max(int64_t a, int64_t b) { return a > b ? a : b; }
 __device__ __forceinline__ int64_t i64_min(int64_t a, int64_t b) { return a < b ? a : b; }
-__device__ __forceinline__ int64_t row_hi(const Range& r, int t) { return r.causal ? row_pos0(r) + t + 1 : r.hi; }
+__device__ __forceinline__ void row_win_blk(const Range& r, int64_t p0, int64_t& win, int& blk) {
+    win = r.window;
+    blk = r.block;
+    if (r.kv_start_dev != nullptr && win > 0) {
+        const int64_t ks = (int64_t) *r.kv_start_dev;
+        if (ks > 0 && p0 - ks < win - 1) {
+            win = i64_max(1, p0 - ks + 1);
+            blk = 1;
+        } else {
+            blk = 0;
+        }
+    }
+}
+__device__ __forceinline__ int row_base(const Range& r) {
+    if (!r.pos_dev || r.window <= 0) return r.base;
+    const int64_t p0 = (int64_t) *r.pos_dev;
+    int64_t win = r.window;
+    int blk = r.block;
+    row_win_blk(r, p0, win, blk);
+    return (int) (i64_max(0, p0 - win + 1) / CHUNK);
+}
+__device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
+    return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + (r.hi - r.pos0) : r.hi);
+}
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
-    return r.window > 0 ? i64_max(0, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
+    if (r.window <= 0) return 0;
+    const int64_t p0 = row_pos0(r);
+    int64_t win = r.window;
+    int blk = r.block;
+    row_win_blk(r, p0, win, blk);
+    return i64_max(0, p0 + (blk ? 0 : t) - win + 1);
 }
 
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
@@ -93,7 +122,7 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const int k = seg_of(segs.row0, segs.n, row), t = row - segs.row0[k];
     const Range& r = segs.r[k];
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
-    const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
+    const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - row_base(r);   // the row's chunks from the first split's
     const int used = (int) i64_max(1, i64_min((int64_t) gx, chunks));
     float m = kNeg;
     for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
@@ -329,7 +358,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
         for (int i = 0; i < 16; ++i) tile_hi[j] = i64_max(tile_hi[j], rhi[16 * j + i]);
         hi_max = i64_max(hi_max, tile_hi[j]);
     }
-    const int64_t first_c0 = (int64_t) (r.base + blockIdx.x) * CHUNK;
+    const int rbase = row_base(r);
+    const int64_t first_c0 = (int64_t) (rbase + blockIdx.x) * CHUNK;
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) i64_max(0, i64_min((int64_t) CHUNK, own - first_c0));
     // An fp16 cache in device memory stages the first chunk and the queries with every load of a thread in flight at
@@ -384,14 +414,14 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 #pragma unroll
     for (int n = 0; n < HD / 16; ++n) acc2[n][0] = acc2[n][1] = acc2[n][2] = acc2[n][3] = 0.0f;
     for (int chunk = blockIdx.x; chunk < n_chunks; chunk += gx) {
-        const int64_t c0 = (int64_t) (r.base + chunk) * CHUNK;
+        const int64_t c0 = (int64_t) (rbase + chunk) * CHUNK;
         if (c0 >= hi_max) break;   // past every row's cells
         if (staged) commit();
         else load_kv(c0, hi_max, chunk == (int) blockIdx.x ? pre : 0, CHUNK);   // the first chunk's earlier cells are in
         staged = false;
         __syncthreads();
         if (chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
-            const int64_t c02 = (int64_t) (r.base + chunk + gx) * CHUNK;
+            const int64_t c02 = (int64_t) (rbase + chunk + gx) * CHUNK;
             if (c02 < hi_max) {
                 fetch(c02, hi_max);
                 staged = true;
@@ -1352,7 +1382,8 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block, KvInt8 q8, bool causal, uint16_t* out16) {
+                     float* out, void* stream, bool block, KvInt8 q8, bool causal, uint16_t* out16,
+                     const int32_t* pos_dev, const int32_t* kv_start_dev) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
         (head_dim != 128 && head_dim != 256) || hi < pos0 + T || q8.fp4) {
         basalt::log::error("basalt", "gqa_window_attn: invalid arguments");
@@ -1365,13 +1396,24 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     r.cap = cap;
     r.causal = causal ? 1 : 0;
     r.block = block ? 1 : 0;
+    r.pos_dev = pos_dev;
+    r.kv_start_dev = kv_start_dev;
     const int64_t lo = std::max<int64_t>(0, pos0 - window + 1);
     r.base = (int) (lo / CHUNK);
-    const int used = (int) ((hi + CHUNK - 1) / CHUNK) - r.base;
     const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
-    if (used > n_chunks) {
-        basalt::log::error("basalt", "gqa_window_attn: the window passes its scratch");
-        std::exit(1);
+    if (pos_dev != nullptr) {
+        const int64_t span = hi - pos0;
+        const int max_used = (int) ((window - 1 + span + (CHUNK - 1) + CHUNK - 1) / CHUNK);
+        if (max_used > n_chunks) {
+            basalt::log::error("basalt", "gqa_window_attn: captured window passes its scratch");
+            std::exit(1);
+        }
+    } else {
+        const int used = (int) ((hi + CHUNK - 1) / CHUNK) - r.base;
+        if (used > n_chunks) {
+            basalt::log::error("basalt", "gqa_window_attn: the window passes its scratch");
+            std::exit(1);
+        }
     }
     if (head_dim == 128) launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, nullptr, out16);
     else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, nullptr, out16);

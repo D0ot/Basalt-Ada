@@ -34,6 +34,21 @@ int env_shift() {
 #endif
 }
 
+bool env_graphs_on() {
+#ifdef _WIN32
+    char* s = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&s, &len, "BASALT_DFLASH2_GRAPH") != 0 || s == nullptr) return true;
+    const bool on = (*s == '\0') ? true : (std::atoi(s) != 0);
+    std::free(s);
+    return on;
+#else
+    const char* s = std::getenv("BASALT_DFLASH2_GRAPH");
+    if (s == nullptr || *s == '\0') return true;
+    return std::atoi(s) != 0;
+#endif
+}
+
 bool env_head_whole() {
 #ifdef _WIN32
     char* s = nullptr;
@@ -73,11 +88,15 @@ void QfnDflash2::release() {
         if (e) cudaEventDestroy(e);
     }
     commit_ev_.clear();
+    for (cudaGraphExec_t g : full_draft_graphs_) {
+        if (g) cudaGraphExecDestroy(g);
+    }
+    full_draft_graphs_.clear();
     for (cudaGraphExec_t g : draft_graphs_) {
         if (g) cudaGraphExecDestroy(g);
     }
     draft_graphs_.clear();
-    graphs_on_ = true;
+    graphs_on_ = env_graphs_on();
     draft_rounds_ = 0;
     head_warm_mask_ = 0;
     commit_pending_ = false;
@@ -92,6 +111,7 @@ void QfnDflash2::release() {
     d_c_k_ = nullptr;
     d_c_v_ = nullptr;
     d_c_pos_ = nullptr;
+    d_tok_ = d_pos_ = d_kv_start_ = nullptr;
     c_wg_ws_ = basalt::kernels::wgemm::Workspace{};
     h_c_pos_ = nullptr;
     if (ctx_ev_) { cudaEventDestroy(ctx_ev_); ctx_ev_ = nullptr; }
@@ -518,8 +538,12 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     d_sel_h_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) selector_rank_ * sizeof(float), err);
     d_lp_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) basalt::kernels::kLogprobStride * sizeof(float), err);
     d_lp_scratch_ = (float*) dev_alloc(basalt::kernels::row_logprobs_scratch_floats(block_size_ - 1, n_scored_) * sizeof(float), err);
-    d_tok_ = (int32_t*) dev_alloc((size_t) block_size_ * sizeof(int32_t), err);
-    d_pos_ = (int32_t*) dev_alloc((size_t) max_c * 3 * sizeof(int32_t), err);
+    // Contiguous draft input block: d_pos_[0..3*B-1], d_kv_start_[0], d_tok_[0..B-1] (single H2D upload per window).
+    d_pos_ = (int32_t*) dev_alloc((size_t) (std::max(max_c, block_size_) * 3 + 1 + block_size_) * sizeof(int32_t), err);
+    if (d_pos_) {
+        d_kv_start_ = d_pos_ + 3 * block_size_;
+        d_tok_ = d_kv_start_ + 1;
+    }
     d_out_ids_ = (int32_t*) dev_alloc((size_t) (block_size_ - 1) * sizeof(int32_t), err);
     d_out_probs_ = (float*) dev_alloc((size_t) (block_size_ - 1) * sizeof(float), err);
     d_mask_x_ = (float*) dev_alloc((size_t) std::max(1, block_size_ - 1) * (size_t) hidden_size_ * sizeof(float), err);
@@ -561,19 +585,19 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
         const size_t off_cpos = 0;
         const size_t off_vcpos = align16(off_cpos + (size_t) std::max(sliding_window_, max_c) * 3 * sizeof(int32_t));
         const size_t off_dpos = align16(off_vcpos + (size_t) max_c * 3 * sizeof(int32_t));
-        const size_t off_tok = align16(off_dpos + (size_t) block_size_ * 3 * sizeof(int32_t));
-        const size_t off_oids = align16(off_tok + (size_t) block_size_ * sizeof(int32_t));
+        const size_t off_oids = align16(off_dpos + (size_t) (block_size_ * 4 + 1) * sizeof(int32_t));
         const size_t off_oprobs = align16(off_oids + (size_t) (block_size_ - 1) * sizeof(int32_t));
         const size_t total_io = align16(off_oprobs + (size_t) (block_size_ - 1) * sizeof(float));
         if (cudaHostAlloc(&host_io_, total_io, cudaHostAllocPortable) != cudaSuccess) {
             err = "dflash2: cudaHostAlloc failed for pinned host I/O";
             return false;
         }
+        std::memset(host_io_, 0, total_io);
         uint8_t* base = (uint8_t*) host_io_;
         h_commit_pos_ = reinterpret_cast<int32_t*>(base + off_cpos);
         h_c_pos_ = reinterpret_cast<int32_t*>(base + off_vcpos);
         h_draft_pos_ = reinterpret_cast<int32_t*>(base + off_dpos);
-        h_tok_ = reinterpret_cast<int32_t*>(base + off_tok);
+        h_tok_ = h_draft_pos_ + 3 * block_size_ + 1;
         h_out_ids_ = reinterpret_cast<int32_t*>(base + off_oids);
         h_out_probs_ = reinterpret_cast<float*>(base + off_oprobs);
     }
@@ -975,9 +999,9 @@ bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaS
     return true;
 }
 
-void QfnDflash2::draft_pre_attn(int l, cudaStream_t stream) {
+void QfnDflash2::draft_pre_attn(int l, int b_rows, cudaStream_t stream) {
     namespace wg = basalt::kernels::wgemm;
-    const int B = block_size_;
+    const int B = b_rows;
     const int H = hidden_size_;
     const int AQ = n_head_ * head_dim_;
     const int KV = n_kv_ * head_dim_;
@@ -1008,9 +1032,9 @@ void QfnDflash2::draft_pre_attn(int l, cudaStream_t stream) {
     }
 }
 
-void QfnDflash2::draft_post_attn(int l, cudaStream_t stream) {
+void QfnDflash2::draft_post_attn(int l, int b_rows, cudaStream_t stream) {
     namespace wg = basalt::kernels::wgemm;
-    const int B = block_size_;
+    const int B = b_rows;
     const int H = hidden_size_;
     const int FF = intermediate_size_;
     const int AQ = n_head_ * head_dim_;
@@ -1094,27 +1118,27 @@ void QfnDflash2::draft_head(int n_draft, cudaStream_t stream, bool& head_ok) {
                                   head_mode_ == Dflash2Head::Listed ? d_row_ids_ : nullptr);
 }
 
-void QfnDflash2::draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStream_t stream, bool& head_ok) {
+void QfnDflash2::draft_part(int k, const NativeEmbed* emb, int b_rows, int n_draft, cudaStream_t stream, bool& head_ok) {
     if (k == 0) emb->gather_dev(d_tok_, 1, d_x_, stream);
-    else draft_post_attn(k - 1, stream);
-    if (k < n_layers_) draft_pre_attn(k, stream);
+    else draft_post_attn(k - 1, b_rows, stream);
+    if (k < n_layers_) draft_pre_attn(k, b_rows, stream);
     else draft_head(n_draft, stream, head_ok);
 }
 
-void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStream_t stream, bool& head_ok) {
+void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int b_rows, int n_draft, cudaStream_t stream, bool& head_ok) {
     const int D1 = block_size_ - 1;
     const bool is_head = (k == n_layers_);
-    const uint32_t wbit = (is_head && n_draft >= 1 && n_draft <= 31) ? (1u << n_draft) : 0u;
-    const bool width_ok = is_head ? (n_draft >= 1 && n_draft <= D1 && (head_warm_mask_ & wbit) != 0u)
-                                  : (n_draft == D1);
-    if (graphs_on_ && D1 > 0 && width_ok && draft_graphs_.size() == (size_t) (n_layers_ + D1)) {
-        const size_t slot = is_head ? (size_t) (n_layers_ + n_draft - 1) : (size_t) k;
-        cudaGraphExec_t& g = draft_graphs_[slot];
+    const int w_idx = (n_draft >= 1 && n_draft <= D1) ? (n_draft - 1) : -1;
+    const uint32_t wbit = (w_idx >= 0 && n_draft <= 31) ? (1u << n_draft) : 0u;
+    const size_t stride = (size_t) (n_layers_ + 1);
+    if (graphs_on_ && D1 > 0 && w_idx >= 0 && (head_warm_mask_ & wbit) != 0u &&
+        draft_graphs_.size() == (size_t) D1 * stride) {
+        cudaGraphExec_t& g = draft_graphs_[(size_t) w_idx * stride + (size_t) k];
         if (!g) {
             cudaGraph_t graph = nullptr;
             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
             if (ok) {
-                draft_part(k, emb, n_draft, stream, head_ok);
+                draft_part(k, emb, b_rows, n_draft, stream, head_ok);
                 ok = head_ok && cudaStreamEndCapture(stream, &graph) == cudaSuccess &&
                      cudaGraphInstantiateWithFlags(&g, graph, 0) == cudaSuccess;
             }
@@ -1124,15 +1148,80 @@ void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int n_draft, cuda
                 if (g) cudaGraphExecDestroy(g);
                 g = nullptr;
                 graphs_on_ = false;
-                basalt::log::warn("basalt dflash2", "drafter graphs failed to capture; falling back to direct launches");
+                basalt::log::warn("basalt dflash2", "drafter stage graph failed to capture; falling back to direct launches");
             }
         }
         if (g && cudaGraphLaunch(g, stream) == cudaSuccess) return;
         (void) cudaGetLastError();
         graphs_on_ = false;
     }
-    draft_part(k, emb, n_draft, stream, head_ok);
+    draft_part(k, emb, b_rows, n_draft, stream, head_ok);
     if (is_head && head_ok && wbit != 0u) head_warm_mask_ |= wbit;
+}
+
+void QfnDflash2::draft_full_greedy(const NativeEmbed* emb, int n_draft, int b_rows, cudaStream_t stream, bool& head_ok) {
+    const int H = hidden_size_;
+    if (b_rows > 1) {
+        cudaMemcpyAsync(d_x_ + H, d_mask_x_, (size_t) (b_rows - 1) * (size_t) H * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream);
+    }
+    emb->gather_dev(d_tok_, 1, d_x_, stream);
+    for (int l = 0; l < n_layers_; ++l) {
+        draft_pre_attn(l, b_rows, stream);
+        const LayerWeights& L = layers_[(size_t) l];
+        basalt::kernels::attn_qk_prepare(d_q_, d_k_, d_v_, L.q_norm, L.k_norm, eps_, rope_, d_pos_, b_rows,
+                                         n_head_, n_kv_, d_qo_, dk_[(size_t) l], dv_[(size_t) l], 0, stream,
+                                         head_dim_, false, ring_cap_, d_pos_);
+        {
+            basalt::kernels::PdlScope pdl(true, true);
+            basalt::kernels::gqa_window_attn(d_qo_, dk_[(size_t) l], dv_[(size_t) l], n_head_, n_kv_, head_dim_,
+                                             0, b_rows, b_rows, sliding_window_, ring_cap_, d_attn_scratch_, ring_cap_,
+                                             nullptr, stream, false, {}, is_causal_, (uint16_t*) d_act_,
+                                             d_pos_, d_kv_start_);
+        }
+        draft_post_attn(l, b_rows, stream);
+    }
+    draft_head(n_draft, stream, head_ok);
+    if (!head_ok) return;
+
+    basalt::kernels::CandidateDraw draw{};
+    basalt::kernels::candidate_path(d_lp_, basalt::kernels::kLogprobStride, selector_top_k_, d_sel_h_,
+                                    d_pred_, d_succ_, selector_rank_, d_tok_, n_draft,
+                                    d_out_ids_, d_out_probs_, draw, stream, d_pairs_);
+    cudaMemcpyAsync(h_out_ids_, d_out_ids_, (size_t) n_draft * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(h_out_probs_, d_out_probs_, (size_t) n_draft * sizeof(float), cudaMemcpyDeviceToHost, stream);
+}
+
+bool QfnDflash2::run_full_draft_greedy(const NativeEmbed* emb, int n_draft, int b_rows, cudaStream_t stream, bool& head_ok) {
+    const int D1 = block_size_ - 1;
+    const uint32_t wbit = (n_draft >= 1 && n_draft <= 31) ? (1u << n_draft) : 0u;
+    if (graphs_on_ && D1 > 0 && n_draft >= 1 && n_draft <= D1 && (head_warm_mask_ & wbit) != 0u) {
+        if (full_draft_graphs_.empty()) full_draft_graphs_.assign((size_t) D1, nullptr);
+        cudaGraphExec_t& g = full_draft_graphs_[(size_t) (n_draft - 1)];
+        if (!g) {
+            cudaGraph_t graph = nullptr;
+            bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+            if (ok) {
+                draft_full_greedy(emb, n_draft, b_rows, stream, head_ok);
+                ok = head_ok && cudaStreamEndCapture(stream, &graph) == cudaSuccess &&
+                     cudaGraphInstantiateWithFlags(&g, graph, 0) == cudaSuccess;
+            }
+            if (graph) cudaGraphDestroy(graph);
+            if (!ok) {
+                (void) cudaGetLastError();
+                if (g) cudaGraphExecDestroy(g);
+                g = nullptr;
+                graphs_on_ = false;
+                basalt::log::warn("basalt dflash2", "monolithic drafter graph failed to capture; falling back to direct launches");
+            }
+        }
+        if (g && cudaGraphLaunch(g, stream) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        graphs_on_ = false;
+    }
+    draft_full_greedy(emb, n_draft, b_rows, stream, head_ok);
+    if (head_ok && wbit != 0u) head_warm_mask_ |= wbit;
+    return head_ok;
 }
 
 bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
@@ -1150,6 +1239,10 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
     const int B = block_size_;  // 8
     const int D1 = B - 1;
     const int H = hidden_size_;
+    const int n_draft = std::min(D1, max_drafts);
+    // Causal DFlash2 (conv_kernel_size=2, causal sliding-window GQA) depends only on rows [0 .. n_draft], so
+    // slicing B_eff = 1 + n_draft is bitwise-identical on rows [1 .. n_draft] while saving 37.5% KV & trunk work at n_draft=4.
+    const int B_eff = (is_causal_ && n_draft > 0) ? (1 + n_draft) : B;
 
     if (!mask_x_set_) {
         for (int i = 1; i < B; ++i) h_tok_[i] = mask_token_id_;
@@ -1158,61 +1251,20 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
         mask_x_set_ = true;
     }
 
-    h_tok_[0] = anchor;
-    fill_pos3(h_draft_pos_, B, pos);
-
-    cudaMemcpyAsync(d_tok_, h_tok_, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_pos_, h_draft_pos_, (size_t) B * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_x_ + H, d_mask_x_, (size_t) D1 * (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-
     // Overlap commit_verify's K/V ring writes layer-by-layer unless the ring cells overlap (#1490).
     bool forked = commit_pending_;
-    if (forked && !cells_apart(commit_pos0_, commit_n_, pos, B, ring_cap_)) {
+    if (forked && !cells_apart(commit_pos0_, commit_n_, pos, B_eff, ring_cap_)) {
         if (!join_commit(stream, err)) return false;
         forked = false;
     }
 
-    const int n_draft = std::min(D1, max_drafts);
-    // Run round 0 ungraphed (plus 1 ungraphed head pass per distinct n_draft via head_warm_mask_) so every kernel
-    // initializes once before CUDA graph capture (#1488).
-    if (draft_graphs_.empty() && draft_rounds_ > 0 && D1 > 0) draft_graphs_.assign((size_t) (n_layers_ + D1), nullptr);
-    if (n_draft > 0) ++draft_rounds_;
+    fill_pos3(h_draft_pos_, B_eff, pos);
+    h_draft_pos_[3 * B] = (int32_t) kv_start_;
+    h_tok_[0] = anchor;
+    // Single 104-byte H2D upload covering d_pos_[0..3*B-1], d_kv_start_[0], and d_tok_[0] (anchor).
+    cudaMemcpyAsync(d_pos_, h_draft_pos_, (size_t) (3 * B + 2) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
-    bool head_ok = true;
-    for (int l = 0; l < n_layers_; ++l) {
-        run_draft_part(l, emb, D1, stream, head_ok);
-        const LayerWeights& L = layers_[(size_t) l];
-        basalt::kernels::attn_qk_prepare(d_q_, d_k_, d_v_, L.q_norm, L.k_norm, eps_, rope_, d_pos_, B,
-                                         n_head_, n_kv_, d_qo_, dk_[(size_t) l], dv_[(size_t) l], pos, stream,
-                                         head_dim_, false, ring_cap_);
-        if (forked) {
-            if (!flush_commit_tail(l + 1, commit_stream_, true, err) ||
-                cudaStreamWaitEvent(stream, commit_ev_[(size_t) l], 0) != cudaSuccess) {
-                if (err.empty()) err = "dflash2: stream wait for commit layer event failed";
-                return false;
-            }
-        }
-        int64_t win = sliding_window_;
-        bool block_win = false;
-        if (kv_start_ > 0 && pos - kv_start_ < (int64_t) sliding_window_ - 1) {
-            win = std::max<int64_t>(1, pos - kv_start_ + 1);
-            block_win = true;
-        }
-        {
-            basalt::kernels::PdlScope pdl(true, true);
-            basalt::kernels::gqa_window_attn(d_qo_, dk_[(size_t) l], dv_[(size_t) l], n_head_, n_kv_, head_dim_,
-                                             pos, B, pos + B, win, ring_cap_, d_attn_scratch_, ring_cap_,
-                                             nullptr, stream, block_win, {}, is_causal_, (uint16_t*) d_act_);
-        }
-    }
-    if (forked) {
-        commit_pending_ = false;
-        commit_next_l_ = 0;
-    }
-
-    if (n_draft <= 0) return true;
-
-    if (head_mode_ == Dflash2Head::Listed) {
+    if (n_draft > 0 && head_mode_ == Dflash2Head::Listed) {
         if (ctx_rows_.busy() && cudaEventQuery(ctx_ev_) == cudaSuccess) ctx_rows_.released();
         ctx_rows_.note(anchor);
         const Dflash2CtxRows::Upload up = ctx_rows_.stage(ctx_stage_);
@@ -1230,7 +1282,56 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
         }
     }
 
-    run_draft_part(n_layers_, emb, n_draft, stream, head_ok);
+    if (n_draft > 0) ++draft_rounds_;
+
+    bool head_ok = true;
+    if (!forked && n_draft >= 1 && n_draft <= D1 && temp <= 0.0f) {
+        if (!run_full_draft_greedy(emb, n_draft, B_eff, stream, head_ok) || !head_ok) {
+            err = head_mode_ == Dflash2Head::Listed
+                ? "dflash2: listed draft head kernel unavailable"
+                : "dflash2: head run_rows failed";
+            return false;
+        }
+        return true;
+    }
+
+    if (B_eff > 1) {
+        cudaMemcpyAsync(d_x_ + H, d_mask_x_, (size_t) (B_eff - 1) * (size_t) H * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream);
+    }
+    if (graphs_on_ && draft_graphs_.empty() && D1 > 0) {
+        draft_graphs_.assign((size_t) D1 * (size_t) (n_layers_ + 1), nullptr);
+    }
+
+    for (int l = 0; l < n_layers_; ++l) {
+        run_draft_part(l, emb, B_eff, n_draft > 0 ? n_draft : D1, stream, head_ok);
+        const LayerWeights& L = layers_[(size_t) l];
+        basalt::kernels::attn_qk_prepare(d_q_, d_k_, d_v_, L.q_norm, L.k_norm, eps_, rope_, d_pos_, B_eff,
+                                         n_head_, n_kv_, d_qo_, dk_[(size_t) l], dv_[(size_t) l], 0, stream,
+                                         head_dim_, false, ring_cap_, d_pos_);
+        if (forked) {
+            if (!flush_commit_tail(l + 1, commit_stream_, true, err) ||
+                cudaStreamWaitEvent(stream, commit_ev_[(size_t) l], 0) != cudaSuccess) {
+                if (err.empty()) err = "dflash2: stream wait for commit layer event failed";
+                return false;
+            }
+        }
+        {
+            basalt::kernels::PdlScope pdl(true, true);
+            basalt::kernels::gqa_window_attn(d_qo_, dk_[(size_t) l], dv_[(size_t) l], n_head_, n_kv_, head_dim_,
+                                             0, B_eff, B_eff, sliding_window_, ring_cap_, d_attn_scratch_, ring_cap_,
+                                             nullptr, stream, false, {}, is_causal_, (uint16_t*) d_act_,
+                                             d_pos_, d_kv_start_);
+        }
+    }
+    if (forked) {
+        commit_pending_ = false;
+        commit_next_l_ = 0;
+    }
+
+    if (n_draft <= 0) return true;
+
+    run_draft_part(n_layers_, emb, B_eff, n_draft, stream, head_ok);
     if (!head_ok) {
         err = head_mode_ == Dflash2Head::Listed
             ? "dflash2: listed draft head kernel unavailable"

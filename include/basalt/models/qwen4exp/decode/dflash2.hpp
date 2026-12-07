@@ -105,11 +105,13 @@ private:
     bool commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err, int64_t host_pos_off = 0);
     bool flush_commit_tail(int upto, cudaStream_t cstream, bool record_ev, std::string& err);
     bool join_commit(cudaStream_t stream, std::string& err);
-    void draft_pre_attn(int l, cudaStream_t stream);
-    void draft_post_attn(int l, cudaStream_t stream);
+    void draft_pre_attn(int l, int b_rows, cudaStream_t stream);
+    void draft_post_attn(int l, int b_rows, cudaStream_t stream);
     void draft_head(int n_draft, cudaStream_t stream, bool& head_ok);
-    void draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStream_t stream, bool& head_ok);
-    void run_draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStream_t stream, bool& head_ok);
+    void draft_part(int k, const NativeEmbed* emb, int b_rows, int n_draft, cudaStream_t stream, bool& head_ok);
+    void run_draft_part(int k, const NativeEmbed* emb, int b_rows, int n_draft, cudaStream_t stream, bool& head_ok);
+    void draft_full_greedy(const NativeEmbed* emb, int n_draft, int b_rows, cudaStream_t stream, bool& head_ok);
+    bool run_full_draft_greedy(const NativeEmbed* emb, int n_draft, int b_rows, cudaStream_t stream, bool& head_ok);
 
     bool loaded_ = false;
     const NativeHead* head_ = nullptr;
@@ -179,6 +181,7 @@ private:
     float* d_lp_scratch_ = nullptr;
     int32_t* d_tok_ = nullptr;
     int32_t* d_pos_ = nullptr;
+    int32_t* d_kv_start_ = nullptr;
     int32_t* d_out_ids_ = nullptr;
     float* d_out_probs_ = nullptr;
     float* d_mask_x_ = nullptr;
@@ -202,7 +205,8 @@ private:
     int64_t commit_pos0_ = 0;
     int commit_next_l_ = 0;
 
-    // Per-layer + multi-width head CUDA graphs for DFlash2 draft (#1488).
+    // Monolithic end-to-end + multi-width fallback CUDA graphs for DFlash2 draft (#1488).
+    std::vector<cudaGraphExec_t> full_draft_graphs_;
     std::vector<cudaGraphExec_t> draft_graphs_;
     bool graphs_on_ = true;
     int64_t draft_rounds_ = 0;
