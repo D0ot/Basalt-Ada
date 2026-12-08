@@ -68,6 +68,12 @@ const Case CASES[] = {
     {"tail Q8_0", 8, 1024, 1000, 34, {0, -1}},
     {"tail2 Q8_0", 8, 1536, 999, 34, {0, -1}},
     {"kv IQ3_S", 21, 6144, 512, 110, {0, -1}},
+    {"qkv4 IQ4_NL", 20, 2048, 8192, 18, {0, -1}},
+    {"z4 IQ4_NL", 20, 2048, 4096, 18, {0, -1}},
+    {"out4 IQ4_NL", 20, 4096, 2048, 18, {0, -1}},
+    {"tail IQ4_NL", 20, 1536, 999, 18, {0, -1}},
+    {"z4 IQ3_S", 21, 2048, 4096, 110, {0, -1}},
+    {"out4 IQ3_S", 21, 4096, 2048, 110, {0, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -116,6 +122,40 @@ std::vector<double> cpu_q8_0(const Case& c, const std::vector<uint8_t>& w, const
                 std::memcpy(&dxh, xb, 2);
                 long dot = 0;
                 for (int k = 0; k < 32; ++k) dot += (long) (int8_t) wb[2 + k] * (int8_t) xb[4 + k];
+                sum += h2f(dwh) * h2f(dxh) * (double) dot;
+            }
+            y[(std::size_t) j * c.n_out + r] = sum;
+        }
+    return y;
+}
+
+// float64 reference for IQ4_NL: sum over 32-value blocks of d_w * d_x * (exact integer dot on kvalues_iq4nl)
+std::vector<double> cpu_iq4_nl(const Case& c, const std::vector<uint8_t>& w, const std::vector<uint8_t>& xq, int cols) {
+    static constexpr int8_t kTbl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                        1,    13,   25,  38,  53,  69,  89,  113};
+    const int nb = c.n_in / 32;
+    const std::size_t qcol = (std::size_t) nb * 36;
+    auto h2f = [](uint16_t h) {
+        const int e = (h >> 10) & 31, m = h & 1023;
+        const double v = e == 0 ? std::ldexp((double) m, -24) : std::ldexp((double) (1024 + m), e - 25);
+        return (h >> 15) ? -v : v;
+    };
+    std::vector<double> y((std::size_t) cols * c.n_out);
+    for (int j = 0; j < cols; ++j)
+        for (int r = 0; r < c.n_out; ++r) {
+            double sum = 0;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* wb = &w[((std::size_t) r * nb + b) * 18];
+                const uint8_t* xb = &xq[j * qcol + (std::size_t) b * 36];
+                uint16_t dwh, dxh;
+                std::memcpy(&dwh, wb, 2);
+                std::memcpy(&dxh, xb, 2);
+                long dot = 0;
+                for (int k = 0; k < 16; ++k) {
+                    const uint8_t q = wb[2 + k];
+                    dot += (long) kTbl[q & 0x0f] * (int8_t) xb[4 + k];
+                    dot += (long) kTbl[q >> 4] * (int8_t) xb[20 + k];
+                }
                 sum += h2f(dwh) * h2f(dxh) * (double) dot;
             }
             y[(std::size_t) j * c.n_out + r] = sum;
@@ -177,10 +217,10 @@ bool parity(const Case& c, cudaStream_t s) {
     }
     const double rms = std::sqrt(sd / std::max(sr, 1e-300));
     bool ok = bits == 0 && nonfinite == 0 && rms < 1e-3;
-    if (c.type == 8) {   // against float64, for every T's columns; native_mmvq's own error alongside
+    if (c.type == 8 || c.type == 20) {   // against float64, for every T's columns; native_mmvq's own error alongside
         std::vector<uint8_t> xh(qcol * TM);
         cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost);
-        const std::vector<double> ex = cpu_q8_0(c, w, xh, TM);
+        const std::vector<double> ex = (c.type == 8) ? cpu_q8_0(c, w, xh, TM) : cpu_iq4_nl(c, w, xh, TM);
         double dd = 0, dn = 0, rr = 0, mx = 0;
         for (std::size_t i = 0; i < ex.size(); ++i) {
             dd += (g8[i] - ex[i]) * (g8[i] - ex[i]);
@@ -447,9 +487,9 @@ int main(int argc, char** argv) {
     if (!only_bench) {
         if (!pair_only)
             for (const Case& c : CASES)
-                if (c.type != 21 || (major >= 9 && c.n_in % 2048 == 0)) ok = parity(c, s) && ok;
+                ok = parity(c, s) && ok;
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}};
+                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {33, 34}, {33, 37}};
         for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
     }
     if (run_bench) {

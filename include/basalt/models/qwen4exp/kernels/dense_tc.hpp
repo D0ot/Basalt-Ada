@@ -4,6 +4,7 @@
 // column c's q8_1 codes (mma.sync, 16 rows x 8 columns per tile).  Terms per block:
 //   Q4_K / Q5_K   d8 * (d * sc * dot - dmin * m * sum)      (sum: the block's q8_1 code sum)
 //   Q6_K          d * d8 * (sc0 * dot0 + sc1 * dot1)        (the two 16-value halves)
+//   IQ4_NL        d * d8 * dot                              (d per 32 values, 16-entry non-linear codebook)
 //   IQ4_XS        d * d8 * (ls - 32) * dot
 //   IQ3_S         d * d8 * (1 + 2 * sc) * dot
 //   Q3_K          d * d8 * ((sc0 - 32) * dot0 + (sc1 - 32) * dot1)   (the two 16-value halves)
@@ -47,7 +48,7 @@ void dense_tc_l2_prefetch(const void* w, std::size_t bytes, void* stream);
 /// Which verify projections take dense_tc for every window width (bits): 1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q,
 /// 16 QSA out, 32 QSA k/v.
 int dense_tc_mask();
-/// The weight types dense_tc takes: Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0.
+/// The weight types dense_tc takes: Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0.
 bool dense_tc_type_on(int ggml_type) noexcept;
 
 }  // namespace basalt::kernels
