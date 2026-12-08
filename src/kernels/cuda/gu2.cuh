@@ -377,19 +377,48 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
     static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
-#pragma unroll
-    for (int it = 0; it < KC / 32; ++it) {
-        const int k = lane + 32 * it;
-        const typename F::W wa = F::load(rowA, k, grid);
-        const typename F::W wb = F::load(rowB, k, grid);
+    if constexpr (KC == 64 && NC <= 3) {
+        // 2048-dim narrow-window MoE groups (n = 1..3): issue both half-row global weight loads up front for 2x warp
+        // memory-level parallelism while preserving the exact sequential IEEE-754 __fmaf_rn accumulation chain.
+        const typename F::W wa0 = F::load(rowA, lane, grid);
+        const typename F::W wb0 = F::load(rowB, lane, grid);
+        const typename F::W wa1 = F::load(rowA, lane + 32, grid);
+        const typename F::W wb1 = F::load(rowB, lane + 32, grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             if (c < n) {
                 float d, f;
-                F::apply(wa, xc[c] + k, d, f);
+                F::apply(wa0, xc[c] + lane, d, f);
                 sA[c] = __fmaf_rn(d, f, sA[c]);
-                F::apply(wb, xc[c] + k, d, f);
+                F::apply(wb0, xc[c] + lane, d, f);
                 sB[c] = __fmaf_rn(d, f, sB[c]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                float d, f;
+                F::apply(wa1, xc[c] + lane + 32, d, f);
+                sA[c] = __fmaf_rn(d, f, sA[c]);
+                F::apply(wb1, xc[c] + lane + 32, d, f);
+                sB[c] = __fmaf_rn(d, f, sB[c]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < KC / 32; ++it) {
+            const int k = lane + 32 * it;
+            const typename F::W wa = F::load(rowA, k, grid);
+            const typename F::W wb = F::load(rowB, k, grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < n) {
+                    float d, f;
+                    F::apply(wa, xc[c] + k, d, f);
+                    sA[c] = __fmaf_rn(d, f, sA[c]);
+                    F::apply(wb, xc[c] + k, d, f);
+                    sB[c] = __fmaf_rn(d, f, sB[c]);
+                }
             }
         }
     }

@@ -19,10 +19,36 @@ void sort_small(int* v, int n, Less less) {
         v[j] = x;
     }
 }
+
+// BASALT_DUAL_MTP_TH controls multi-slot adaptive MTP cumulative cutoff when count >= 2 active slots draft serially:
+//   unset / "auto" -> adaptive (-1.0f), "0" / "off" -> disabled (0.0f), "<float>" in (0, 0.99] -> explicit floor.
+float dual_mtp_th_cfg() noexcept {
+    static const float cfg = []() -> float {
+        const char* e = std::getenv("BASALT_DUAL_MTP_TH");
+        if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) return -1.0f;
+        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0.0f;
+        char* end = nullptr;
+        const float v = std::strtof(e, &end);
+        if (end == e || !std::isfinite(v) || v <= 0.0f) return 0.0f;
+        return std::min(v, 0.99f);
+    }();
+    return cfg;
+}
+
+float slot_effective_cum_th(float base_th, double slot_acc, int active_count) noexcept {
+    if (active_count < 2) return base_th;
+    const float cfg = dual_mtp_th_cfg();
+    if (cfg == 0.0f) return base_th;
+    if (cfg > 0.0f) return std::max(base_th, cfg);
+    const float floor_th = active_count >= 3 ? 0.58f : (slot_acc >= 0.80 ? 0.45f : 0.50f);
+    const float scale = slot_acc >= 0.80 ? 1.25f : 1.45f;
+    return std::min(0.85f, std::max(base_th * scale, floor_th));
+}
 }  // namespace
 
 void QfnSlotSession::reset() {
     cum_ = basalt::core::DraftCumAdapt{};
+    eff_th_ = -1.0f;
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
@@ -124,7 +150,7 @@ Result QfnSlotSession::draft_begin(int32_t anchor, int64_t pos, int n) {
 // The next windows' drafts of the slots that go on, one slot at a time on its own draft K/V, beside the last window's
 // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
-Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t*, const int64_t* pos, const int*, int count) {
+Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t*, const int64_t* pos, const int* want, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     QfnRuntime& rt = rt_;
     if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
@@ -152,17 +178,25 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;
         if (ci < nfull) {
-            rt.mtp.set_cum_th(s.cum_.th());
+            const int idx = ord[ci];
+            const float eff_th = slot_effective_cum_th(s.cum_.th(), s.acc_, count);
+            s.eff_th_ = eff_th;
+            rt.mtp.set_cum_th(eff_th);
             int nd = 0;
-            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
+            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd)) {
+                rt.mtp.set_cum_th(-1.0f);
                 return {Status::Error, err};
+            }
+            if (want != nullptr && want[idx] > 0 && nd > want[idx]) nd = want[idx];
             s.n_dr_ = nd;
             s.since_draft_ = 0;
         } else {
+            s.eff_th_ = -1.0f;
             ++s.since_draft_;
             if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};
         }
     }
+    rt.mtp.set_cum_th(-1.0f);
     rt.mtp.set_ple_session(rt.rsp);
     if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
     rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
@@ -180,8 +214,9 @@ Result QfnSlotSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSlotSession::own_window(const float* chance, int n) const {
+    const float th = eff_th_ > 0.0f ? eff_th_ : cum_.th();
     int T = 1;
-    while (T < rt_.S_mtp && T - 1 < n && basalt::core::draft_keep(chance, T - 1, cum_.th())) ++T;
+    while (T < rt_.S_mtp && T - 1 < n && basalt::core::draft_keep(chance, T - 1, th)) ++T;
     return T;
 }
 

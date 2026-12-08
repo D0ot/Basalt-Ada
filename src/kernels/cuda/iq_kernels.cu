@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include "basalt/log.hpp"
 
@@ -2510,22 +2511,67 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     using F = Fmt<TY>;
     using S = Split<TY>;
     float a[4][NC];
+    if constexpr (KC == 16) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+        for (int c = 0; c < NC; ++c) {
+            a[0][c] = 0.0f;
+            a[1][c] = 0.0f;
+            a[2][c] = 0.0f;
+            a[3][c] = 0.0f;
+        }
+        const int k0 = t, k1 = t + 8;
+        const int kbx0 = k0 / F::ipb, iqs0 = F::step * (k0 % F::ipb);
+        const int kbx1 = k1 / F::ipb, iqs1 = F::step * (k1 % F::ipb);
+        const typename S::W w0 = S::template load<STAGE_GRID>(row, kbx0, iqs0, s_grid);
+        const typename S::W w1 = S::template load<STAGE_GRID>(row, kbx1, iqs1, s_grid);
 #pragma unroll
-        for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
-        const auto call = [&](int k) {
-            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-            const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                a[0][c] += S::apply(w0, x + off[c] + kbx0 * (F::qk / 32), iqs0);
+                a[1][c] += S::apply(w1, x + off[c] + kbx1 * (F::qk / 32), iqs1);
+            }
+        }
+    } else if constexpr (KC == 32 && NC <= 2) {
 #pragma unroll
-            for (int c = 0; c < NC; ++c)
-                if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
-        };
-        if constexpr (KC > 0) {
+        for (int i = 0; i < 4; ++i)
 #pragma unroll
-            for (int k = t + 8 * i; k < KC; k += 32) call(k);
-        } else {
-            for (int k = t + 8 * i; k < K; k += 32) call(k);
+            for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
+        const int k0 = t, k1 = t + 8, k2 = t + 16, k3 = t + 24;
+        const int kbx0 = k0 / F::ipb, iqs0 = F::step * (k0 % F::ipb);
+        const int kbx1 = k1 / F::ipb, iqs1 = F::step * (k1 % F::ipb);
+        const int kbx2 = k2 / F::ipb, iqs2 = F::step * (k2 % F::ipb);
+        const int kbx3 = k3 / F::ipb, iqs3 = F::step * (k3 % F::ipb);
+        const typename S::W w0 = S::template load<STAGE_GRID>(row, kbx0, iqs0, s_grid);
+        const typename S::W w1 = S::template load<STAGE_GRID>(row, kbx1, iqs1, s_grid);
+        const typename S::W w2 = S::template load<STAGE_GRID>(row, kbx2, iqs2, s_grid);
+        const typename S::W w3 = S::template load<STAGE_GRID>(row, kbx3, iqs3, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                a[0][c] += S::apply(w0, x + off[c] + kbx0 * (F::qk / 32), iqs0);
+                a[1][c] += S::apply(w1, x + off[c] + kbx1 * (F::qk / 32), iqs1);
+                a[2][c] += S::apply(w2, x + off[c] + kbx2 * (F::qk / 32), iqs2);
+                a[3][c] += S::apply(w3, x + off[c] + kbx3 * (F::qk / 32), iqs3);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
+            const auto call = [&](int k) {
+                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+                    if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+            };
+            if constexpr (KC > 0) {
+#pragma unroll
+                for (int k = t + 8 * i; k < KC; k += 32) call(k);
+            } else {
+                for (int k = t + 8 * i; k < K; k += 32) call(k);
+            }
         }
     }
 #pragma unroll
@@ -3334,6 +3380,20 @@ bool down_sub8(const NativeExpertLayout& L) {
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
 }
 
+inline unsigned sub8_max_gy512(unsigned req_gy) noexcept {
+    static const int cfg = []() -> int {
+        if (const char* e = std::getenv("BASALT_SUB8_GY"); e != nullptr && *e != '\0') {
+            if (std::strcmp(e, "auto") == 0) return -1;
+            const int x = std::atoi(e);
+            return x > 0 ? x : 0;
+        }
+        return -1;
+    }();
+    if (cfg >= 0) return (unsigned) cfg;
+    (void) req_gy;
+    return 8u;
+}
+
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
@@ -3341,7 +3401,9 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
-        const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
+        const unsigned gy_cap = L.n_ff == 512 ? sub8_max_gy512(grid.y) : 0u;
+        const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows),
+                      gy_cap > 0u && grid.y > gy_cap ? gy_cap : grid.y);
         if (L.n_ff == 512) {
             if (dep) launch_dependent(native_down_sub8_kernel<TD, true, kDownCalls512<TD>>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else native_down_sub8_kernel<TD, false, kDownCalls512<TD>><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
