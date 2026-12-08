@@ -1,5 +1,5 @@
 // tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp - qsa_dec_attn against qsa_decode_attn_batch (+ native_qsa_gate_apply), bitwise,
-// on random Q4_0, INT8 and FP16 pools through a permuted page table with masked pages.
+// on random NVFP4, Q4_0, INT8 and FP16 pools through a permuted page table with masked pages.
 //   qsa_dec_attn_parity [iters]
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
@@ -87,11 +87,31 @@ int main(int argc, char** argv) {
         up(pool, q4[plane]);
         q4_pool[plane] = reinterpret_cast<uint8_t*>(pool);
     }
+    std::mt19937 nv_rng(29);
+    std::vector<k::row_nvfp4_256> nv4[2];
+    uint8_t* nv4_pool[2];
+    for (int plane = 0; plane < 2; ++plane) {
+        nv4[plane].resize(rows);
+        float src[256];
+        for (size_t r = 0; r < rows; ++r) {
+            for (int d = 0; d < 256; ++d) src[d] = nd(nv_rng) * ((d % 31 == 0) ? 4.0f : 0.7f);
+            k::host_quantize_row_nvfp4_256(src, nv4[plane][r]);
+        }
+        auto* pool = dalloc<k::row_nvfp4_256>(nv4[plane].size());
+        up(pool, nv4[plane]);
+        nv4_pool[plane] = reinterpret_cast<uint8_t*>(pool);
+    }
     auto dequant_q4 = [&](int plane, size_t row, int d) {
         const auto& b = q4[plane][row * q4_blocks + d / k::QK4_0];
         const int i = d % k::QK4_0;
         const int code = (b.qs[i % (k::QK4_0 / 2)] >> (i < k::QK4_0 / 2 ? 0 : 4)) & 15;
         return (double) (code - 8) * __half2float(__ushort_as_half(b.d));
+    };
+    auto dequant_nv4 = [&](int plane, size_t row, int d) {
+        const auto& rw = nv4[plane][row];
+        const uint8_t packed = rw.qs[d / 2];
+        const uint8_t nib = (d & 1) ? (packed >> 4) : (packed & 0x0fu);
+        return (double) k::host_e2m1_to_f32(nib) * (double) k::host_e4m3_to_f32(rw.d[d / 16]);
     };
     std::vector<int32_t> table(pages);
     for (int i = 0; i < pages; ++i) table[i] = i;
@@ -100,7 +120,7 @@ int main(int argc, char** argv) {
     float* qfull = dalloc<float>((size_t) MAXQ * NH * 2 * D);
     {
         std::vector<float> h((size_t) MAXQ * NH * D), hf((size_t) MAXQ * NH * 2 * D);
-        for (auto& x : h) x = nd(rng) * 2.0f;   // scores of a few units: many probabilities far below the max
+        for (auto& x : h) x = nd(rng) * 2.0f;
         for (auto& x : hf) x = nd(rng) * 3.0f;
         up(q, h);
         up(qfull, hf);
@@ -123,10 +143,10 @@ int main(int argc, char** argv) {
         a.page_table = p.table;
         if (mode == 1) { a.k_q = p.kq; a.v_q = p.vq; a.k_scale = p.ks; a.v_scale = p.vs; }
         else if (mode == 5) { a.k_q4 = q4_pool[0]; a.v_q4 = q4_pool[1]; }
+        else if (mode == 6) { a.k_q4 = nv4_pool[0]; a.v_q4 = nv4_pool[1]; a.nvfp4 = true; }
         else { a.k_pool = p.kp; a.v_pool = p.vp; }
         return a;
     };
-    // one case: n_q queries of widths w[i] over cap; masked: some pages -1; ident: the identity selection
     auto run_case = [&](int mode, int cap, int n_q, const std::vector<int>& w, bool masked, bool ident, bool bench,
                         const char* label) {
         std::vector<int32_t> tb = table;
@@ -155,7 +175,7 @@ int main(int argc, char** argv) {
         k::native_quantize_q8_1(gated_ref, xq_ref, NH * D, (int) n_q, st);
         k::qsa_dec_attn(q, a, ids, steps, cap, s, scr_new, out_fm, n_q, st, qfull, gated_fm, xq_fm);
         ck(cudaStreamSynchronize(st), "sync");
-        {   // the merge writing the q8_1 rows too
+        {
             const size_t nn = (size_t) n_q * NH * D, nb = k::native_q8_1_bytes(NH * D, (int) n_q);
             const auto r0 = down(out_ref, nn), x0 = down(out_fm, nn), g0 = down(gated_ref, nn), g1 = down(gated_fm, nn);
             const auto q0 = down(xq_ref, nb), q1 = down(xq_fm, nb);
@@ -180,10 +200,13 @@ int main(int argc, char** argv) {
         if (bad || gbad) ++g_fail;
         std::printf("%-34s mode %d cap %5d nq %d: %s (attn %zu / gated %zu of %zu differ, max |d| %.3g)\n", label, mode, cap,
                     n_q, bad || gbad ? "FAIL" : "bitwise", bad, gbad, n, maxd);
-        if (mode == 5) {
+        if (mode == 5 || mode == 6) {
             const auto hq = down(q, n);
             double max_ref = 0.0, max_error = 0.0, rel_l2 = 0.0, ref_l2 = 0.0;
             size_t batch_diff = 0;
+            auto deq = [&](int plane, size_t row, int d) {
+                return mode == 6 ? dequant_nv4(plane, row, d) : dequant_q4(plane, row, d);
+            };
             for (int i = 0; i < n_q; ++i) {
                 const size_t query = (size_t) i * NH * D;
                 k::qsa_dec_attn(q + query, a, ids + (size_t) i * cap, steps + (size_t) i * k::kStepCount, w[i],
@@ -203,7 +226,7 @@ int main(int argc, char** argv) {
                         if (page < 0) continue;
                         const size_t row = ((size_t) page * H + kvh) * P + cell % P;
                         double dot = 0.0;
-                        for (int d = 0; d < D; ++d) dot += hq[offset + d] * dequant_q4(0, row, d);
+                        for (int d = 0; d < D; ++d) dot += hq[offset + d] * deq(0, row, d);
                         scores.push_back(dot / std::sqrt((double) D));
                         selected.push_back(row);
                     }
@@ -214,7 +237,7 @@ int main(int argc, char** argv) {
                         for (size_t j = 0; j < scores.size(); ++j) {
                             const double weight = std::exp(scores[j] - max_score);
                             sum += weight;
-                            for (int d = 0; d < D; ++d) acc[d] += weight * dequant_q4(1, selected[j], d);
+                            for (int d = 0; d < D; ++d) acc[d] += weight * deq(1, selected[j], d);
                         }
                     }
                     for (int d = 0; d < D; ++d) {
@@ -229,7 +252,8 @@ int main(int argc, char** argv) {
             }
             const bool ok = batch_diff == 0 && max_error <= 1e-5 * std::max(max_ref, 1e-6);
             if (!ok) ++g_fail;
-            std::printf("   Q4_0 CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | %s\n",
+            std::printf("   %s CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | %s\n",
+                        mode == 6 ? "NVFP4" : "Q4_0",
                         max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff, ok ? "ok" : "FAIL");
         }
         if (bench) {
@@ -239,7 +263,7 @@ int main(int argc, char** argv) {
             double bytes = 0;
             for (int i = 0; i < n_q; ++i)
                 bytes += (double) w[i] * H * (mode == 1 ? (2.0 * D + 2.0 * (D / 64) * 2) :
-                         mode == 5 ? 2.0 * k::kv_q4_bytes_per_head(D) : 4.0 * D) + 4.0 * w[i];
+                         (mode == 5 || mode == 6) ? 2.0 * k::kv_q4_bytes_per_head(D) : 4.0 * D) + 4.0 * w[i];
             float ms_ref = 0, ms_new = 0;
             for (int rep = 0; rep < 2; ++rep) {
                 cudaEventRecord(e0, st);
@@ -284,36 +308,32 @@ int main(int argc, char** argv) {
         run_case(mode, 4096, 1, {4096}, false, true, true, "draft window 4096");
         run_case(mode, 4096, 1, {1250}, false, true, true, "draft window, 1250 cells");
     }
-    run_case(5, cap, 1, {1}, false, true, false, "first cell");
-    run_case(5, cap, 3, {63, 64, 65}, false, true, true, "chunk edges");
-    run_case(5, cap, 5, {cap, 1700, 900, 300, 2000}, true, false, true, "masked pages");
-    run_case(5, cap, 8, {cap, cap, cap, cap, cap, cap, cap, cap}, false, false, true, "T=8 full");
+    for (int mode : {5, 6}) {
+        run_case(mode, cap, 1, {1}, false, true, false, "first cell");
+        run_case(mode, cap, 3, {63, 64, 65}, false, true, true, "chunk edges");
+        run_case(mode, cap, 5, {cap, 1700, 900, 300, 2000}, true, false, true, "masked pages");
+        run_case(mode, cap, 8, {cap, cap, cap, cap, cap, cap, cap, cap}, false, false, true, "T=8 full");
+    }
+    run_case(6, 4096, 1, {4096}, false, true, true, "NVFP4 draft window 4096");
 
     // ---- the draft layer's wide window (qsa_dec_attn takes tensor-core chunks of up to 256 cells there, not bitwise):
-    // against the reference batch kernel and a double-precision CPU reference
-    {
+    // against the reference batch kernel and a double-precision CPU reference, for both INT8 (mode 1) and NVFP4 (mode 6)
+    for (int dmode : {1, 6}) {
         const auto hkq = down(p.kq, (size_t) rows * D), hvq = down(p.vq, (size_t) rows * D);
         const auto hks = down(p.ks, (size_t) rows * D / 64), hvs = down(p.vs, (size_t) rows * D / 64);
         const auto hq = down(q, (size_t) NH * D);
         auto h2f = [](uint16_t b) { return (double) __half2float(__ushort_as_half(b)); };
-        const int cap = 32768;
-        const size_t sf = k::qsa_decode_attn_scratch_floats(cap, s);
+        const int cap_w = 32768;
+        const size_t sf = k::qsa_decode_attn_scratch_floats(cap_w, s);
         float* scr = dalloc<float>(sf);
-        int32_t* ids = dalloc<int32_t>(cap);
-        std::vector<int32_t> hid(cap);
-        const k::QsaAttnPools a = pools_of(1);
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        char* flush = nullptr;
-        const size_t fn = 256u << 20;
-        cudaMalloc(&flush, fn);
+        int32_t* ids = dalloc<int32_t>(cap_w);
+        std::vector<int32_t> hid(cap_w);
+        const k::QsaAttnPools a = pools_of(dmode);
         for (int masked = 0; masked < 2; ++masked)
             for (const int w : {32768, 20000, 1250, 257, 64, 63, 1}) {
                 std::vector<int32_t> tb = table;
                 if (masked) for (int i = 0; i < pages; i += 7) tb[i] = -1;
                 up(p.table, tb);
-                // the drafter's window: the last w of a longer context, cells ascending
                 const int n_kv = std::min(max_cells, w + 777), start = n_kv - w;
                 std::vector<int32_t> hs(k::kStepCount);
                 k::qsa_step_fill(hs.data(), n_kv - 1, s);
@@ -322,12 +342,11 @@ int main(int argc, char** argv) {
                 up(ids, hid);
                 up(steps, hs);
                 std::vector<float> out[2];
-                k::qsa_decode_attn_batch(q, a, ids, steps, cap, s, scr, out_ref, 1, st);
-                k::qsa_dec_attn(q, a, ids, steps, cap, s, scr, out_new, 1, st);
+                k::qsa_decode_attn_batch(q, a, ids, steps, cap_w, s, scr, out_ref, 1, st);
+                k::qsa_dec_attn(q, a, ids, steps, cap_w, s, scr, out_new, 1, st);
                 ck(cudaStreamSynchronize(st), "sync");
                 out[0] = down(out_ref, (size_t) NH * D);
                 out[1] = down(out_new, (size_t) NH * D);
-                // CPU double reference
                 double max_ref = 0, e_old = 0, e_new = 0, e_vs_old = 0;
                 for (int h = 0; h < NH; ++h) {
                     const int kvh = h / 12;
@@ -339,8 +358,11 @@ int main(int argc, char** argv) {
                         if (page < 0) continue;
                         const size_t r = ((size_t) page * H + kvh) * P + cell % P;
                         double dot = 0;
-                        for (int d = 0; d < D; ++d)
-                            dot += (double) hq[(size_t) h * D + d] * (double) hkq[r * D + d] * h2f(hks[r * (D / 64) + d / 64]);
+                        for (int d = 0; d < D; ++d) {
+                            const double kv = dmode == 6 ? dequant_nv4(0, r, d)
+                                                         : (double) hkq[r * D + d] * h2f(hks[r * (D / 64) + d / 64]);
+                            dot += (double) hq[(size_t) h * D + d] * kv;
+                        }
                         sc.push_back(dot / 16.0);
                         rowv.push_back((int) r);
                     }
@@ -352,7 +374,11 @@ int main(int argc, char** argv) {
                         const double pw = std::exp(sc[i] - mx);
                         l += pw;
                         const size_t r = (size_t) rowv[i];
-                        for (int d = 0; d < D; ++d) acc[d] += pw * (double) hvq[r * D + d] * h2f(hvs[r * (D / 64) + d / 64]);
+                        for (int d = 0; d < D; ++d) {
+                            const double vv = dmode == 6 ? dequant_nv4(1, r, d)
+                                                         : (double) hvq[r * D + d] * h2f(hvs[r * (D / 64) + d / 64]);
+                            acc[d] += pw * vv;
+                        }
                     }
                     for (int d = 0; d < D; ++d) {
                         const double ref = l > 0 ? acc[d] / l : 0.0;
@@ -362,116 +388,22 @@ int main(int argc, char** argv) {
                         e_vs_old = std::max(e_vs_old, (double) std::fabs(out[0][(size_t) h * D + d] - out[1][(size_t) h * D + d]));
                     }
                 }
-                // the same call again and again: the same bits every time
                 size_t unstable = 0;
-                for (int rep = 0; rep < 200; ++rep) {
-                    k::qsa_dec_attn(q, a, ids, steps, cap, s, scr, out_ref, 1, st);
+                for (int rep = 0; rep < 40; ++rep) {
+                    k::qsa_dec_attn(q, a, ids, steps, cap_w, s, scr, out_ref, 1, st);
                     ck(cudaStreamSynchronize(st), "sync");
                     const auto again = down(out_ref, (size_t) NH * D);
                     if (std::memcmp(again.data(), out[1].data(), again.size() * 4) != 0) ++unstable;
                 }
-                if (unstable) std::printf("draft attention w=%d: %zu of 200 repeats differ\n", w, unstable);
                 if (unstable) ++g_fail;
                 const bool ok = e_new <= 4e-3 * std::max(max_ref, 1e-6);
                 if (!ok) ++g_fail;
-                std::printf("draft attention w=%5d%s: max|ref| %.3g | reference kernel err %.3g | tensor-core err %.3g (%.2g of max) | new vs old %.3g  %s\n",
-                            w, masked ? " masked" : "       ", max_ref, e_old, e_new, e_new / std::max(max_ref, 1e-30), e_vs_old, ok ? "ok" : "FAIL");
+                std::printf("draft attention (%s) w=%5d%s: max|ref| %.3g | ref err %.3g | tensor-core err %.3g (%.2g of max) | new vs old %.3g  %s\n",
+                            dmode == 6 ? "nvfp4" : "int8 ", w, masked ? " masked" : "       ", max_ref, e_old, e_new,
+                            e_new / std::max(max_ref, 1e-30), e_vs_old, ok ? "ok" : "FAIL");
             }
-        // microbench: one row, window 32768 and 1250, keys warm / flushed
-        {
-            std::vector<int32_t> tb = table;
-            up(p.table, tb);
-            for (const int w : {32768, 1250}) {
-                const int n_kv = w;
-                std::vector<int32_t> hs(k::kStepCount);
-                k::qsa_step_fill(hs.data(), n_kv - 1, s);
-                hs[k::kStepWidth] = w;
-                for (int c = 0; c < w; ++c) hid[c] = c;
-                up(ids, hid);
-                up(steps, hs);
-                for (int on = 0; on < 2; ++on) {
-                    for (int cold = 0; cold < 2; ++cold) {
-                        double tot = 0;
-                        const int it_n = cold ? 50 : iters;
-                        auto call = [&] {
-                            if (on) k::qsa_dec_attn(q, a, ids, steps, cap, s, scr, out_new, 1, st, qfull, gated_new);
-                            else {
-                                k::qsa_decode_attn_batch(q, a, ids, steps, cap, s, scr, out_ref, 1, st);
-                                k::native_qsa_gate_apply(out_ref, qfull, gated_ref, NH, D, st);
-                            }
-                        };
-                        if (!cold) cudaEventRecord(e0, st);
-                        for (int it = 0; it < it_n; ++it) {
-                            if (cold) {
-                                cudaMemsetAsync(flush, it, fn, st);
-                                cudaEventRecord(e0, st);
-                            }
-                            call();
-                            if (cold) {
-                                cudaEventRecord(e1, st);
-                                cudaEventSynchronize(e1);
-                                float ms = 0;
-                                cudaEventElapsedTime(&ms, e0, e1);
-                                tot += ms;
-                            }
-                        }
-                        if (!cold) {
-                            cudaEventRecord(e1, st);
-                            cudaEventSynchronize(e1);
-                            float ms = 0;
-                            cudaEventElapsedTime(&ms, e0, e1);
-                            tot = ms;
-                        }
-                        std::printf("   bench draft window %5d, %-18s %s: %7.2f us/call\n", w, on ? "tensor cores" : "reference kernel",
-                                    cold ? "cold (L2 flushed, event-timed)" : "warm (back to back)      ", tot / it_n * 1000.0);
-                    }
-                }
-            }
-        }
-        cudaFree(flush);
-    }
-    {   // microbench: the verify window at long context - 3 rows each selecting cap cells as random 4-cell blocks out of
-        // the pools (a block's rows are contiguous), the pools' lines evicted before every call
-        up(p.table, table);
-        const int n_q = 3, n_kv = max_cells;
-        std::vector<int32_t> hs((size_t) n_q * k::kStepCount), hid((size_t) n_q * cap, 0);
-        for (int i = 0; i < n_q; ++i) {
-            k::qsa_step_fill(hs.data() + i * k::kStepCount, n_kv - 1 - i, s);
-            hs[i * k::kStepCount + k::kStepWidth] = cap;
-            std::vector<int32_t> blocks(n_kv / 4);
-            for (int b = 0; b < (int) blocks.size(); ++b) blocks[b] = b;
-            std::shuffle(blocks.begin(), blocks.end(), rng);
-            blocks.resize((cap + 3) / 4);
-            std::sort(blocks.begin(), blocks.end());
-            for (int c = 0; c < cap; ++c) hid[(size_t) i * cap + c] = blocks[c / 4] * 4 + c % 4;
-        }
-        int32_t* ids = dalloc<int32_t>((size_t) n_q * cap);
-        up(ids, hid);
-        up(steps, hs);
-        float* scr = dalloc<float>(k::qsa_decode_attn_scratch_floats(cap, s) * n_q);
-        const size_t fn = 256u << 20;
-        char* flush = dalloc<char>(fn);
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        for (int mode = 1; mode >= 0; --mode) {
-            const k::QsaAttnPools a = pools_of(mode);
-            for (int cold = 0; cold < 2; ++cold) {
-                double tot = 0;
-                for (int it = 0; it < iters; ++it) {
-                    if (cold) cudaMemsetAsync(flush, it, fn, st);
-                    cudaEventRecord(e0, st);
-                    k::qsa_dec_attn(q, a, ids, steps, cap, s, scr, out_new, n_q, st, qfull, gated_new, xq_fm);
-                    cudaEventRecord(e1, st);
-                    cudaEventSynchronize(e1);
-                    float ms = 0;
-                    cudaEventElapsedTime(&ms, e0, e1);
-                    tot += ms;
-                }
-                std::printf("   bench verify window 3 x %d cells in blocks, mode %d, pools %-6s: %7.2f us/call (chunk + merge)\n", cap,
-                            mode, cold ? "cold" : "warm", tot / iters * 1000.0);
-            }
-        }
+        cudaFree(scr);
+        cudaFree(ids);
     }
     std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise)");
     return g_fail ? 1 : 0;

@@ -1,10 +1,10 @@
-// tests/models/qwen4exp/kernels/qsa_scores_parity.cpp - the decode indexer (block scores, then the cluster top-k): the scores bitwise against
-// the per-block reference kernel and within double-precision error of a CPU reference, at the real indexer geometry (tails
-// with and without cells, windows of 1..8 rows), for the single-sequence and the segment entry points; the selection
-// identical to the reference top-k on continuous, tied and equal scores; then a microbench line per kernel with the keys
-// warm in L2 and flushed from it.
+// tests/models/qwen4exp/kernels/qsa_scores_parity.cpp - the decode indexer (block scores, then the cluster top-k):
+// checks both FP32 and FP8 E4M3 (`QsaIdxFp8Row`, 144 B/row) pooled block keys bitwise against the per-block reference
+// kernel and within double-precision / Tensor-Core error of a CPU reference, across single-sequence, segment, and
+// Tensor-Core prompt scoring entry points.
 //   qsa_scores_parity [iters]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 
@@ -66,8 +66,11 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> pooled((size_t) MAXB * ID), dead(ID);
-    for (auto& x : pooled) x = nd(rng);
-    for (auto& x : dead) x = nd(rng);
+    for (size_t i = 0; i < pooled.size(); ++i) {
+        // Mix IMRoPE dims [0..63] with higher-scale gamma dims [64..127]
+        pooled[i] = nd(rng) * ((i % ID) >= 64 ? 3.5f : 1.0f);
+    }
+    for (int d = 0; d < ID; ++d) dead[d] = nd(rng) * (d >= 64 ? 3.5f : 1.0f);
     float *d_pooled = dalloc<float>(pooled.size()), *d_dead = dalloc<float>(dead.size());
     up(d_pooled, pooled);
     up(d_dead, dead);
@@ -96,19 +99,18 @@ int main(int argc, char** argv) {
         for (int i = 0; i < c.nq; ++i) {
             steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
             steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
-            steps[i * k::kStepCount + k::kStepWidth] = 1;   // not the identity: scores are written
+            steps[i * k::kStepCount + k::kStepWidth] = 1;
         }
         up(d_q, q);
         up(d_steps, steps);
         const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
         ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
         ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
-        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_a, st, -1, true);        // the decode entry
-        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active, false);   // the reference kernel
+        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_a, st, -1, true);
+        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active, false);
         ck(cudaStreamSynchronize(st), "sync");
         const auto got = down(d_a, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB);
         const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
-        // CPU reference in double over the blocks each query reaches
         double max_abs = 0, max_rel = 0;
         for (int i = 0; i < c.nq; ++i)
             for (int b = 0; b <= c.nbid[i]; ++b) {
@@ -130,17 +132,97 @@ int main(int argc, char** argv) {
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
     }
 
-    {   // the segment entry: rows on two slots with different keys and lengths, against the reference kernel per slot
+    // ---- FP8 E4M3 (`QsaIdxFp8Row`, 144 B/row) pooled block keys parity across decode, reference, segment, and TC
+    {
+        std::vector<k::QsaIdxFp8Row> pooled_fp8((size_t) MAXB);
+        std::vector<float> pooled_deq((size_t) MAXB * ID);
+        for (int64_t b = 0; b < MAXB; ++b) {
+            k::host_qsa_idx_fp8_encode(pooled.data() + (size_t) b * ID, pooled_fp8[(size_t) b]);
+            k::host_qsa_idx_fp8_decode(pooled_fp8[(size_t) b], pooled_deq.data() + (size_t) b * ID);
+        }
+        k::QsaIdxFp8Row* d_pooled_fp8 = dalloc<k::QsaIdxFp8Row>(pooled_fp8.size());
+        up(d_pooled_fp8, pooled_fp8);
+
+        // Verify device `qsa_idx_fp8_encode_row` matches `host_qsa_idx_fp8_encode` bitwise
+        k::QsaIdxFp8Row* d_dead_fp8 = dalloc<k::QsaIdxFp8Row>(1);
+        k::qsa_idx_fp8_encode_row(d_dead, d_dead_fp8, st);
+        ck(cudaStreamSynchronize(st), "encode_row");
+        const auto got_dead_fp8 = down(d_dead_fp8, 1);
+        k::QsaIdxFp8Row want_dead_fp8{};
+        k::host_qsa_idx_fp8_encode(dead.data(), want_dead_fp8);
+        const bool enc_ok = std::memcmp(&got_dead_fp8[0], &want_dead_fp8, sizeof(want_dead_fp8)) == 0;
+        g_fail += !enc_ok;
+        std::printf("%-30s device encode_row vs host IEEE E4M3: %s\n", "QsaIdxFp8Row encode", enc_ok ? "bitwise ok" : "FAIL");
+
+        float* d_tc = dalloc<float>((size_t) 16 * MAXB);
+        for (const Case& c : cases) {
+            std::vector<float> q((size_t) c.nq * IQ * ID);
+            for (auto& x : q) x = nd(rng);
+            std::vector<int32_t> steps((size_t) c.nq * k::kStepCount, 0);
+            for (int i = 0; i < c.nq; ++i) {
+                steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
+                steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
+                steps[i * k::kStepCount + k::kStepWidth] = 1;
+            }
+            up(d_q, q);
+            up(d_steps, steps);
+            const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
+            ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
+            ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
+            ck(cudaMemset(d_tc, 0, (size_t) c.nq * MAXB * 4), "z");
+            k::qsa_block_scores(reinterpret_cast<const float*>(d_pooled_fp8), d_dead, d_q, d_steps, c.nq, MAXB, S_,
+                                d_a, st, -1, true, true);
+            k::qsa_block_scores(reinterpret_cast<const float*>(d_pooled_fp8), d_dead, d_q, d_steps, c.nq, MAXB, S_,
+                                d_b, st, active, false, true);
+            const bool tc_ran = k::qsa_block_scores_tc(reinterpret_cast<const float*>(d_pooled_fp8), d_dead, d_q,
+                                                       d_steps, c.nq, MAXB, S_, d_tc, st, active, true);
+            ck(cudaStreamSynchronize(st), "sync fp8");
+            const auto got = down(d_a, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB),
+                       gtc = down(d_tc, (size_t) c.nq * MAXB);
+            const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+            double max_rel = 0, max_tc_rel = 0;
+            for (int i = 0; i < c.nq; ++i)
+                for (int b = 0; b <= c.nbid[i]; ++b) {
+                    const float* key = b == c.nbid[i] ? dead.data() : pooled_deq.data() + (size_t) b * ID;
+                    double sc = 0;
+                    for (int h = 0; h < IQ; ++h) {
+                        double d = 0;
+                        for (int j = 0; j < ID; ++j) d += (double) key[j] * q[((size_t) i * IQ + h) * ID + j];
+                        sc += d > 0 ? d : 0;
+                    }
+                    if (b == c.nbid[i] && c.nkv[i] % R != 0) sc += 1e9;
+                    const double g = got[(size_t) i * MAXB + b];
+                    max_rel = std::max(max_rel, std::fabs(g - sc) / std::max(1.0, std::fabs(sc)));
+                    if (tc_ran) {
+                        const double tcv = gtc[(size_t) i * MAXB + b];
+                        max_tc_rel = std::max(max_tc_rel, std::fabs(tcv - sc) / std::max(1.0, std::fabs(sc)));
+                    }
+                }
+            const bool ok = same && max_rel < 1e-5 && (!tc_ran || max_tc_rel < 2.5e-3);
+            g_fail += !ok;
+            std::printf("[FP8] %-24s decode vs ref: %s; CPU rel %.3g; TC rel %.3g  %s\n", c.label,
+                        same ? "bitwise" : "DIFFERS", max_rel, max_tc_rel, ok ? "ok" : "FAIL");
+        }
+        cudaFree(d_tc);
+        cudaFree(d_dead_fp8);
+        cudaFree(d_pooled_fp8);
+    }
+
+    {   // the segment entry: rows on two slots (slot 0 FP8 E4M3, slot 1 FP32) against the reference kernel per slot
         const int nq = 6;
+        std::vector<k::QsaIdxFp8Row> p1_fp8((size_t) MAXB);
+        for (int64_t b = 0; b < MAXB; ++b) k::host_qsa_idx_fp8_encode(pooled.data() + (size_t) b * ID, p1_fp8[(size_t) b]);
+        k::QsaIdxFp8Row* d_p1_fp8 = dalloc<k::QsaIdxFp8Row>(p1_fp8.size());
+        up(d_p1_fp8, p1_fp8);
         std::vector<float> pooled2((size_t) MAXB * ID), dead2(ID);
         for (auto& x : pooled2) x = nd(rng);
         for (auto& x : dead2) x = nd(rng);
         float *d_p2 = dalloc<float>(pooled2.size()), *d_dd2 = dalloc<float>(dead2.size());
         up(d_p2, pooled2);
         up(d_dd2, dead2);
-        k::QsaSegSlot slots[2];
-        slots[0].pooled = d_pooled; slots[0].dead = d_dead;
-        slots[1].pooled = d_p2; slots[1].dead = d_dd2;
+        k::QsaSegSlot slots[2]{};
+        slots[0].pooled = reinterpret_cast<float*>(d_p1_fp8); slots[0].dead = d_dead; slots[0].idx_fp8 = 1;
+        slots[1].pooled = d_p2; slots[1].dead = d_dd2; slots[1].idx_fp8 = 0;
         k::QsaSegSlot* d_slots = dalloc<k::QsaSegSlot>(2);
         ck(cudaMemcpy(d_slots, slots, sizeof slots, cudaMemcpyHostToDevice), "slots");
         std::vector<k::QsaSeg> rows(16);
@@ -165,40 +247,19 @@ int main(int argc, char** argv) {
         ck(cudaStreamSynchronize(st), "sync");
         const auto got = down(d_a, (size_t) nq * MAXB);
         bool same = true;
-        for (int i = 0; i < nq; ++i) {   // one reference call per row: its slot's keys, its own count
+        for (int i = 0; i < nq; ++i) {
             ck(cudaMemset(d_b, 0, (size_t) MAXB * 4), "z");
-            k::qsa_block_scores(slots[rows[i].slot].pooled, slots[rows[i].slot].dead, d_q + (size_t) i * IQ * ID,
-                                d_steps + i * k::kStepCount, 1, MAXB, S_, d_b, st, nkv[i] / R + 1, false);
+            const auto& sl = slots[rows[i].slot];
+            k::qsa_block_scores(sl.pooled, sl.dead, d_q + (size_t) i * IQ * ID,
+                                d_steps + i * k::kStepCount, 1, MAXB, S_, d_b, st, nkv[i] / R + 1, false,
+                                sl.idx_fp8 != 0);
             ck(cudaStreamSynchronize(st), "sync");
             const auto ref = down(d_b, (size_t) MAXB);
             same = same && std::memcmp(got.data() + (size_t) i * MAXB, ref.data(), (size_t) MAXB * 4) == 0;
         }
         g_fail += !same;
-        std::printf("%-30s segment vs reference: %s  %s\n", "6 rows on 2 slots", same ? "bitwise" : "DIFFERS", same ? "ok" : "FAIL");
-        {
-            const size_t flush_n = 256u << 20;
-            char* flush = dalloc<char>(flush_n);
-            for (int cold = 0; cold < 2; ++cold) {
-                const double us = time_us(st, iters, cold ? flush : nullptr, flush_n,
-                                          [&] { k::qsa_block_scores_seg(tab, d_q, d_steps, nq, MAXB, S_, d_a, st, true); });
-                std::printf("bench segment scores keys %-5s: %7.2f us/call\n", cold ? "cold" : "warm", us);
-            }
-            for (int64_t ctx : {40960, 131072}) {   // the same 6 rows on 2 slots at the serving depths
-                for (int i = 0; i < nq; ++i) {
-                    const int64_t n = ctx - 1 - i % 3;
-                    steps[i * k::kStepCount + k::kStepNKv] = (int32_t) n;
-                    steps[i * k::kStepCount + k::kStepNBid] = (int32_t) (n / R);
-                    steps[i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(n, S_);
-                }
-                up(d_steps, steps);
-                for (int cold = 0; cold < 2; ++cold) {
-                    const double us = time_us(st, iters, cold ? flush : nullptr, flush_n,
-                                              [&] { k::qsa_block_scores_seg(tab, d_q, d_steps, nq, MAXB, S_, d_a, st, true); });
-                    std::printf("bench segment scores 6 rows on 2 slots, %6lld cells, keys %-5s: %7.2f us/call\n",
-                                (long long) ctx, cold ? "cold" : "warm", us);
-                }
-            }
-        }
+        std::printf("%-30s segment (FP8+FP32) vs ref: %s  %s\n", "6 rows on 2 slots", same ? "bitwise" : "DIFFERS", same ? "ok" : "FAIL");
+        cudaFree(d_p1_fp8);
     }
 
     {   // the cluster top-k against the reference top-k
@@ -219,8 +280,8 @@ int main(int argc, char** argv) {
                         steps[i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(n_kv, S_);
                         for (int64_t b = 0; b < MAXB; ++b) {
                             float v = std::fabs(nd(rng)) * 40.0f + 3.0f;
-                            if (pat == 1) v = std::floor(v * 0.25f) * 4.0f;   // many ties at the threshold
-                            if (pat == 2) v = 17.0f;                          // all equal
+                            if (pat == 1) v = std::floor(v * 0.25f) * 4.0f;
+                            if (pat == 2) v = 17.0f;
                             sc[(size_t) i * MAXB + b] = v;
                         }
                         if (n_kv % R != 0) sc[(size_t) i * MAXB + n_kv / R] += 1e9f;
@@ -240,75 +301,46 @@ int main(int argc, char** argv) {
                     }
                 }
         g_fail += same_n != total;
-        std::printf("top-k vs reference: identical selections %lld / %lld (6 contexts x 4 widths x continuous, tied, equal)  %s\n",
+        std::printf("top-k vs reference: identical selections %lld / %lld  %s\n",
                     (long long) same_n, (long long) total, same_n == total ? "ok" : "FAIL");
     }
 
-    {   // microbench: 3 rows at 50k context, keys warm and flushed
-        std::vector<float> q((size_t) 3 * IQ * ID);
-        for (auto& x : q) x = nd(rng);
-        std::vector<int32_t> steps(3 * k::kStepCount, 0);
-        for (int i = 0; i < 3; ++i) {
-            steps[i * k::kStepCount + k::kStepNKv] = 50003 + i;
-            steps[i * k::kStepCount + k::kStepNBid] = (50003 + i) / R;
-            steps[i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(50003 + i, S_);
-        }
-        up(d_q, q);
-        up(d_steps, steps);
-        const size_t flush_n = 256u << 20;
-        char* flush = dalloc<char>(flush_n);
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_);
-        int32_t* d_ids = dalloc<int32_t>((size_t) 3 * cap);
-        const double bytes = 12501.0 * ID * 4;
-        for (int cold = 0; cold < 2; ++cold) {
-            const double us = time_us(st, iters, cold ? flush : nullptr, flush_n,
-                                      [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true); });
-            std::printf("bench scores keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
-        }
-        const double empty = [&] {
-            std::vector<int32_t> id(3 * k::kStepCount, 0);
-            for (int i = 0; i < 3; ++i) { id[i * k::kStepCount + k::kStepNKv] = 10; id[i * k::kStepCount + k::kStepWidth] = 10; }
-            up(d_steps, id);
-            return time_us(st, iters, nullptr, 0, [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true); });
-        }();
-        std::printf("bench floor (empty launch, event timing): %.2f us\n", empty);
-        up(d_steps, steps);
-        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true);
-        for (int nq : {1, 3}) {
-            const double us = time_us(st, iters, nullptr, 0, [&] { k::qsa_block_topk(d_a, d_steps, nq, MAXB, cap, S_, d_ids, st); });
-            std::printf("bench top-k nq=%d: %7.2f us/call\n", nq, us);
-        }
-    }
-    {   // microbench at the serving depths: 3 to 8 rows, the keys of 40K and 131K contexts, warm and flushed
+    {   // microbench: 3 rows at 131K context, FP32 vs FP8 E4M3 keys cold & warm
         const int64_t mb = 131072 / R + 1;
         std::vector<float> kh((size_t) mb * ID);
+        std::vector<k::QsaIdxFp8Row> kh8((size_t) mb);
         for (auto& x : kh) x = nd(rng);
+        for (int64_t b = 0; b < mb; ++b) k::host_qsa_idx_fp8_encode(kh.data() + (size_t) b * ID, kh8[(size_t) b]);
         float* d_k = dalloc<float>(kh.size());
+        k::QsaIdxFp8Row* d_k8 = dalloc<k::QsaIdxFp8Row>(kh8.size());
         up(d_k, kh);
+        up(d_k8, kh8);
         float* d_s = dalloc<float>((size_t) 8 * mb);
-        std::vector<float> q((size_t) 8 * IQ * ID);
+        std::vector<float> q((size_t) 3 * IQ * ID);
         for (auto& x : q) x = nd(rng);
         up(d_q, q);
+        std::vector<int32_t> steps(3 * k::kStepCount, 0);
+        for (int i = 0; i < 3; ++i) {
+            const int64_t nkv = 131072 - 3 + i;
+            steps[i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
+            steps[i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / R);
+            steps[i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(nkv, S_);
+        }
+        up(d_steps, steps);
         const size_t flush_n = 256u << 20;
         char* flush = dalloc<char>(flush_n);
-        for (int nq : {3, 4, 5, 6, 7, 8})
-        for (int64_t ctx : {40960, 131072}) {
-            std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
-            for (int i = 0; i < nq; ++i) {
-                const int64_t nkv = ctx - nq + i;
-                steps[i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
-                steps[i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / R);
-                steps[i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(nkv, S_);
-            }
-            up(d_steps, steps);
-            const double bytes = (double) (ctx / R) * ID * 4;
+        for (int fp8 = 0; fp8 < 2; ++fp8) {
+            const double bytes = (double) (131072 / R) * (fp8 ? sizeof(k::QsaIdxFp8Row) : ID * 4);
             for (int cold = 0; cold < 2; ++cold) {
-                const double us = time_us(st, iters, cold ? flush : nullptr, flush_n,
-                                          [&] { k::qsa_block_scores(d_k, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
-                std::printf("bench scores %d rows, %6lld cells, keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", nq,
-                            (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
+                const double us = time_us(st, iters, cold ? flush : nullptr, flush_n, [&] {
+                    k::qsa_block_scores(fp8 ? reinterpret_cast<const float*>(d_k8) : d_k, d_dead, d_q, d_steps, 3, mb,
+                                        S_, d_s, st, -1, true, fp8 != 0);
+                });
+                std::printf("bench scores 3 rows @ 131K (%s, %-4s): %7.2f us/call, keys %.2f MB = %.0f GB/s\n",
+                            fp8 ? "FP8 E4M3" : "FP32    ", cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
             }
         }
+        cudaFree(d_k); cudaFree(d_k8); cudaFree(d_s); cudaFree(flush);
     }
     std::printf("qsa_scores_parity: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;

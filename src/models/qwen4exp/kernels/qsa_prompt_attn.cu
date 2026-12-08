@@ -467,12 +467,15 @@ __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, ui
     odd = *reinterpret_cast<const uint32_t*>(&vo);
 }
 
-template <bool F16, int G>
+// WMODE: 0 = INT8, 1 = FP16, 2 = native NVFP4 (144 B/head decoded losslessly to FP16 tiles in swz16 shared memory).
+template <int WMODE, int G>
 __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,
                                                                    float* __restrict__ attn, int cap) {
+    constexpr bool F16 = (WMODE != 0);
+    constexpr bool NVFP4 = (WMODE == 2);
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3<F16>& S = *reinterpret_cast<Smem3<F16>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
@@ -554,6 +557,27 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
     };
 
+    // native NVFP4 K or V rows of a tile (144 B/row -> exact 256 x fp16 in swz16 shared memory; 16-cell MLP per warp)
+    auto issue_nvfp4 = [&](int cell, const uint8_t* pool, unsigned char* dst) {
+        long long r = -1;
+        if (cell >= 0) {
+            const long long page = (long long) __ldg(p.page_table + cell / page_size);
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+#pragma unroll
+        for (int row = 0; row < TILE; ++row) {
+            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            uint4 h8 = make_uint4(0, 0, 0, 0);
+            if (rr >= 0) {
+                const row_nvfp4_256* src = reinterpret_cast<const row_nvfp4_256*>(pool) + rr;
+                const uint32_t codes = __ldg(reinterpret_cast<const uint32_t*>(src->qs) + lane);
+                const uint8_t sc_b = __ldg(src->d + (lane >> 1));
+                h8 = nvfp4_decode8_h2(codes, sc_b);
+            }
+            *reinterpret_cast<uint4*>(dst + swz16(row, F16_ROW, lane)) = h8;
+        }
+    };
+
     float o[16][2][4];
 #pragma unroll
     for (int b = 0; b < 16; ++b)
@@ -564,7 +588,9 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
     int cell_a = my_tiles > 0 ? cell_of(warp) : -1;
     int cell_b = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
-    if constexpr (F16) {   // K and V of the first tile, one group each; the next tile's cells wait in cell_b
+    if constexpr (NVFP4) {
+        // NVFP4 decodes each tile via 16-way unrolled __ldg into registers on demand inside the loop.
+    } else if constexpr (F16) {   // K and V of the first tile, one group each; the next tile's cells wait in cell_b
         if (my_tiles > 0) issue_f16(cell_a, p.k_pool, stg);
         cp_async_commit();
         if (my_tiles > 0) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
@@ -584,7 +610,13 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         const unsigned char* v_s;
         const __half* ksc = nullptr;
         const __half* vsc = nullptr;
-        if constexpr (F16) {
+        if constexpr (NVFP4) {
+            const int cur_cell = cell_of(tile);
+            issue_nvfp4(cur_cell, p.k_q4, stg);
+            __syncwarp();
+            k_s = stg;
+            v_s = stg + F16_TILE_BYTES;
+        } else if constexpr (F16) {
             cp_async_wait1();   // this tile's K is in (its V may still be coming)
             __syncwarp();
             k_s = stg;
@@ -645,7 +677,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
         }
         }
-        if constexpr (F16) {   // K is consumed: the next tile's K streams in while the softmax and p.v run
+        if constexpr (F16 && !NVFP4) {   // K is consumed: the next tile's K streams in while the softmax and p.v run
             __syncwarp();
             if (j + 1 < my_tiles) issue_f16(cell_a, p.k_pool, stg);
             cp_async_commit();
@@ -696,13 +728,17 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 }
         }
 
-        if constexpr (F16) {   // p.v: p in FP16, V as stored (transposed ldmatrix gives the B fragments of two 8-dim blocks)
+        if constexpr (F16) {   // p.v: p in FP16, V in FP16 (either native or losslessly unpacked from NVFP4)
             uint32_t pa[4];
             pa[0] = pack_h2(pr[0][0], pr[0][1]);
             pa[1] = pack_h2(pr[0][2], pr[0][3]);
             pa[2] = pack_h2(pr[1][0], pr[1][1]);
             pa[3] = pack_h2(pr[1][2], pr[1][3]);
-            cp_async_wait1();   // this tile's V is in (the next K may still be coming)
+            if constexpr (NVFP4) {
+                issue_nvfp4(cell_of(tile), p.v_q4, stg + F16_TILE_BYTES);
+            } else {
+                cp_async_wait1();   // this tile's V is in (the next K may still be coming)
+            }
             __syncwarp();
             const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_half = lane >> 4;
 #pragma unroll
@@ -713,9 +749,11 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 mma16816(o[c / 2][1], pa, r + 2);
             }
             __syncwarp();
-            if (j + 1 < my_tiles) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
-            cp_async_commit();
-            cell_a = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
+            if constexpr (!NVFP4) {
+                if (j + 1 < my_tiles) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
+                cp_async_commit();
+                cell_a = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
+            }
         } else {
         // p.v: B = code * V scale in FP16. A tile whose largest scale exceeds 256 decodes with scales divided by
         // 2^shift and p multiplied by 2^shift (exact), keeping every product finite.
@@ -823,16 +861,16 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     }
 }
 
-template <bool F16, int G>
+template <int WMODE, int G>
 bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
-    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device (a layer split runs this on several)
+    static std::atomic<bool> attr[64];
     int dev = 0;
     cudaGetDevice(&dev);
-    const int bytes = (int) sizeof(Smem3<F16>);
+    const int bytes = (int) sizeof(Smem3<WMODE != 0>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<F16, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<WMODE, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -842,7 +880,7 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_warp_kernel<F16, G><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_warp_kernel<WMODE, G><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -888,8 +926,9 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
 template <int G>
 bool dispatch_prompt_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
-    if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4
+    if (pools.k_q4 != nullptr) {
         if (pools.v_q4 == nullptr) return false;
+        if (pools.nvfp4) return launch_warp<2, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
         return launch<4, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
@@ -898,10 +937,10 @@ bool dispatch_prompt_attn(const float* q, const QsaAttnPools& pools, const int32
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
-        return launch_warp<false, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch_warp<0, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
-    return launch_warp<true, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    return launch_warp<1, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
 
 }  // namespace

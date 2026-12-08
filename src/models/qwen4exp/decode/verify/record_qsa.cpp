@@ -44,23 +44,30 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     float* idx_raw = v_.idx_raw_L_ + (size_t) qi * MT * ID;
     // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the window's rows each
     // - row-wise identical arithmetic
-    const bool qb = n > 1 && !st.kv_q4;
+    const bool qb = n > 1 && !st.kv_q4 && !(st.kv_nvfp4 && st.kv_rot);
     // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
     // indexer appends of the group's rows in one launch, the same bits
-    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && st.kv_mode == 0;
-    const bool fused_pre = (st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
+    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_q4 && !st.kv_nvfp4 && !st.kv_hybrid && st.kv_mode == 0;
+    const bool fused_pre = (st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 && !st.kv_nvfp4 &&
                            qsa_dec_fused_supported(s);
     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. Mode 0 only; a streamed q4_0
     // cache keeps the per-token path, which writes the host copy.
     const bool fused_q4 = !fused_pre && st.kv_q4 && st.kv_rot && st.kv_mode == 0 && st.host.k_q4 == nullptr &&
                           qsa_dec_fused_supported(s);
+    // --kv nvfp4 in the same prelude (resident or --kv-resident streamed, unrotated by default or rotated via
+    // BASALT_NVFP4_ROT=1): append_nvfp4_row writes both the VRAM slot and host.k_q4/v_q4 in one launch.
+    const bool fused_nvfp4 = !fused_pre && !v_.batch_rec_ && st.kv_nvfp4 && qsa_dec_fused_supported(s);
+    const bool fused_4b = fused_q4 || fused_nvfp4;
     auto kv_post_args = [&] {
         QsaDecKvPost kp;
         kp.kcur = v_.kcur_; kp.vcur = v_.vcur_; kp.pos_k = pos_k;
         kp.k_norm = (const float*) wkn->data; kp.steps = v_.step_;
         kp.k_q = st.k_q; kp.v_q = st.v_q; kp.k_scale = st.k_scale; kp.v_scale = st.v_scale;
-        if (st.kv_q4) { kp.k_q4 = st.k_q4; kp.v_q4 = st.v_q4; }
+        if (st.kv_q4 || st.kv_nvfp4) { kp.k_q4 = st.k_q4; kp.v_q4 = st.v_q4; }
+        kp.nvfp4 = st.kv_nvfp4;
+        kp.kv_rot = st.kv_rot;
+        kp.idx_fp8 = st.idx_fp8;
         kp.k_pool = st.k_pool; kp.v_pool = st.v_pool;
         kp.page_table = st.page_table; kp.host = st.host;
         kp.idx_raw = idx_raw; kp.idx_k_norm = (const float*) wikn->data;
@@ -80,12 +87,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qp.q_full = v_.qfull_; qp.qcur = v_.qcur_; qp.pos_q = v_.pos_;
         qp.q_norm = (const float*) wqn->data; qp.q_idx = v_.qidx_; qp.pos_i = pos_i;
         qp.idx_q_norm = (const float*) wiqn->data; qp.eps = EPS;
-        qp.rot = fused_q4;   // q4_0 stores rotated keys, so the query rotates with them
+        qp.rot = fused_4b && st.kv_rot;   // rotate query only when keys are Hadamard-rotated
         return qp;
     };
     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
     // multi-row GEMV is the one-row one)
-    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
+    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_4b) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
@@ -166,7 +173,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         dense_proj_w(32, wk, xm, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj_w(32, wv, xm, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
     }
-    if (fused_pre || fused_q4) {
+    if (fused_pre || fused_4b) {
         kv_post(kv_post_args(), cs);
         stamp(cur_step, 8);
         stamp(cur_step, 9);
@@ -182,13 +189,16 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         stamp(cur_step, 8);
         copy_from_mapped(v_.tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
         for (int t = 0; t < T; ++t) {
-                                    const int32_t* step_t = v_.step_ + t * kStepCount;
+            const int32_t* step_t = v_.step_ + t * kStepCount;
             if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
                 kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
                                   v_.kcur_ + t * NKV * HD, v_.kcur_ + t * NKV * HD, s, cs, nullptr);
                 kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, v_.vcur_ + t * NKV * HD,
                                   v_.vcur_ + t * NKV * HD, s, cs, nullptr);
-            } else if (st.kv_q4)
+            } else if (st.kv_nvfp4)
+                kv_append_nvfp4_step(st.k_q4, st.v_q4, st.page_table, step_t, v_.kcur_ + t * NKV * HD,
+                                     v_.vcur_ + t * NKV * HD, s, cs, &st.host);
+            else if (st.kv_q4)
                 kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, v_.kcur_ + t * NKV * HD,
                                   v_.vcur_ + t * NKV * HD, s, cs, &st.host);
             else if (st.kv_int8)
@@ -199,7 +209,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                                v_.vcur_ + t * NKV * HD, s, cs, &st.host);
         }
         for (int t = 0; t < T; ++t) {
-            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_fp8};
             native_qsa_indexer_append(idx_raw + t * ID, v_.step_ + t * kStepCount + kStepPos, 0,
                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                       rope_scaling(), cs);
@@ -207,14 +217,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(cur_step, 9);
     {
-        PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
+        PdlScope pq(pdl2 && (fused_pre || (fused_nvfp4 && !st.kv_rot)) && qb);   // PDL2: after the K/V post kernel
         dense_proj_w(8, wq, xm, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
-        if ((fused_pre || fused_q4) && (qb || fused_q4))
+        if ((fused_pre || fused_4b) && (qb || fused_4b))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
     }
-    if (fused_pre || fused_q4) {   // the query split, norms, RoPEs (and the rotation, for q4_0) in one launch
-        if (qb || fused_q4) {}   // the indexer query projection ran above
+    if (fused_pre || fused_4b) {   // the query split, norms, RoPEs (and the rotation, when st.kv_rot) in one launch
+        if (qb || fused_4b) {}   // the indexer query projection ran above
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, v_.qidx_ + t * IQ * ID, (int) N,
                                 (int) (IQ * ID), cs);
@@ -267,7 +277,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         {
             PdlScope pb(pdl);   // after the query post kernel
             qsa_block_scores(st.idx_pooled, st.idx_dead, v_.qidx_, v_.step_, n,
-                             v_.max_blocks_, s, v_.scores_, cs, -1, true);
+                             v_.max_blocks_, s, v_.scores_, cs, -1, true, st.idx_fp8);
         }
         PdlScope pt(pdl);   // after the scores kernel
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
@@ -278,11 +288,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     qsa_kv_resolve(st, *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
     stamp(cur_step, 12);
     const QsaAttnPools pools = qsa_attn_pools(st);
-    // staged chunks and the gate in the merge, the same bits. A `--kv q4_0` cache has rotated keys, so its merge
-    // cannot gate: the merge reads the attention output in the rotated domain, and the gate is a function of the
-    // un-rotated one. It takes the same chunks and the caller gates after the rotation.
+    // staged chunks and the gate in the merge, the same bits. A rotated cache (`--kv q4_0` or `BASALT_NVFP4_ROT=1`)
+    // cannot gate in the merge because the merge sees rotated values; unrotated `--kv nvfp4` takes `gated_merge = true`
+    // directly with inline q8_1 quantization and zero FWHT launches.
     gated_merge = !st.kv_rot && !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
-    chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
+    chunk_attn = gated_merge || (fused_4b && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (chunk_attn)

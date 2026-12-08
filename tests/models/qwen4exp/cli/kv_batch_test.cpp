@@ -17,14 +17,19 @@ bool has(const std::string& s, const char* part) { return s.find(part) != std::s
 int main() {
     using basalt::models::qwen4exp::cli::kv_batch_refusal;
     check(kv_batch_refusal("int8", 8).empty(), "int8 runs with slots");
-    for (const char* kv : {"fp16", "q4_0", "k8v4"}) {
+    for (const char* kv : {"fp16", "q4_0", "nvfp4", "k8v4"}) {
         check(kv_batch_refusal(kv, 1).empty(), "one slot takes any format");
         check(kv_batch_refusal(kv, 0).empty(), "no batch takes any format");
     }
     const std::string r = kv_batch_refusal("k8v4", 8);
     check(has(r, "--kv k8v4") && has(r, "8 slots") && has(r, "parallel") && has(r, "--kv int8") && has(r, "resident --kv fp16"),
           "k8v4 with slots is refused by name, with the formats that work");
+    const std::string r_nv = kv_batch_refusal("nvfp4", 4);
+    check(has(r_nv, "--kv nvfp4") && has(r_nv, "4 slots") && has(r_nv, "--kv int8"),
+          "nvfp4 with slots is refused by name, with the formats that work");
     check(kv_batch_refusal("fp16", 2).empty(), "a resident fp16 runs with slots");
-    check(!kv_batch_refusal("q4_0", 2).empty() && !kv_batch_refusal("k8v4", 2).empty(), "the other formats are refused too");
+    check(!kv_batch_refusal("q4_0", 2).empty() && !kv_batch_refusal("nvfp4", 2).empty() &&
+          !kv_batch_refusal("k8v4", 2).empty(),
+          "the other formats are refused too");
     return failures == 0 ? 0 : 1;
 }

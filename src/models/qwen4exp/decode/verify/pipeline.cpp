@@ -4,6 +4,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <atomic>
@@ -105,7 +106,10 @@ bool Verifier::pl_qsa_copy(bool save, std::string& err) {
                 list.n = 0;
             }
         };
-        if (rows > 0) add(st.idx_pooled + (size_t) b0 * ID, mine, (int) (rows * ID));
+        const size_t row_bytes = (size_t) qsa_idx_pooled_row_bytes(ID, st.idx_fp8);
+        if (rows > 0)
+            add((const uint8_t*) st.idx_pooled + (size_t) b0 * row_bytes, mine,
+                (int) (rows * (int64_t) (row_bytes / sizeof(int32_t))));
         add(st.idx_block_pos, mine + kPairRows * ID, 1);
     }
     if (list.n > 0) word_copy_list(list, cs_);

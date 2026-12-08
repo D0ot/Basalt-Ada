@@ -1,6 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
@@ -28,34 +29,43 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
-    if (st.kv_hybrid && (st.kv_mode != 0 || st.kv_q4 || st.kv_int8)) {
+    if (st.kv_hybrid && (st.kv_mode != 0 || st.kv_q4 || st.kv_nvfp4 || st.kv_int8)) {
         error = "conversation snapshot: hybrid K8V4 requires an identity layout and distinct format flags";
+        return false;
+    }
+    if (st.kv_q4 && st.kv_nvfp4) {
+        error = "conversation snapshot: conflicting Q4_0 and NVFP4 format flags";
         return false;
     }
     const auto s = basalt::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
+    const bool fp4_keys = st.kv_q4 || st.kv_nvfp4;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
-        (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
+        (st.kv_q4 && g.head_dim % 32) || (st.kv_nvfp4 && g.head_dim != 256) ||
+        (int8_keys && !fp4_keys && g.head_dim % 64) ||
+        (index && st.idx_fp8 && g.idx_key_dim != 128)) {
         error = "conversation snapshot: invalid K/V geometry";
         return false;
     }
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
-    const size_t per = st.kv_q4 ? (size_t) basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                              : (size_t) g.head_dim * (int8_keys ? 1 : 2);
+    const size_t per = st.kv_nvfp4 ? (size_t) basalt::kernels::kv_nvfp4_bytes_per_head((int) g.head_dim)
+                     : st.kv_q4    ? (size_t) basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                                   : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
-    // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V
-    // (KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
-    // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
-    // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
+    // Format 3 identifies snapshot K8V4 only; never pass it to the block movers. Rotated INT8/NVFP4 K/V
+    // (+16) and FP8 E4M3 pooled indexer keys (+32) occupy orthogonal bits above base formats 0..4, so a
+    // snapshot taken with another rotation or indexer precision is never restored across formats.
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int idx_fmt = (index && st.idx_fp8) ? 32 : 0;
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + idx_fmt, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
+    const uint64_t pooled_row = basalt::kernels::qsa_idx_pooled_row_bytes(g.idx_key_dim, index && st.idx_fp8);
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
-                           int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+                           int8_keys && !fp4_keys ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
+        !product(l.pooled, {(uint64_t) pooled, pooled_row})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -75,7 +85,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid) return {st.k_q, st.v_q4, st.k_scale, nullptr, st.idx_pooled};
-    if (st.kv_q4)
+    if (st.kv_q4 || st.kv_nvfp4)
         return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4, nullptr, nullptr, st.idx_pooled};
     if (st.kv_int8)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q : st.v_q,
@@ -100,8 +110,9 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         }
     }
     if (st.kv_mode == 2 && (!st.page_table ||
-        (st.kv_q4 ? !st.k_q4 || !st.v_q4 : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
-                                                    : !st.k_pool || !st.v_pool))) {
+        ((st.kv_q4 || st.kv_nvfp4) ? !st.k_q4 || !st.v_q4
+                                   : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
+                                                : !st.k_pool || !st.v_pool))) {
         error = "conversation snapshot: invalid draft ring";
         return false;
     }
@@ -171,10 +182,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const size_t pooled_row = (size_t) basalt::kernels::qsa_idx_pooled_row_bytes(g.idx_key_dim, index && st.idx_fp8);
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * pooled_row : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         dst[i]->resize_for_overwrite(sizes[i]);   // every new byte is copied in below

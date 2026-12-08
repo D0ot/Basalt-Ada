@@ -168,8 +168,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (const auto code = cli::prepare_input_options(o)) return *code;
     basalt::core::qsa_set_kv_int8(o.kv == "int8");
-    basalt::core::qsa_set_kv_q4(o.kv == "q4_0");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    basalt::core::qsa_set_kv_q4(o.kv == "q4_0");       // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    basalt::core::qsa_set_kv_nvfp4(o.kv == "nvfp4");   // native unrotated NVFP4 (E2M1 + per-16 E4M3 scale, kv_q4.hpp)
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    const bool idx_fp8 = cli::resolve_qsa_idx_fp8(o);
+    basalt::core::qsa_set_idx_fp8(idx_fp8);
+    if (o.kv == "nvfp4" || idx_fp8) {
+        basalt::log::info("basalt generate", "QSA KV=%s%s (576 B/cell), sparse-indexer pooled keys=%s (%d B/block)",
+                          o.kv.c_str(),
+                          (o.kv == "nvfp4" && basalt::core::qsa_nvfp4_rot_enabled()) ? "+rot" : "",
+                          idx_fp8 ? "fp8_e4m3" : "fp32", idx_fp8 ? 144 : 512);
+    }
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     const bool no_spec = cli::normalize_speculation_options(o);

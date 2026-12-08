@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 
 #include <cuda_runtime.h>
 
@@ -52,19 +53,22 @@ std::vector<Arr> arrays(const QsaState& st, const ModelGeometry& g) {
     const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size, n = (uint64_t) st.n_pages;
     const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
     const uint64_t q4 = pr * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    const uint64_t nv4 = pr * basalt::kernels::kv_nvfp4_bytes_per_head((int) s.head_dim);
     const bool h = st.kv_mode == 1;
     std::vector<Arr> v;
     if (st.kv_hybrid) v = {{st.k_q, code, 0}, {st.k_scale, scale, 0}, {st.v_q4, q4, 0}};
+    else if (st.kv_nvfp4) v = {{h ? st.host.k_q4 : st.k_q4, nv4, 0}, {h ? st.host.v_q4 : st.v_q4, nv4, 0}};
     else if (st.kv_q4) v = {{h ? st.host.k_q4 : st.k_q4, q4, 0}, {h ? st.host.v_q4 : st.v_q4, q4, 0}};
     else if (st.kv_int8)
         v = {{h ? st.host.k_q : st.k_q, code, 0}, {h ? st.host.v_q : st.v_q, code, 0},
              {h ? st.host.k_scale : st.k_scale, scale, 0}, {h ? st.host.v_scale : st.v_scale, scale, 0}};
     else v = {{h ? st.host.k_pool : st.k_pool, code * 2, 0}, {h ? st.host.v_pool : st.v_pool, code * 2, 0}};
     for (Arr& a : v) a.bytes = a.page * n;
-    const uint64_t row = (uint64_t) g.idx_key_dim * 4;
-    v.push_back({st.idx_pooled, row, row * (uint64_t) st.idx_pooled_rows});   // "page": one pooled row
-    v.push_back({st.idx_tail, 0, (uint64_t) (s.idx_block - 1) * row});
-    v.push_back({st.idx_dead, 0, row});
+    const uint64_t f32_row = (uint64_t) g.idx_key_dim * 4;
+    const uint64_t pooled_row = basalt::kernels::qsa_idx_pooled_row_bytes(g.idx_key_dim, st.idx_fp8);
+    v.push_back({st.idx_pooled, pooled_row, pooled_row * (uint64_t) st.idx_pooled_rows});   // "page": one pooled row
+    v.push_back({st.idx_tail, 0, (uint64_t) (s.idx_block - 1) * f32_row});
+    v.push_back({st.idx_dead, 0, f32_row});
     v.push_back({st.idx_block_pos, 0, 4});
     return v;
 }
@@ -83,10 +87,13 @@ bool range_is(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want,
     return true;
 }
 
-void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, bool streamed = false) {
+void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, bool streamed = false,
+                bool nvfp4 = false, bool idx_fp8 = false) {
     qsa_set_kv_int8(int8);
     qsa_set_kv_q4(q4);
     qsa_set_kv_hybrid(hybrid);
+    qsa_set_kv_nvfp4(nvfp4);
+    qsa_set_idx_fp8(idx_fp8);
     const ModelGeometry g;
     // cell bounds mid-page and mid-block; a streamed session needs more cells than it keeps in VRAM
     const int64_t K = 10, cells = streamed ? qsa_kv_resident_min() + 3000 : 2600, lb = 37, a0 = 1001, c1 = 2302;
@@ -105,6 +112,8 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     CHECK(cudaMalloc(&sb, sbytes) == cudaSuccess && session_init(g, cells, K, sb, ss) > 0);
     qsa_set_kv_resident(0);
     CHECK(ss.qsa_states[ss.qsa_primary()].kv_mode == (streamed ? 1 : 0));
+    CHECK(ss.qsa_states[ss.qsa_primary()].kv_nvfp4 == nvfp4);
+    CHECK(ss.qsa_states[ss.qsa_primary()].idx_fp8 == idx_fp8);
     cudaSetDevice(dst_dev);
     const uint64_t pbytes = prompt_session_bytes(g, cells, lb, g.n_layers);
     CHECK(cudaMalloc(&pb, pbytes) == cudaSuccess);
@@ -215,6 +224,8 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     cudaSetDevice(0);
     session_release(ss);
     cudaFree(sb);
+    qsa_set_kv_nvfp4(false);
+    qsa_set_idx_fp8(false);
 }
 }  // namespace
 
@@ -228,10 +239,13 @@ int main() {
         run_format("fp16", false, false, false, dev);
         run_format("int8", true, false, false, dev);
         run_format("q4", false, true, false, dev);
+        run_format("nvfp4", false, false, false, dev, false, true, false);
+        run_format("nvfp4+idx_fp8", false, false, false, dev, false, true, true);
         run_format("hybrid K8V4", false, false, true, dev);
         run_format("fp16", false, false, false, dev, true);
         run_format("int8", true, false, false, dev, true);
         run_format("q4", false, true, false, dev, true);
+        run_format("nvfp4+idx_fp8", false, false, false, dev, true, true, true);
         if (n < 2) break;
     }
     if (g_fail) { std::printf("prompt_split_state_test: %d failures\n", g_fail); return 1; }

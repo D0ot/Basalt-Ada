@@ -61,7 +61,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
             basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         }
-        if (st.kv_q4)
+        if (st.kv_nvfp4)
+            basalt::kernels::kv_append_nvfp4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
+                                             host_w, staged ? &m.stage : nullptr);
+        else if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                           host_w, staged ? &m.stage : nullptr);
         else
@@ -77,7 +80,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     rope(m.q_idx, T, 4, 128, 512, p0, basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-    const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_fp8};
     // the chunk's appends in three launches instead of one per token (the same end state:
     // the queries below read it only after the whole chunk is appended).
     try {
@@ -98,7 +101,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                              basalt::kernels::kStepNBid)];
     const bool tp_ok = !tp_off && tp_nbid + 1 >= tp::kMinBlocks &&
                        basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks, m.attn,
-                                                          tp_bytes, m.cs);
+                                                          tp_bytes, m.cs, st.idx_fp8);
     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
         const int64_t nb = std::min(m.sel_batch, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
@@ -108,13 +111,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         const bool tp_call = tp_ok && active >= tp::kMinBlocks &&
                              basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                         steps0, nb, m.sel_batch, m.max_blocks, s,
-                                                                        m.sel_scores, m.attn, tp_bytes, m.cs, active);
+                                                                        m.sel_scores, m.attn, tp_bytes, m.cs, active,
+                                                                        st.idx_fp8);
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
         if (!tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
-                                                                         steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                         m.cs, active))
+                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                              m.cs, active, st.idx_fp8))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
-                                              m.max_blocks, s, m.sel_scores, m.cs, active);
+                                              m.max_blocks, s, m.sel_scores, m.cs, active, false, st.idx_fp8);
         basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                         m.sel_ids + t0 * m.cap, m.cs, active);
         if (tp_call && tp_check) {
@@ -137,7 +141,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             float* const ref_sc = m.tp_ref_sc;
             int32_t* const ref_ids = m.tp_ref_ids;
             if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
-                                                      m.max_blocks, s, ref_sc, m.cs, active)) {
+                                                      m.max_blocks, s, ref_sc, m.cs, active, st.idx_fp8)) {
                 err = "qsa_two_pass_check: the tensor-core scorer did not run";
                 return false;
             }
@@ -154,9 +158,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                        : core::qsa_attn_pools(st);
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
-    // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV (or a shape it does not take): the
-    // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
-    // V dequantized from its q4_0 blocks to fp16 at gather)
+    // accuracy but not bitwise (qsa_prompt_attn.hpp): FP16/INT8/NVFP4 run warp-pipelined Tensor-Core kernels,
+    // K8V4/Q4_0 run prompt_attn_kernel modes 3/4.
     if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                             m.attn, T, m.cs))
         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {

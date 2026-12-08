@@ -58,7 +58,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const int32_t* step = step_ + row0 * 4;
     const int32_t* pos = pos_ + row0 * NH;
-    const bool kv_fused = st_.kv_int8 && !st_.kv_q4 && !st_.kv_rot &&
+    const bool kv_fused = (st_.kv_int8 || st_.kv_nvfp4) && !st_.kv_q4 && !st_.kv_rot &&
                           qsa_dec_fused_supported(s);
     const bool kv_par = par_ && full && !reuse_row && kv_fused;
     // chain-step kernels that start while the one before them still runs (the paths below all use the fused kernels)
@@ -152,17 +152,21 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 kp.kcur = kcur_; kp.vcur = vcur_; kp.pos_k = pos; kp.pos_stride = (int) NH;
                 kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = step;
                 kp.k_q = st_.k_q; kp.v_q = st_.v_q; kp.k_scale = st_.k_scale; kp.v_scale = st_.v_scale;
+                if (st_.kv_nvfp4) { kp.k_q4 = st_.k_q4; kp.v_q4 = st_.v_q4; kp.nvfp4 = true; kp.kv_rot = false; }
                 kp.page_table = st_.page_table; kp.host = st_.host; kp.eps = EPS;
                 qsa_dec_kv_post(kp, T, s, rope_scaling(), ckv);
             } else
             for (int t = 0; t < T; ++t) {
                 norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH);
-                if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8
+                if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, rotated NVFP4, or rotated INT8
                     fwht256_inplace_cuda(kcur_ + t * NKV * HD, NKV, cs);
                     fwht256_inplace_cuda(vcur_ + t * NKV * HD, NKV, cs);
                 }
                 // stored in the state's own format (rotated INT8 K/V are not appended as Q4_0)
-                if (st_.kv_q4)
+                if (st_.kv_nvfp4)
+                    kv_append_nvfp4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                                         vcur_ + t * NKV * HD, s, cs, &st_.host);
+                else if (st_.kv_q4)
                     kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                       vcur_ + t * NKV * HD, s, cs, &st_.host);
                 else if (st_.kv_int8)

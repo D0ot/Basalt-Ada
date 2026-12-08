@@ -71,9 +71,12 @@ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::Q
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
-    if (q0.kv_q4) {
-        st.k_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
-        st.v_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+    if (q0.kv_q4 || q0.kv_nvfp4) {
+        const size_t fp4_b = (size_t) (q0.kv_nvfp4 ? basalt::kernels::kv_nvfp4_bytes_per_head((int) s.head_dim)
+                                                   : basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+        st.k_q4 = o.take<uint8_t>(rows * fp4_b, ok);
+        st.v_q4 = o.take<uint8_t>(rows * fp4_b, ok);
+        st.nvfp4 = q0.kv_nvfp4;
     } else if (q0.kv_int8) {
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.v_q = o.take<int8_t>(rows * s.head_dim, ok);
@@ -87,7 +90,7 @@ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::Q
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table) {
     basalt::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
-    p.k_q4 = h.k_q4; p.v_q4 = h.v_q4;
+    p.k_q4 = h.k_q4; p.v_q4 = h.v_q4; p.nvfp4 = h.nvfp4;
     p.page_table = table;
     return p;
 }

@@ -1,15 +1,8 @@
 // tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp - the tensor-core prompt attention (qsa_prompt_attn.hpp)
 // against the FP32 kernel it replaces (`qsa_decode_attn_batch`) and an FP64 host reference (GPU, synthetic, no model).
 //
-// Int8, FP16 and Q4_0 pools with random codes, scales and queries; selections shaped like the prompt path's (the 2,051
-// widest, a recent window plus older cells that drift slowly from one query to the next, so neighbours share most
-// of them as they do in a real prompt; short contexts take every cell). Checks:
-//   1. against FP64, the new kernel's error is no larger than a small multiple of the old kernel's (both FP32 math);
-//      int8 and fp16 KV take FP16 q and p (FP32 accumulation) and are bounded at 1.5e-3 of the output scale instead;
-//   2. the new and old outputs agree to a relative 1e-4 of the output scale (int8 and fp16 KV: 2e-3);
-//   3. a query's output is bitwise the same when it is computed in a different batch at a different position (nine
-//      sub-batches: off the tile grid, a batch of one, the chunk's tail);
-// then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
+// Int8, FP16, Q4_0 and native NVFP4 pools with random codes, scales and queries; selections shaped like the prompt
+// path's (the 2,051 widest, a recent window plus older cells that drift slowly from one query to the next).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
@@ -42,14 +35,14 @@ template <typename T> T* up(const std::vector<T>& h) {
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
-    if (fmt == 2) {   // mode 4 (Q4_0 KV) needs int8 tensor cores: without them the dispatcher keeps the old kernel
+int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0, 3 nvfp4
+    if (fmt == 2 || fmt == 3) {
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
         if (major < 8) {
-            std::printf("SKIP q4_0 ctx %lld: the tensor-core kernel takes Q4_0 KV with int8 tensor cores only (this device: compute capability major %d)\n",
-                        (long long) ctx, major);
+            std::printf("SKIP %s ctx %lld: tensor-core kernel needs compute capability >= 8 (this device: %d)\n",
+                        fmt == 3 ? "nvfp4" : "q4_0", (long long) ctx, major);
             return 0;
         }
     }
@@ -60,15 +53,22 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_int_distribution<int> code(-127, 127);
     std::uniform_real_distribution<float> sc(0.005f, 0.03f);
-    // pools; page table a shuffled permutation (the readers must follow it)
     std::vector<int8_t> kq, vq;
     std::vector<uint16_t> ks, vs, kh, vh;
-    std::vector<uint8_t> k4, v4;   // q4_0: 8 blocks of {fp16 d, 16 code bytes} per row (kv_q4.hpp)
+    std::vector<uint8_t> k4, v4;   // 144 B per row for both q4_0 and nvfp4
     constexpr int64_t B4 = 18, ROW4 = 8 * B4;
-    if (fmt == 2) {
+    if (fmt == 3) {
+        k4.resize(rows * ROW4); v4.resize(rows * ROW4);
+        float src[256];
+        for (auto* pool : {&k4, &v4})
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int d = 0; d < 256; ++d) src[d] = nd(rng) * ((d % 29 == 0) ? 4.5f : 1.0f);
+                k::row_nvfp4_256 row{};
+                k::host_quantize_row_nvfp4_256(src, row);
+                std::memcpy(pool->data() + r * ROW4, &row, ROW4);
+            }
+    } else if (fmt == 2) {
         std::uniform_int_distribution<int> byte(0, 255);
-        // the scales as a q4_0 pool holds them: signed (ggml's d = max / -8) and spread over two decades, so a chunk's
-        // cells mix signs and magnitudes (a positive-only bound on them overflowed FP16 on real K/V)
         std::uniform_real_distribution<float> lg(std::log(0.01f), std::log(1.0f));
         auto sc4 = [&](std::mt19937& r) { return std::exp(lg(r)) * (byte(r) & 1 ? -1.0f : 1.0f); };
         k4.resize(rows * ROW4); v4.resize(rows * ROW4);
@@ -92,7 +92,6 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     std::vector<int32_t> table(pages);
     for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
     std::shuffle(table.begin(), table.end(), rng);
-    // queries at positions ctx - nq .. ctx - 1
     const int64_t cap = k::qsa_selection_width(ctx, s);
     std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
     std::vector<float> q((size_t) (nq * NH * HD));
@@ -108,7 +107,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             continue;
         }
         const int64_t recent = 512, older = w - recent;
-        if ((int64_t) old_cells.size() != older) {   // the older cells: a set that drifts ~3% per query
+        if ((int64_t) old_cells.size() != older) {
             std::vector<int32_t> all((size_t) (nkv - recent));
             for (int64_t c = 0; c < nkv - recent; ++c) all[c] = (int32_t) c;
             std::shuffle(all.begin(), all.end(), rng);
@@ -126,11 +125,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         std::copy(v.begin(), v.end(), sel);
     }
     k::QsaAttnPools pl;
-    if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
+    if (fmt == 2 || fmt == 3) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); pl.nvfp4 = (fmt == 3); }
     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
     else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
-    // a q4_0 value: block d / 32 of the row, element j = d % 32 in the low nibble of byte j (j < 16), else the high
-    // nibble of byte j - 16, minus 8, times the block's scale
     auto q4v = [&](const std::vector<uint8_t>& pool, int64_t row, int64_t d) {
         const uint8_t* blk = pool.data() + row * ROW4 + (d / 32) * B4;
         uint16_t sc;
@@ -138,6 +135,12 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         const int j = (int) (d % 32);
         const int code = j < 16 ? (blk[2 + j] & 0x0F) : (blk[2 + j - 16] >> 4);
         return (double) (code - 8) * h2f(sc);
+    };
+    auto nv4v = [&](const std::vector<uint8_t>& pool, int64_t row, int64_t d) {
+        const auto* rw = reinterpret_cast<const k::row_nvfp4_256*>(pool.data() + row * ROW4);
+        const uint8_t packed = rw->qs[d / 2];
+        const uint8_t nib = (d & 1) ? (packed >> 4) : (packed & 0x0fu);
+        return (double) k::host_e2m1_to_f32(nib) * (double) k::host_e4m3_to_f32(rw->d[d / 16]);
     };
     pl.page_table = up(table);
     const int32_t* d_ids = up(ids);
@@ -165,7 +168,6 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size());
     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
-    // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, ref_scale = 0;
     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
         const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
@@ -178,8 +180,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
                 double a = 0;
                 for (int64_t d = 0; d < HD; ++d) {
-                    const double kv = fmt == 2 ? q4v(k4, row, d)
-                                      : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
+                    const double kv = fmt == 3 ? nv4v(k4, row, d)
+                                    : fmt == 2 ? q4v(k4, row, d)
+                                    : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64])
+                                               : h2f(kh[row * HD + d]);
                     a += (double) q[(i * NH + h) * HD + d] * kv;
                 }
                 sco[c] = a / 16.0;
@@ -191,8 +195,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 double a = 0;
                 for (int64_t c = 0; c < w; ++c) {
                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
-                    const double vv = fmt == 2 ? q4v(v4, row, d)
-                                      : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
+                    const double vv = fmt == 3 ? nv4v(v4, row, d)
+                                    : fmt == 2 ? q4v(v4, row, d)
+                                    : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64])
+                                               : h2f(vh[row * HD + d]);
                     a += sco[c] * vv;
                 }
                 const double r = a / l;
@@ -203,13 +209,11 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             }
         }
     }
-    // 2. new vs old everywhere
     double diff = 0, scale = 0;
     for (size_t i = 0; i < o.size(); ++i) {
         diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
         scale = std::max(scale, (double) std::fabs(o[i]));
     }
-    // 3. speed
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
@@ -224,8 +228,6 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     cudaEventRecord(e1);
     ck(cudaEventSynchronize(e1), "time");
     cudaEventElapsedTime(&ms_new, e0, e1);
-    // 3. batch independence: queries [at, at + m) computed as their own batch, at offsets off the kernel's tile
-    // grid, a batch of one, and the chunk's tail
     bool same = true;
     const int64_t subs[][2] = {{5, 37}, {1, 1}, {3, 1}, {7, 13}, {17, 16}, {nq / 2 + 1, 65}, {nq - 7, 7}, {nq - 1, 1}, {0, 129}};
     for (const auto& sb : subs) {
@@ -243,11 +245,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         same &= eq;
         cudaFree(d_sub);
     }
-    const bool ok1 = fmt <= 1 ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
-    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
+    const bool fp16_tc = fmt != 2;
+    const bool ok1 = fp16_tc ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
+    const bool ok2 = (fp16_tc ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
+    const char* fname = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
-                ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
+                ok1 && ok2 ? "PASS" : "FAIL", fname, (long long) ctx, (long long) nq, err_old,
                 err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
@@ -270,10 +274,12 @@ int main(int argc, char** argv) {
     int fails = 0;
     fails += run(1, ctx, nq, reps);
     fails += run(0, ctx, nq, reps);   // FP16 KV
-    fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
+    fails += run(2, ctx, nq, reps);   // Q4_0 KV
+    fails += run(3, ctx, nq, reps);   // Native NVFP4 KV (warp-pipelined Tensor-Core mode 2)
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
-    fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
-    fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
+    fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
+    fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);
+    fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);
     std::printf("FAILURES: %d\n", fails);
     return fails;
 }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -45,17 +46,20 @@ void check(bool ok, const char* label) {
 struct Pools {
     QsaState st;
     std::array<std::vector<uint8_t>, 8> data;
-    Pools(const ModelGeometry& g, int format) {
+    Pools(const ModelGeometry& g, int format, bool idx_fp8 = false) {
         st.max_cells = 96; st.n_pages = st.n_slots = 24; st.idx_pooled_rows = 26;
-        st.kv_int8 = format == 1; st.kv_q4 = format == 2;
-        const size_t per = format == 2 ? basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                                      : g.head_dim * (format == 1 ? 1 : 2);
+        st.kv_int8 = format == 1; st.kv_q4 = format == 2; st.kv_nvfp4 = format == 4;
+        st.idx_fp8 = idx_fp8;
+        const size_t per = format == 4 ? basalt::kernels::kv_nvfp4_bytes_per_head((int) g.head_dim)
+                         : format == 2 ? basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                                       : g.head_dim * (format == 1 ? 1 : 2);
+        const size_t pooled_row = (size_t) basalt::kernels::qsa_idx_pooled_row_bytes(g.idx_key_dim, idx_fp8);
         data[0].resize(96 * g.n_head_kv * per, 0xa5); data[1] = data[0];
         data[2].resize(format == 1 ? 96 * g.n_head_kv * (g.head_dim / 64) * 2 : 0, 0xa5); data[3] = data[2];
-        data[4].resize(26 * g.idx_key_dim * 4, 0xa5);
+        data[4].resize(26 * pooled_row, 0xa5);
         data[5].resize(3 * g.idx_key_dim * 4, 0xa5);
         data[6].resize(g.idx_key_dim * 4, 0xa5); data[7].assign(4, 0xa5);
-        if (format == 2) { st.k_q4 = data[0].data(); st.v_q4 = data[1].data(); }
+        if (format == 2 || format == 4) { st.k_q4 = data[0].data(); st.v_q4 = data[1].data(); }
         else if (format == 1) {
             st.k_q = (int8_t*) data[0].data(); st.v_q = (int8_t*) data[1].data();
             st.k_scale = (uint16_t*) data[2].data(); st.v_scale = (uint16_t*) data[3].data();
@@ -65,25 +69,29 @@ struct Pools {
     }
     ConversationKv image(const ModelGeometry& g, bool index) const {
         ConversationKv k;
-        k.format = qsa_kv_format(st); k.cells = 12; k.page_size = 4;
+        const bool fp8 = index && st.idx_fp8;
+        k.format = qsa_kv_format(st) + (fp8 ? 32 : 0); k.cells = 12; k.page_size = 4;
         k.heads = g.n_head_kv; k.head_dim = g.head_dim; k.idx_dim = g.idx_key_dim;
         k.pooled_rows = index ? 3 : 0;
         k.k.resize(data[0].size() / 8, 13); k.v = k.k;
         k.k_scale.resize(data[2].size() / 8, 13); k.v_scale = k.k_scale;
-        k.pooled.resize(k.pooled_rows * g.idx_key_dim * 4, 13);
+        const size_t pooled_row = (size_t) basalt::kernels::qsa_idx_pooled_row_bytes(g.idx_key_dim, fp8);
+        k.pooled.resize(k.pooled_rows * pooled_row, 13);
         return k;
     }
 };
 
-void fixture(int format, int experts, bool zero_qsa, bool ple) {
+void fixture(int format, int experts, bool zero_qsa, bool ple, bool idx_fp8 = false) {
     ModelGeometry g;
     g.n_layers = zero_qsa ? 3 : 8; g.n_expert = experts;
     g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
-    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    g.n_head_kv = 1;
+    g.head_dim = (format == 4 || idx_fp8) ? 256 : 64;
+    g.idx_key_dim = (format == 4 || idx_fp8) ? 128 : 8;
     std::string error;
     ConversationStateSizes z;
     check(conversation_state_sizes(g, z, error), "checked canonical/pruned/zero-QSA sizing");
-    Pools first(g, format), last(g, format), draft(g, format);
+    Pools first(g, format, idx_fp8), last(g, format, idx_fp8), draft(g, format, false);
     std::array<QsaState, 2> layers{first.st, last.st};
     std::vector<uint8_t> gdn(z.gdn, 0xa5), history(ple ? z.ple : 0, 0xa5);
     SessionState ss;
@@ -142,6 +150,8 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     reject([](auto& s){s.live.state_c.push_back(0);}, "tail size/zero-QSA mismatch rejected");
     if (!zero_qsa) {
         reject([](auto& s){s.kv[1].pooled.pop_back();}, "late indexer spare row corruption rejected");
+        reject([](auto& s){s.kv[0].format ^= 32;}, "mismatched idx_fp8 format bit rejected before writes");
+        if (format == 4) reject([](auto& s){s.kv[0].format ^= 16;}, "mismatched nvfp4 rotation bit rejected before writes");
         reject([](auto& s){s.live.state_d.pop_back();}, "missing indexer spare key rejected");
         reject([](auto& s){s.live.state_e.pop_back();}, "missing indexer metadata rejected");
         ss.qsa_states = nullptr;
@@ -200,6 +210,14 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     auto same=[](const auto& a,const auto& b){ return std::equal(a.begin(),a.end(),b.begin(),b.end()); };
     check(same(gdn,image.live.state_a) && same(history,image.live.state_b) && ss.ple_prev[0]==8 && ss.ple_prev[1]==9,
           "successful restore publishes correct running state and PLE window");
+    if (!zero_qsa && idx_fp8) {
+        basalt::kernels::QsaIdxFp8Row want_spare{};
+        basalt::kernels::host_qsa_idx_fp8_encode(
+            reinterpret_cast<const float*>(image.live.state_d.data()), want_spare);
+        const size_t row = image.live.ids.size() / 4;
+        check(std::memcmp(first.data[4].data() + row * sizeof(want_spare), &want_spare, sizeof(want_spare)) == 0,
+              "idx_fp8 restore encodes moving spare row identically to host IEEE E4M3 codec");
+    }
     uint64_t fingerprint = 0;
     check(conversation_kv_verify(image.kv.back(),draft.st,g,9,false,fingerprint,error), "read-back verifies complete draft payload");
     draft.data[0][0] ^= 1;
@@ -240,7 +258,9 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
 }
 
 int main() {
-    for (int format : {0,1,2}) for (int experts : {256,512})
-        for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
+    for (int format : {0,1,2,4}) for (int experts : {256,512})
+        for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple,false);
+    for (int format : {1,4}) for (int experts : {256,512})
+        for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple,true);
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);
 }

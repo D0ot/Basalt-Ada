@@ -24,6 +24,9 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
 // Supply the server's seed prompt and check the token input, PLE options and KV format.
 std::optional<int> prepare_input_options(Options& o);
 
+// Effective QSA sparse-indexer pooled key format (`true` = 144 B/row FP8 E4M3, `false` = 512 B/row FP32).
+bool resolve_qsa_idx_fp8(const Options& o);
+
 std::optional<int> validate_kv_streaming(const Options& o);
 
 // Normalize the draft window options; returns whether serving uses one-token windows.

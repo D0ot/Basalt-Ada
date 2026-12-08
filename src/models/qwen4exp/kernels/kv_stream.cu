@@ -25,7 +25,6 @@ void check(const char* what) {
 
 constexpr int RT = 1024;   // the resolve block
 
-// The per-block byte runs of the (up to four) pool arrays: block b of array i is bytes [b * len, (b + 1) * len).
 struct Runs {
     const uint8_t* src[4];
     uint8_t* dst[4];
@@ -33,7 +32,6 @@ struct Runs {
     int n;
 };
 
-// The INT8 pools' runs: codes, then the fp16 scales (host and device callers).
 __host__ __device__ Runs runs_int8(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     const int codes = rows * (int) s.head_dim, scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
@@ -49,8 +47,9 @@ __host__ __device__ Runs runs_int8(const QsaAttnPools& slots, const KvHostPools&
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
-    if (fmt == kKvQ4) {
-        const int bytes = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
+    if (fmt == kKvQ4 || fmt == kKvNvfp4) {
+        const int bytes = rows * (int) (fmt == kKvNvfp4 ? kv_nvfp4_bytes_per_head((int) s.head_dim)
+                                                        : kv_q4_bytes_per_head((int) s.head_dim));
         r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
         r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
         r.n = 2;
@@ -65,7 +64,6 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
     return r;
 }
 
-// Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
 __device__ int block_scan(int v, int* warp_sums, int& total) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     int x = v;
@@ -90,7 +88,6 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
-// One map's resolve by the whole block (RT threads): resolve_kernel's body, and each block's of resolve_seg_kernel.
 __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
                               int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
@@ -98,14 +95,13 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
             const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            if (i > 0 && qi[i - 1] / page_size == b) continue;
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
@@ -116,10 +112,8 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
             }
         }
     }
-    if (lookups > 0) atomicAdd(&s_lookups, lookups);   // most threads see none: skip the shared atomic
+    if (lookups > 0) atomicAdd(&s_lookups, lookups);
     __syncthreads();
-    // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
-    //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
     const int need = s_nmiss, n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
@@ -131,12 +125,12 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
         const int want = need - got;
         if (threadIdx.x == 0) s_cut = RT;
         __syncthreads();
-        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
         __syncthreads();
         const int cut = s_cut;
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
-            m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
+            m.slot_stamp[j] = epoch;
         } else if (threadIdx.x < cut && !mine) {
             m.slot_ref[j] = 0;
         }
@@ -144,11 +138,10 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
         hand = (int) (((long long) hand + cut) % n);
         __syncthreads();
     }
-    // 3. re-point the table; the copy kernel fills the slots
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        if (k >= placed) { m.page_table[b] = -1; continue; }
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
         if (old >= 0) m.page_table[old] = -1;
@@ -174,8 +167,6 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     resolve_block(m, ids, steps, n_q, cap, page_size);
 }
 
-// Blocks blk, blk + nblk, ... of a copy: each copies one missed block's runs from the host copy into its slot, 16 B
-// per thread.
 __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nblk) {
     const int need = m.ctl[2];
     for (int k = blk; k < need; k += nblk) {
@@ -190,8 +181,6 @@ __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nb
 
 __global__ void copy_kernel(KvStreamMap m, Runs r) { copy_misses(m, r, blockIdx.x, gridDim.x); }
 
-// Block j: segment j's rows resolve into its slot's map.  A segment without a slot or rows, or a resident slot (null
-// map), does nothing.  The segments name distinct slots, so no two blocks touch one map.
 __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const int32_t* __restrict__ ids,
                                                          const int32_t* __restrict__ steps, int cap, int page_size) {
     const QsaSeg sg = t.segs[blockIdx.x];
@@ -202,7 +191,6 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
                   page_size);
 }
 
-// Grid (copy blocks, segments): segment blockIdx.y's misses into its slot's pool.
 __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     const QsaSeg sg = t.segs[blockIdx.y];
     if (sg.slot < 0 || sg.len <= 0) return;
@@ -232,6 +220,7 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
     const uint64_t rows = (uint64_t) (s.n_head_kv * s.page_size);
+    if (fmt == kKvNvfp4) return rows * kv_nvfp4_bytes_per_head((int) s.head_dim) * 2;
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
                 : rows * (uint64_t) s.head_dim * 2 * 2;
@@ -250,9 +239,6 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         basalt::log::error("basalt", "kv_stream: a block's scale run must be a multiple of 16 bytes");
         std::exit(1);
     }
-    // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
-    // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
-    // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
     if (m.n_slots < kKvStreamMinSlots) {
         basalt::log::error("basalt", "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
                              "slot twice", (long long) m.n_slots, RT);
@@ -272,7 +258,6 @@ void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32
         basalt::log::error("basalt", "kv_stream: a block's scale run must be a multiple of 16 bytes");
         std::exit(1);
     }
-    // the slots' pool sizes live in the device table: the caller holds every streamed slot to kKvStreamMinSlots
     resolve_seg_kernel<<<t.n_seg, RT, 0, (cudaStream_t) stream>>>(t, ids, steps, (int) cap, (int) s.page_size);
     check("resolve seg");
     copy_seg_kernel<<<dim3(96, (unsigned) t.n_seg), 128, 0, (cudaStream_t) stream>>>(t, s);
@@ -288,7 +273,7 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
                      int64_t n_slots, const QsaShapes& s, void* stream) {
     const Runs r = runs_of(slots, host, fmt, s);
     for (int64_t b = b0; b < b1;) {
-        const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
+        const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);
         for (int a = 0; a < r.n; ++a)
             if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
                                 cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
@@ -299,9 +284,9 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 
 void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1, int64_t n_slots,
                   const QsaShapes& s, void* stream) {
-    const Runs r = runs_of(slots, host, fmt, s);   // src: the host copy, dst: the ring
+    const Runs r = runs_of(slots, host, fmt, s);
     for (int64_t b = b0; b < b1;) {
-        const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
+        const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);
         for (int a = 0; a < r.n; ++a)
             if (cudaMemcpyAsync((void*) (r.src[a] + b * r.len[a]), r.dst[a] + sl * r.len[a], (size_t) (run * r.len[a]),
                                 cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)

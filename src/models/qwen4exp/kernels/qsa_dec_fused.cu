@@ -1,8 +1,9 @@
 // src/models/qwen4exp/kernels/qsa_dec_fused.cu - see include/basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp.
 //
 // Built with --use_fast_math like native_qsa.cu, native_rope.cu and native_qsa_indexer.cu, whose expressions this
-// repeats; the INT8 append (kv_q8.cu, built without it) uses explicit IEEE instructions.
+// repeats; INT8, NVFP4, and FP8 indexer appends use explicit IEEE instructions so fused and separate paths match bitwise.
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -33,7 +34,6 @@ __device__ __forceinline__ float abs_ieee(float x) { float y; asm("abs.f32 %0, %
 __device__ __forceinline__ float max_ieee(float a, float b) { float y; asm("max.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 __device__ __forceinline__ float div_ieee(float a, float b) { float y; asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 
-// native_qsa.cu's norm<256> for one row of n_cols <= 256 (thread d holds column d, x = 0 past n_cols): the scale
 __device__ __forceinline__ float norm_scale256(float x, int d, int n_cols, float epsilon, float* sums) {
     float partial = 0.0f;
     if (d < n_cols) partial += x * x;
@@ -53,7 +53,6 @@ struct RopeArgs {
     RopeTab rt;
 };
 
-// native_rope.cu's apply<TAB> on a row held in shared memory (pairs below n_rot/2 rotate in place)
 template <bool TAB>
 __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeArgs& ra) {
     float r0 = 0.0f, r1 = 0.0f;
@@ -76,7 +75,6 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
     __syncthreads();
 }
 
-// kv_q8.cu's kv_append_q8_kernel for one row of one KV head: thread d holds value d; groups of 64 are warp pairs
 __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
                                               const int32_t* table, int8_t* codes, uint16_t* scales, int8_t* host_codes,
                                               uint16_t* host_scales, float* wmax) {
@@ -107,11 +105,11 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
     __syncthreads();
 }
 
-// native_qsa_indexer.cu's append<TAB> for one row (pos_base 0)
 template <bool TAB>
 __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, const float* gamma, float epsilon,
                                                    float* tail, float* dead, float* pooled, int32_t* block_pos,
-                                                   int max_cells, const RopeArgs& ra, float* values, float* partials) {
+                                                   int max_cells, bool idx_fp8, const RopeArgs& ra, float* values,
+                                                   float* partials) {
     const int d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
     const int slot = pos % R;
@@ -153,16 +151,20 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
             const float a = values[pair], z = values[pair + ROT / 2];
             y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
         }
-        pooled[std::size_t(b) * ID + d] = y;
-        if (pos == 0) dead[d] = y;
-        else pooled[std::size_t(b + 1) * ID + d] = dead[d];
+        if (idx_fp8) {
+            store_idx_fp8_row(pooled, std::size_t(b), y, d);
+            if (pos == 0) dead[d] = y;
+            else store_idx_fp8_row(pooled, std::size_t(b + 1), dead[d], d);
+        } else {
+            pooled[std::size_t(b) * ID + d] = y;
+            if (pos == 0) dead[d] = y;
+            else pooled[std::size_t(b + 1) * ID + d] = dead[d];
+        }
         if (d == 0 && pos != 0) *block_pos = rope_pos;
     }
     __syncthreads();
 }
 
-// Scale first, then visit the index bits in ascending order, as fwht256_kernel does.
-// Keep the first five butterflies in registers and exchange only across warps through scratch.
 template <int N>
 __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int d) {
 #pragma unroll
@@ -177,7 +179,7 @@ __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int 
     }
 #pragma unroll
     for (int bit = 32; bit < HD; bit <<= 1) {
-        if (bit != 32) __syncthreads();  // the previous exchange must finish before reusing scratch
+        if (bit != 32) __syncthreads();
 #pragma unroll
         for (int i = 0; i < N; ++i) scratch[i * HD + d] = value[i];
         __syncthreads();
@@ -189,9 +191,6 @@ __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int 
     }
 }
 
-// kv_q4.cu's q4_group for one 32-value group (one warp: lane = element within the group), packed straight into the
-// pool. The codes are quantized against the UNROUNDED scale and only the stored fp16 scale is rounded, exactly as
-// that kernel does; ties in |x| resolve to the larger value, so every lane agrees on the scale.
 __device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
                                               const int32_t* table, uint8_t* pool, uint8_t* host_pool) {
     const int lane = d & 31, b = d >> 5;
@@ -226,6 +225,35 @@ __device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int
     }
 }
 
+// Native NVFP4 row pack across 256 threads (16 micro-blocks of 16 lanes): bitwise identical to kv_append_nvfp4_step.
+__device__ __forceinline__ void append_nvfp4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
+                                                 const int32_t* table, uint8_t* pool, uint8_t* host_pool) {
+    float amax = nvfp4_abs_ieee(x);
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
+        if (a > amax) amax = a;
+    }
+    const uint8_t sc_b = nvfp4_group_scale_ieee(amax);
+    const float sc = nvfp4_e4m3_val(sc_b);
+    const uint8_t c_lo = nvfp4_group_code_ieee(x, sc);
+    const uint8_t c_hi = __shfl_xor_sync(0xffffffffu, c_lo, 1);
+    const uint8_t packed = (uint8_t) (c_lo | (c_hi << 4));
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * n_kv_heads + h) * page_size + (pos % page_size);
+        row_nvfp4_256* dst = reinterpret_cast<row_nvfp4_256*>(pool) + row;
+        if ((d & 1) == 0) dst->qs[d >> 1] = packed;
+        if ((d & 15) == 0) dst->d[d >> 4] = sc_b;
+    }
+    if (host_pool != nullptr) {
+        const long long row = ((pos / page_size) * n_kv_heads + h) * page_size + (pos % page_size);
+        row_nvfp4_256* dst = reinterpret_cast<row_nvfp4_256*>(host_pool) + row;
+        if ((d & 1) == 0) dst->qs[d >> 1] = packed;
+        if ((d & 15) == 0) dst->d[d >> 4] = sc_b;
+    }
+}
+
 // One block per token and KV head, followed by a block for the indexer snapshot and appends.
 template <bool TAB, bool KV8>
 __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_kv, int page_size, const RopeArgs& ra,
@@ -246,10 +274,15 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         const float v = a.vcur[((size_t) t * n_kv + h) * HD + d];
         if (a.k_q4 != nullptr) {
             float kv[] = {y, v};
-            fwht_row(kv, row, d);
+            if (!a.nvfp4 || a.kv_rot) fwht_row(kv, row, d);
             kp[d] = kv[0];
-            append_q4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
-            append_q4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+            if (a.nvfp4) {
+                append_nvfp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
+                append_nvfp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+            } else {
+                append_q4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
+                append_q4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+            }
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
@@ -257,7 +290,6 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, a.host.v_q,
                           a.host.v_scale, sums);
         } else {
-            // qsa.cu's kv_append_kernel, per row: [page][kv_head][page_size][head_dim]
             kp[d] = y;
             const long long page = (long long) __ldg(a.page_table + pos / page_size);
             if (page >= 0) {
@@ -279,12 +311,11 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
     for (int t = 0; t < n; ++t) {
         const int pos = __ldg(a.steps + (size_t) t * kStepCount + kStepPos);
         indexer_append_row<TAB>(a.idx_raw + (size_t) t * ID, pos, a.idx_k_norm, a.eps, a.tail, a.dead, a.pooled,
-                                a.block_pos, a.max_cells, ra, row, sums);
+                                a.block_pos, a.max_cells, a.idx_fp8, ra, row, sums);
         __syncthreads();
     }
 }
 
-// blocks [0, n * n_head): the query heads; then n * idx_n_head blocks: the indexer query heads
 template <bool TAB>
 __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_head, int idx_heads, const RopeArgs& ra,
                                            int b) {
@@ -317,16 +348,14 @@ template <bool TAB, bool KV8>
 __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n, int n_kv, int page_size, RopeArgs ra) {
     kv_post_dev<TAB, KV8>(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
 }
-// the per-sequence fields of a post call, from a slot
+
 __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl) {
     a.k_q = sl.k_q; a.v_q = sl.v_q; a.k_scale = sl.k_scale; a.v_scale = sl.v_scale;
     a.k_pool = sl.k_pool; a.v_pool = sl.v_pool; a.page_table = sl.page_table;
     a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.block_pos = sl.block_pos;
-    a.max_cells = sl.max_cells;
+    a.max_cells = sl.max_cells; a.idx_fp8 = sl.idx_fp8 != 0;
 }
 
-// kv_post_kernel with each row's slot from the table: blocks [0, n * n_kv) the rows' K/V, then one block per segment
-// for its indexer appends (the segment's rows, in order, on its slot's tail)
 template <bool TAB, bool KV8>
 __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, QsaSegTable t, int n, int n_kv,
                                                               int page_size, RopeArgs ra) {
@@ -338,7 +367,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
         return;
     }
     const QsaSeg sg = t.segs[b - n * n_kv];
-    if (sg.slot < 0) return;   // an unused entry of the table
+    if (sg.slot < 0) return;
     const QsaSegSlot& sl = t.slots[sg.slot];
     take_slot(a, sl);
     a.tail_snap = a.tail_snap != nullptr ? sl.tail_snap : nullptr;

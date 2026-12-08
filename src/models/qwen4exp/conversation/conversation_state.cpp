@@ -1,6 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 #include "conversation_checked.hpp"
 
 #include <algorithm>
@@ -76,11 +77,13 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         const auto block = basalt::kernels::qsa_real_shapes().idx_block;
+        const uint64_t row_bytes = basalt::kernels::qsa_idx_pooled_row_bytes(g.idx_key_dim, st.idx_fp8);
         size_t pooled_bytes = 0;
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
+            (st.idx_fp8 && g.idx_key_dim != 128) ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
-            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
+            !product(pooled_bytes, {tokens / (uint64_t) block + 1, row_bytes}))
             return fail(error, "invalid indexer running-state target");
     }
     return true;
@@ -258,7 +261,14 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         for (size_t j = 0; j < owned_qsa(ss); ++j) {
             const auto& st = owned(ss, j);
             if (!z.dead) continue;
-            if (const auto status = cudaMemcpyAsync(st.idx_pooled + row * g.idx_key_dim, st.idx_dead, z.dead,
+            if (st.idx_fp8) {
+                basalt::kernels::QsaIdxFp8Row encoded{};
+                basalt::kernels::host_qsa_idx_fp8_encode(
+                    reinterpret_cast<const float*>(c.state_d.data() + j * z.dead), encoded);
+                if (!copy(reinterpret_cast<uint8_t*>(st.idx_pooled) + row * sizeof(encoded),
+                          &encoded, sizeof(encoded), error))
+                    return false;
+            } else if (const auto status = cudaMemcpyAsync(st.idx_pooled + row * g.idx_key_dim, st.idx_dead, z.dead,
                                                     cudaMemcpyDeviceToDevice, nullptr); status != cudaSuccess) {
                 error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
                 return false;

@@ -1,5 +1,6 @@
-// src/models/qwen4exp/kernels/kv_q4.cu - see include/basalt/models/qwen4exp/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
-// (with KV-streaming integration and a deterministic group maximum).
+// src/models/qwen4exp/kernels/kv_q4.cu - see include/basalt/models/qwen4exp/kernels/kv_q4.hpp.
+// Supports both rotated Q4_0 (`--kv q4_0`) and native unrotated NVFP4 (`--kv nvfp4`) 144 B/head KV storage,
+// with full `--kv-resident` host-pinned streaming integration.
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -70,9 +71,7 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
 }
 
 // One 32-value group in one warp (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
-// q = clamp(trunc(x / d + 8.5), 0, 15). Returns the scale bits; `byte` is lane t's packed byte for t < 16
-// (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
-// so all lanes agree on d (a plain `a > amax` could leave lanes with opposite signs and one block two scales).
+// q = clamp(trunc(x / d + 8.5), 0, 15).
 __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
     float amax = fabsf(x), mval = x;
 #pragma unroll
@@ -97,8 +96,6 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
     if (lane < 16) blk->qs[lane] = byte;
 }
 
-// One block = one 32-value group of one KV head of K (blockIdx.z = 0) or V (1); 32 threads. KV streaming: the VRAM
-// page only if the block is resident (table >= 0), the host copy always (identity layout) when there is one.
 __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur,
@@ -116,7 +113,6 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
                  d, byte);
 }
 
-// The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
 __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                           const int32_t* __restrict__ table, int64_t pos0,
                                           const float* __restrict__ K, const float* __restrict__ V,
@@ -136,7 +132,6 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 
-// Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
 __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
@@ -173,9 +168,100 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     v_scratch[dst_offset] = f16_from_f32((float) vq * vd);
 }
 
+// ---- Native NVFP4 (two 16-value micro-blocks per 32-lane warp) ----
+__device__ __forceinline__ void nvfp4_group32(float x, uint8_t& sc_byte, uint8_t& packed_byte) {
+    float amax = nvfp4_abs_ieee(x);
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {   // stays within each 16-lane half (0..15 and 16..31)
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
+        if (a > amax) amax = a;
+    }
+    sc_byte = nvfp4_group_scale_ieee(amax);
+    const float sc = nvfp4_e4m3_val(sc_byte);
+    const uint8_t c_lo = nvfp4_group_code_ieee(x, sc);
+    const uint8_t c_hi = __shfl_xor_sync(0xffffffffu, c_lo, 1);
+    packed_byte = (uint8_t) (c_lo | (c_hi << 4));
+}
+
+__device__ __forceinline__ void nvfp4_store32(uint8_t* pool, long long row, int b, int lane, uint8_t sc_byte,
+                                              uint8_t packed_byte) {
+    row_nvfp4_256* dst = reinterpret_cast<row_nvfp4_256*>(pool) + row;
+    if ((lane & 1) == 0) dst->qs[b * 16 + (lane >> 1)] = packed_byte;
+    if ((lane & 15) == 0) dst->d[2 * b + (lane >> 4)] = sc_byte;
+}
+
+__global__ void kv_append_nvfp4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                                       const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                       const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                       int kv_heads, int head_dim, int page_size, KvHostPools host) {
+    const long long pos = (long long) __ldg(step + kStepPos);
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const bool is_v = blockIdx.z == 1;
+    const float x = (is_v ? vcur : kcur)[h * head_dim + b * 32 + t];
+    uint8_t sc_byte = 0, packed = 0;
+    nvfp4_group32(x, sc_byte, packed);
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0)
+        nvfp4_store32(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, sc_byte, packed);
+    if (host.k_q4 != nullptr)
+        nvfp4_store32(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size),
+                      b, t, sc_byte, packed);
+}
+
+__global__ void kv_append_nvfp4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                                             const int32_t* __restrict__ table, int64_t pos0,
+                                             const float* __restrict__ K, const float* __restrict__ V,
+                                             int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
+                                             KvHostPools stage) {
+    const long long t = blockIdx.x;
+    const long long pos = pos0 + t;
+    const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
+    const bool is_v = is_v_grid != 0;
+    const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * 32 + th];
+    uint8_t sc_byte = 0, packed = 0;
+    nvfp4_group32(x, sc_byte, packed);
+    const long long page = (long long) table[pos / page_size];
+    const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+    if (page >= 0)
+        nvfp4_store32(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, sc_byte, packed);
+    if (host.k_q4 != nullptr) nvfp4_store32(is_v ? host.v_q4 : host.k_q4, row_id, b, th, sc_byte, packed);
+    if (stage.k_q4 != nullptr) nvfp4_store32(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, sc_byte, packed);
+}
+
+__global__ void kv_gather_nvfp4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
+                                       const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                                       const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                                       uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const int blocks_per_head = head_dim / 32;   // 8 warp-blocks of 32 values
+    const long long total_blocks = n_ids * kv_heads * blocks_per_head;
+
+    const long long blk_idx = (long long) blockIdx.x * blockDim.y + threadIdx.y;
+    if (blk_idx >= total_blocks) return;
+
+    const int t = threadIdx.x;
+    const long long id = blk_idx / (kv_heads * blocks_per_head);
+    const int rem = (int) (blk_idx % (kv_heads * blocks_per_head));
+    const int h = rem / blocks_per_head;
+    const int b = rem % blocks_per_head;
+
+    const int cell = ids[id];
+    const long long page = (long long) table[cell / page_size];
+    const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+
+    const row_nvfp4_256* kr = reinterpret_cast<const row_nvfp4_256*>(k_q4) + row;
+    const row_nvfp4_256* vr = reinterpret_cast<const row_nvfp4_256*>(v_q4) + row;
+    const int g = 2 * b + (t >> 4);
+    const __half2 kh2 = nvfp4_decode2_h2(kr->qs[b * 16 + (t >> 1)], kr->d[g]);
+    const __half2 vh2 = nvfp4_decode2_h2(vr->qs[b * 16 + (t >> 1)], vr->d[g]);
+    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * 32 + t);
+    k_scratch[dst_offset] = __half_as_ushort((t & 1) == 0 ? __low2half(kh2) : __high2half(kh2));
+    v_scratch[dst_offset] = __half_as_ushort((t & 1) == 0 ? __low2half(vh2) : __high2half(vh2));
+}
+
 void need_256(const QsaShapes& s, const char* what) {
     if (s.head_dim != 256) {
-        basalt::log::error("basalt", "%s: head_dim must be 256 (the Hadamard transform's size)", what);
+        basalt::log::error("basalt", "%s: head_dim must be 256", what);
         std::exit(1);
     }
 }
@@ -227,6 +313,46 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
         v_scratch);
     check("kv_gather_q4 launch");
+}
+
+void kv_append_nvfp4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
+                          const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
+                          const KvHostPools* host) {
+    need_256(s, "kv_append_nvfp4");
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / 32), 2);
+    kv_append_nvfp4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+        host ? *host : KvHostPools{});
+    check("kv_append_nvfp4 launch");
+}
+
+void kv_append_nvfp4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T, const float* K,
+                     const float* V, const QsaShapes& s, void* stream, const KvHostPools* host,
+                     const KvHostPools* stage) {
+    if (T <= 0) return;
+    need_256(s, "kv_append_nvfp4");
+    const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / 32));
+    cudaStream_t cs = (cudaStream_t) stream;
+    const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
+    for (int is_v = 0; is_v < 2; ++is_v)
+        kv_append_nvfp4_batch_kernel<<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
+                                                          (int) s.head_dim, (int) s.page_size, is_v, h, st);
+    check("kv_append_nvfp4 batch launch");
+}
+
+void kv_gather_nvfp4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
+                          const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
+                          uint16_t* v_scratch, void* stream) {
+    if (max_ids <= 0) return;
+    need_256(s, "kv_gather_nvfp4");
+    const int blocks_per_head = (int) (s.head_dim / 32);
+    const int64_t total_blocks = max_ids * s.n_head_kv * blocks_per_head;
+    const int rows_per_block = 4;
+    const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
+    kv_gather_nvfp4_kernel<<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
+        v_scratch);
+    check("kv_gather_nvfp4 launch");
 }
 
 }  // namespace basalt::kernels

@@ -10,10 +10,11 @@ int MtpDrafter::kv_layout(KvArr* out) const {
     const uint64_t rows = (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
     const uint64_t hd = (uint64_t) s.head_dim;
     if (st_.kv_hybrid) return 0;
-    if (st_.kv_q4) {
-        const uint64_t q4 = rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-        out[0] = {st_.k_q4, q4};
-        out[1] = {st_.v_q4, q4};
+    if (st_.kv_q4 || st_.kv_nvfp4) {
+        const uint64_t fp4 = rows * (st_.kv_nvfp4 ? basalt::kernels::kv_nvfp4_bytes_per_head((int) s.head_dim)
+                                                  : basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+        out[0] = {st_.k_q4, fp4};
+        out[1] = {st_.v_q4, fp4};
         return 2;
     }
     if (st_.kv_int8) {

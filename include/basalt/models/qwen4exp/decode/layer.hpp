@@ -196,7 +196,7 @@ void layer_set_shared_early(bool enabled);
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
 struct QsaState {
-    uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
+    uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8/Q4_0/NVFP4 mode)
     uint16_t* v_pool = nullptr;
     /// INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
     bool kv_int8 = false;
@@ -206,6 +206,9 @@ struct QsaState {
     uint16_t* v_scale = nullptr;
     /// Q4_0 KV with Walsh-Hadamard rotation (qsa_set_kv_q4, kv_q4.hpp): 144 B per cell and head
     bool kv_q4 = false;
+    /// Native NVFP4 KV (qsa_set_kv_nvfp4, kv_q4.hpp): 144 B per cell and head (128 B E2M1 + 16 B FP8 E4M3 scales),
+    /// unrotated by default (`BASALT_NVFP4_ROT=1` / `--exp nvfp4_rot=1` opt-in for rotated comparison).
+    bool kv_nvfp4 = false;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
@@ -213,8 +216,10 @@ struct QsaState {
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
     bool kv_hybrid = false;
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: for Q4_0
+    /// back: always on for Q4_0, off by default for native NVFP4.
     bool kv_rot = false;
+    /// Store QSA sparse-indexer pooled keys `idx_pooled` as 16-byte-aligned 144 B `QsaIdxFp8Row` (128 B E4M3 + 4 FP32 scales).
+    bool idx_fp8 = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
     /// `cells()` cells are backed.  Null: the pools are carved from the session arena, all backed.
@@ -234,7 +239,7 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows: FP32 (512 B) or QsaIdxFp8Row (144 B when `idx_fp8`)
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -287,10 +292,18 @@ void qsa_state_release(QsaState& st);
 bool qsa_kv_int8();
 /// Store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
+/// Store K/V as native unrotated NVFP4 (`--kv nvfp4`): 576 B per cell (E2M1 + per-16 E4M3 scale).
+void qsa_set_kv_nvfp4(bool enabled);
+bool qsa_kv_nvfp4();
+/// Opt-in Hadamard rotation on `--kv nvfp4` (`BASALT_NVFP4_ROT=1` or `--exp nvfp4_rot=1`, default false).
+bool qsa_nvfp4_rot_enabled();
+/// Store QSA sparse-indexer pooled keys in FP8 E4M3 (`QsaIdxFp8Row`, 144 B/row vs 512 B/row in FP32).
+void qsa_set_idx_fp8(bool enabled);
+bool qsa_idx_fp8();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4).
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvNvfp4).
 inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
     // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
@@ -298,7 +311,10 @@ inline int qsa_kv_format(const QsaState& st) {
         basalt::log::error("basalt", "qsa_kv_format: a hybrid K8V4 state must never reach the block movers");
         std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
     }
-    return st.kv_q4 ? basalt::kernels::kKvQ4 : st.kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
+    return st.kv_nvfp4 ? basalt::kernels::kKvNvfp4
+         : st.kv_q4    ? basalt::kernels::kKvQ4
+         : st.kv_int8  ? basalt::kernels::kKvInt8
+                       : basalt::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);

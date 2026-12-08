@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace basalt::models::qwen4exp::cli {
 
@@ -56,6 +57,15 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     return std::nullopt;
 }
 
+bool resolve_qsa_idx_fp8(const Options& o) {
+    if (o.qsa_idx == "fp8") return true;
+    if (o.qsa_idx == "fp32") return false;
+    if (const char* e = std::getenv("BASALT_QSA_IDX_FP8")) {
+        if (*e != '\0') return std::atoi(e) != 0;
+    }
+    return o.kv == "nvfp4";
+}
+
 std::optional<int> prepare_input_options(Options& o) {
     bool have_tokens = !o.tokens.empty();
     if (!have_tokens && o.serve) {   // requests bring their own tokens
@@ -78,8 +88,14 @@ std::optional<int> prepare_input_options(Options& o) {
     }
     if (o.kv.empty()) o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0 or k8v4");
+    if (o.kv == "fp4") o.kv = "nvfp4";
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "q4_0" && o.kv != "k8v4") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, nvfp4, q4_0 or k8v4");
+        return 2;
+    }
+    if (o.qsa_idx.empty()) o.qsa_idx = "auto";
+    if (o.qsa_idx != "auto" && o.qsa_idx != "fp8" && o.qsa_idx != "fp32") {
+        basalt::log::error("basalt generate", "--qsa-idx must be auto, fp8 or fp32");
         return 2;
     }
     return std::nullopt;

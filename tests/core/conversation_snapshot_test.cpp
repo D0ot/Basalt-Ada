@@ -2,11 +2,13 @@
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -42,21 +44,26 @@ struct Fixture {
             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
         }
     }
-    Fixture(int fmt, int mode) {
+    Fixture(int fmt, int mode, bool idx_fp8 = false) {
         auto& st = state;
-        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
+        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4;
+        st.kv_hybrid = fmt==3; st.kv_nvfp4 = fmt==kKvNvfp4;
+        st.idx_fp8 = idx_fp8 && mode != 2;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
-        const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
+        const size_t per = fmt==kKvNvfp4 ? kv_nvfp4_bytes_per_head((int)g.head_dim)
+                         : fmt==kKvQ4    ? kv_q4_bytes_per_head((int)g.head_dim)
+                                         : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
+        const size_t pooled_row = (size_t) qsa_idx_pooled_row_bytes(g.idx_key_dim, st.idx_fp8);
         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
         sizes = {rows*per, rows*per, fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0,
-                 fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0, (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
+                 fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0, (size_t)st.idx_pooled_rows*pooled_row};
         if (fmt==3) {
             sizes = {rows*per, rows*kv_q4_bytes_per_head((int)g.head_dim), rows*(g.head_dim/64)*2, 0,
-                     (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
+                     (size_t)st.idx_pooled_rows*pooled_row};
             alloc(st.k_q,sizes[0]); alloc(st.v_q4,sizes[1]); alloc(st.k_scale,sizes[2]);
             sources[0]=st.k_q; sources[1]=st.v_q4; sources[2]=st.k_scale;
-        } else if (fmt==kKvQ4) {
+        } else if (fmt==kKvQ4 || fmt==kKvNvfp4) {
             alloc(st.k_q4,slot_rows*per); alloc(st.v_q4,slot_rows*per);
             if (mode) {alloc(st.host.k_q4,sizes[0],true); alloc(st.host.v_q4,sizes[1],true);}
             sources[0]=mode?st.host.k_q4:st.k_q4; sources[1]=mode?st.host.v_q4:st.v_q4;
@@ -93,8 +100,9 @@ struct Fixture {
         }
     }
     void fill_after(uint8_t salt, int64_t first_dirty) {
+        const size_t pooled_row = (size_t) qsa_idx_pooled_row_bytes(g.idx_key_dim, state.idx_fp8);
         for (size_t i=0;i<sources.size();++i) {
-            const size_t offset = i == 4 ? size_t(first_dirty/4)*g.idx_key_dim*4
+            const size_t offset = i == 4 ? size_t(first_dirty/4)*pooled_row
                                          : (sizes[i]/size_t(state.max_cells))*size_t((first_dirty/4)*4);
             if (sizes[i] > offset)
                 cuda_check(cudaMemset(static_cast<uint8_t*>(sources[i])+offset, salt, sizes[i]-offset));
@@ -106,8 +114,8 @@ bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
 }
 
-void full_session(int fmt, int mode, int experts) {
-    Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
+void full_session(int fmt, int mode, int experts, bool idx_fp8 = false) {
+    Fixture main(fmt,mode,idx_fp8), draft(fmt==3?kKvInt8:fmt,2,false);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -124,15 +132,32 @@ void full_session(int fmt, int mode, int experts) {
     for (size_t i=0;i<ids.size();++i) ids[i]=(int32_t)i+1;
     std::vector<ConversationImageKey> images;
     std::vector<ConversationCheckpoint> checkpoints;
+    auto sync_spare = [&](size_t token_count) {
+        const size_t row = token_count / 4;
+        if (main.state.idx_fp8) {
+            std::vector<float> h_dead((size_t) g.idx_key_dim);
+            cuda_check(cudaMemcpy(h_dead.data(), main.state.idx_dead, sizes.dead, cudaMemcpyDeviceToHost));
+            QsaIdxFp8Row enc{};
+            host_qsa_idx_fp8_encode(h_dead.data(), enc);
+            cuda_check(cudaMemcpy(reinterpret_cast<uint8_t*>(main.state.idx_pooled) + row * sizeof(enc),
+                                  &enc, sizeof(enc), cudaMemcpyHostToDevice));
+        } else {
+            cuda_check(cudaMemcpy(main.state.idx_pooled + row * g.idx_key_dim,
+                                  main.state.idx_dead, sizes.dead, cudaMemcpyDeviceToDevice));
+        }
+    };
     auto fill=[&](uint8_t salt) {
         main.fill(salt); draft.fill(salt);
         for (const auto& [p,n] : std::vector<std::pair<void*,size_t>>{
                  {ss.gdn_state,sizes.gdn},{ss.ple_hist,sizes.ple},{main.state.idx_tail,sizes.tail},
                  {main.state.idx_dead,sizes.dead},{main.state.idx_block_pos,sizes.block_pos}})
             cuda_check(cudaMemset(p,salt,n));
+        // Build finite float values in idx_dead so idx_fp8 encoding exercises real IEEE numbers as well.
+        std::vector<float> dead_f((size_t) g.idx_key_dim);
+        for (size_t i = 0; i < dead_f.size(); ++i) dead_f[i] = ((int) salt - 100 + (int) i) * 0.03125f;
+        cuda_check(cudaMemcpy(main.state.idx_dead, dead_f.data(), sizes.dead, cudaMemcpyHostToDevice));
         // A real indexer maintains its spare pooled row as a copy of idx_dead.
-        cuda_check(cudaMemcpy(main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
-                              main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
+        sync_spare(ids.size());
         cuda_check(cudaDeviceSynchronize());
     };
     fill(13);
@@ -188,8 +213,7 @@ void full_session(int fmt, int mode, int experts) {
         cuda_check(cudaMemset(ss.gdn_state,91,sizes.gdn));
         ids.resize(70);
         for (size_t i=65;i<ids.size();++i) ids[i]=int32_t(i+1);
-        cuda_check(cudaMemcpy(main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
-                              main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
+        sync_spare(ids.size());
         SavedConversation fresh,incremental;
         check(conversation_snapshot_save(fresh,view,ss,g,draft.state,err),"full capture reference after growth or rewind");
         size_t peak=0,reused=0;
@@ -250,9 +274,18 @@ void full_session(int fmt, int mode, int experts) {
     }
     check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A after stage images");
     check(conversation_checkpoint_restore(a.checkpoints[0],ss,g,err),"restore early running checkpoint");
-    std::vector<uint8_t> spare(sizes.dead);
-    cuda_check(cudaMemcpy(spare.data(),main.state.idx_pooled,sizes.dead,cudaMemcpyDeviceToHost));
-    check(std::equal(spare.begin(),spare.end(),a.checkpoints[0].state_d.begin(),a.checkpoints[0].state_d.end()),"checkpoint rebuilds spare row over a later completed block");
+    if (main.state.idx_fp8) {
+        QsaIdxFp8Row got_spare{}, want_spare{};
+        cuda_check(cudaMemcpy(&got_spare, main.state.idx_pooled, sizeof(got_spare), cudaMemcpyDeviceToHost));
+        host_qsa_idx_fp8_encode(reinterpret_cast<const float*>(a.checkpoints[0].state_d.data()), want_spare);
+        check(std::memcmp(&got_spare, &want_spare, sizeof(got_spare)) == 0,
+              "checkpoint rebuilds FP8 spare row over a later completed block");
+    } else {
+        std::vector<uint8_t> spare(sizes.dead);
+        cuda_check(cudaMemcpy(spare.data(),main.state.idx_pooled,sizes.dead,cudaMemcpyDeviceToHost));
+        check(std::equal(spare.begin(),spare.end(),a.checkpoints[0].state_d.begin(),a.checkpoints[0].state_d.end()),
+              "checkpoint rebuilds spare row over a later completed block");
+    }
     check(ss.ple_prev[0]==2 && ss.ple_prev[1]==3,"checkpoint PLE token window");
 }
 
@@ -286,9 +319,11 @@ int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     elastic_backing();
-    for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
+    for (int fmt : std::array<int,5>{kKvF16,kKvInt8,kKvQ4,3,kKvNvfp4}) for (int mode : {0,1,2})
+    for (bool idx_fp8 : {false, true}) {
         if (fmt==3 && mode!=0) continue;
-        Fixture f(fmt,mode);
+        if (idx_fp8 && (fmt != kKvNvfp4 || mode == 2)) continue;
+        Fixture f(fmt,mode,idx_fp8);
         if (fmt==3) {
             std::string err;
             ConversationKv invalid;
@@ -326,7 +361,7 @@ int main() {
             uint64_t fingerprint = 0;
             check(conversation_kv_verify(a,f.state,f.g,upto,index,fingerprint,err),"verify restored authoritative and resident bytes without rewriting them");
             {
-                Fixture h(fmt,mode);   // another session of the same layout: A copied into it on the device
+                Fixture h(fmt,mode,idx_fp8);   // another session of the same layout: A copied into it on the device
                 h.fill(177);
                 cuda_check(cudaDeviceSynchronize());
                 check(conversation_kv_copy(f.state,h.state,f.g,upto,index,err),"copy A into another session");
@@ -348,7 +383,7 @@ int main() {
                 const size_t block=kv_block_bytes(s,fmt)/2;
                 // Codes and scales are separate in INT8; check code bytes here.
                 const size_t code_block=fmt==kKvInt8 ? s.page_size*s.n_head_kv*s.head_dim : block;
-                const void* slots=fmt==kKvQ4?(void*)f.state.k_q4:fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;
+                const void* slots=(fmt==kKvQ4 || fmt==kKvNvfp4)?(void*)f.state.k_q4:fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;
                 std::vector<uint8_t> got(code_block);
                 for (int64_t page=b0;page<b1;++page) {
                     cuda_check(cudaMemcpy(got.data(),(const uint8_t*)slots+(page%f.state.n_slots)*code_block,code_block,cudaMemcpyDeviceToHost));
@@ -359,16 +394,20 @@ int main() {
             }
             auto bad=a; bad.head_dim++;
             check(!conversation_kv_restore(bad,f.state,f.g,upto,index,err),"reject incompatible geometry");
-            if (fmt==kKvInt8) {
-                // INT8 K/V saved through the Hadamard rotation (KV_ROT=1) never restores into a state
+            if (fmt==kKvInt8 || fmt==kKvNvfp4) {
+                // INT8 and NVFP4 K/V saved through the Hadamard rotation (KV_ROT=1) never restore into a state
                 // without it, nor the reverse
                 f.state.kv_rot=true;
                 ConversationKv rotated;
-                check(conversation_kv_save(rotated,f.state,f.g,upto,index,err),"save rotated INT8");
+                check(conversation_kv_save(rotated,f.state,f.g,upto,index,err),"save rotated K/V");
                 check(!conversation_kv_restore(a,f.state,f.g,upto,index,err),"unrotated image into a rotated state rejected");
                 f.state.kv_rot=false;
                 check(!conversation_kv_restore(rotated,f.state,f.g,upto,index,err),"rotated image into an unrotated state rejected");
                 check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"unrotated image still restores");
+            }
+            if (index && idx_fp8) {
+                Fixture f32(fmt,mode,false);
+                check(!conversation_kv_restore(a,f32.state,f32.g,upto,index,err),"FP8 pooled image into FP32 state rejected");
             }
             if (!a.k.empty()) {
                 bad=a; bad.k.pop_back();
@@ -376,8 +415,10 @@ int main() {
             }
         }
     }
-    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
-        full_session(fmt,mode,experts);
-    for (int experts : {256,512}) full_session(3,0,experts);
+    for (int fmt : {kKvF16,kKvInt8,kKvQ4,kKvNvfp4}) for (int mode : {0,1}) for (int experts : {256,512})
+        full_session(fmt,mode,experts,false);
+    for (int mode : {0,1}) for (int experts : {256,512})
+        full_session(kKvNvfp4,mode,experts,true);
+    for (int experts : {256,512}) full_session(3,0,experts,false);
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }
