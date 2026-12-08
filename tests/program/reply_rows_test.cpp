@@ -100,9 +100,65 @@ void random_request() {
 
 }  // namespace
 
+
+// Teacher-forced quality-gate request (ppl != nullptr, ppl_t in 1..8): accept_drafts() may reject at any row < T - 1,
+// after which decode_loop sets `emit_a = a = T - 1` so reply_rows(..., emit_a, ..., /*scored=*/true) commits all T rows
+// and advances p by T without rescoring overlapping positions.
+void random_scored_request() {
+    const int ppl_t = 1 + below(8);
+    const int first_pos = 1 + below(32);
+    const int n_score = 1 + below(64);
+    const int end_pos = first_pos + n_score;
+    std::vector<int32_t> seq;
+    for (int i = 0; i < end_pos + 16; ++i)
+        seq.push_back(below(8) == 0 ? (int32_t) kEos[(size_t) below(2)] : 10 + below(50));
+
+    int64_t p = first_pos, produced = 0;
+    const int64_t max_new = end_pos - first_pos;
+    int32_t x = seq[(size_t) p];
+    bool first = true;
+    std::vector<int64_t> scored_positions;
+    std::vector<int32_t> window((size_t) ppl_t), outv((size_t) ppl_t);
+
+    while (produced < max_new) {
+        int T = first ? 1 : 1 + below(ppl_t);
+        const int e0 = first ? T - 1 : 0;   // fold_p0 == n - 1 => e0 == 0 on first scored window
+        if (p >= end_pos) break;
+        T = (int) std::min<int64_t>(ppl_t, end_pos - p);
+        window[0] = x;
+        for (int i = 0; i < T; ++i) window[(size_t) i] = seq[(size_t) (p + i)];
+
+        // Simulate greedy mismatch before the teacher-forced override (e.g. draft rejected at row 0).
+        int a = below(T);
+        int emit_a = a;
+
+        // Teacher-forced ppl override in decode_loop.hpp: must update BOTH emit_a and a to T - 1.
+        emit_a = a = T - 1;
+        for (int t = 0; t < T; ++t) {
+            scored_positions.push_back(p + t);
+            outv[(size_t) t] = seq[(size_t) (p + t + 1)];
+        }
+
+        const ReplyRows rr = emit_a >= e0 ? reply_rows(outv.data(), e0, emit_a, produced, max_new, kEos, true)
+                                          : ReplyRows{0, true, e0};
+        CHECK(!rr.ends && rr.keep == T && rr.emit == T);
+        for (int i = e0; i <= emit_a && produced < max_new; ++i) ++produced;
+        x = outv[(size_t) rr.keep - 1];
+        p += rr.keep;
+        first = false;
+    }
+
+    CHECK((int) scored_positions.size() == n_score);
+    CHECK(produced == max_new && p == end_pos);
+    for (int i = 0; i < n_score; ++i) CHECK(scored_positions[(size_t) i] == first_pos + i);
+}
+
 int main() {
     fixed_cases();
-    for (int i = 0; i < 20000 && g_fail == 0; ++i) random_request();
+    for (int i = 0; i < 20000 && g_fail == 0; ++i) {
+        random_request();
+        random_scored_request();
+    }
     if (g_fail != 0) {
         std::printf("reply_rows_test: %d failures\n", g_fail);
         return 1;

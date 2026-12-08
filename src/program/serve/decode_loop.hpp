@@ -171,7 +171,7 @@ Flow Request::decode_loop(B& b) {
                 lp_fields[(size_t) i] = logprob_fields(lp_rows.data() + (size_t) (i - e0) * S, outv[(size_t) i], req_logprobs);
         }
         if (ppl != nullptr) {   // every row scored and committed
-            a = T - 1;
+            emit_a = a = T - 1;
             for (int t = 0; t < T; ++t) {
                 std::vector<float> lg((size_t) runtime_.n_vocab);
                 if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
