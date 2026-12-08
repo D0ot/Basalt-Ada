@@ -106,6 +106,14 @@ inline QsaShapes qsa_real_shapes() {
     return s;
 }
 
+/// Qwen4-35B-A3B QSA geometry: n_head 16, n_head_kv 2 (G = 8), head_dim 256, n_rot 64,
+/// idx_n_head 4, idx_dim 128, idx_block 4, idx_top_k 2048, page_size 4.
+inline QsaShapes qsa_qwen4_35b_shapes() {
+    QsaShapes s = qsa_real_shapes();
+    s.n_head = 16;
+    return s;
+}
+
 /// The one legal RMSNorm epsilon for this artifact (`attention.layer_norm_rms_epsilon`).
 inline float qsa_rms_eps() { return 1e-6f; }
 /// `rope.freq_base`, the DEFAULT frequency base.  The artifact ships no `rope.scaling` keys, so the

@@ -205,11 +205,12 @@ int main() {
               "unrotated NVFP4 preserves NVFP4-QAT lattice by >6 dB over FWHT-rotated Q4_0");
     }
 
-    // 5. 128K-context (32,768 blocks = 131,072 tokens) QSA 64-head ReLU sparse-indexer Top-512 block recall & mass
-    {
+    // 5. 128K-context (32,768 blocks = 131,072 tokens) QSA ReLU sparse-indexer Top-512 block recall & mass
+    //    for both IQ = 4 (qwen4exp real 4-head indexer: Qwen4-35B-A3B & Flash-Next) and IQ = 64 (wide multi-head).
+    for (const int IQ : {4, 64}) {
         std::mt19937 rng(42);
         std::normal_distribution<float> nd(0.0f, 1.0f);
-        constexpr int N_BLOCKS = 32768, TOP_B = 512, IQ = 64, ID = 128, N_QUERIES = 8;
+        constexpr int N_BLOCKS = 32768, TOP_B = 512, ID = 128, N_QUERIES = 8;
         float key_std[ID];
         for (int d = 0; d < ID; ++d) {
             key_std[d] = d < 64 ? 1.0f : ((d % 8 == 0) ? 9.5f : 0.6f);
@@ -270,10 +271,12 @@ int main() {
         const double avg_recall = 100.0 * total_recall / N_QUERIES;
         const double avg_mass = 100.0 * total_mass_ratio / N_QUERIES;
         const double mean_rel_err = 100.0 * sum_rel_err / std::max(1L, rel_cnt);
-        std::printf("   128K QSA Indexer FP8 E4M3 (144 B vs 512 B): Top-512 recall = %.2f%% | FP32 score mass retained = %.4f%% | mean rel err = %.3f%%\n",
-                    avg_recall, avg_mass, mean_rel_err);
-        check(avg_recall >= 97.5 && avg_mass >= 99.95 && mean_rel_err < 1.0,
-              "128K-context QsaIdxFp8Row achieves >=97.5% exact recall, >=99.95% score mass retention, and <1.0% mean score error");
+        const double err_cap = IQ == 4 ? 2.5 : 1.0;
+        std::printf("   128K QSA Indexer FP8 E4M3 (IQ=%2d, 144 B vs 512 B): Top-512 recall = %.2f%% | FP32 score mass retained = %.4f%% | mean rel err = %.3f%%\n",
+                    IQ, avg_recall, avg_mass, mean_rel_err);
+        check(avg_recall >= 97.5 && avg_mass >= 99.95 && mean_rel_err < err_cap,
+              IQ == 4 ? "128K-context QsaIdxFp8Row (IQ=4 Qwen4) achieves >=97.5% exact recall, >=99.95% score mass retention, and <2.5% mean score error"
+                      : "128K-context QsaIdxFp8Row (IQ=64) achieves >=97.5% exact recall, >=99.95% score mass retention, and <1.0% mean score error");
     }
 
     return g_fail == 0 ? 0 : 1;

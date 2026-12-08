@@ -53,9 +53,23 @@ template <typename T> T* halloc(size_t n) {   // pinned, mapped; returns the dev
     return (T*) d;
 }
 
+void hfree_dev(void* d) {
+    if (!d) return;
+    cudaPointerAttributes a{};
+    ck(cudaPointerGetAttributes(&a, d), "pointer attributes");
+    ck(cudaFreeHost(a.hostPointer), "freehost");
+}
+
 struct Pools {   // one K/V pool set of `pages` pages
     k::KvHostPools p;   // reused as a plain pointer bundle
+    bool is_host = false;
+    void free_all() {
+        auto fr = [&](void* ptr) { if (ptr) { if (is_host) hfree_dev(ptr); else cudaFree(ptr); } };
+        fr(p.k_q4); fr(p.v_q4); fr(p.k_q); fr(p.v_q); fr(p.k_scale); fr(p.v_scale); fr(p.k_pool); fr(p.v_pool);
+        p = {};
+    }
     void alloc(int64_t pages, const k::QsaShapes& s, int fmt, bool host) {
+        is_host = host;
         const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
         if (fmt == k::kKvQ4 || fmt == k::kKvNvfp4) {
             const size_t b = rows * (fmt == k::kKvNvfp4 ? k::kv_nvfp4_bytes_per_head((int) s.head_dim)
@@ -135,9 +149,14 @@ std::vector<HostArray> host_arrays(const Pools& x, const Pools& y, int fmt, cons
     return {{host_of(x.p.k_pool), host_of(y.p.k_pool), n}, {host_of(x.p.v_pool), host_of(y.p.v_pool), n}};
 }
 
-bool run(int fmt) {
+void free_map(k::KvStreamMap& m) {
+    cudaFree(m.page_table); cudaFree(m.slot_block); cudaFree(m.slot_stamp);
+    cudaFree(m.slot_ref); cudaFree(m.miss_block); cudaFree(m.miss_slot); cudaFree(m.ctl);
+    m = {};
+}
+
+bool run(const k::QsaShapes& s, int fmt) {
     const char* name = fmt == k::kKvNvfp4 ? "nvfp4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
-    k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
@@ -258,13 +277,19 @@ bool run(int fmt) {
             same = same && std::memcmp(x + (size_t) b0 * len, y + (size_t) b0 * len, (size_t) (b1 - b0) * len) == 0;
         std::printf("  %s ring save: %s\n", name, same ? "identical" : "DIFFERS");
         if (!same) ++bad;
+        back.free_all();
+        ring.free_all();
+        cudaFree(rt);
     }
+    ref.free_all(); slots.free_all(); host.free_all();
+    free_map(m);
+    cudaFree(ident); cudaFree(kc); cudaFree(vc); cudaFree(step); cudaFree(steps);
+    cudaFree(ids); cudaFree(q); cudaFree(scratch); cudaFree(out_ref); cudaFree(out_str);
     return bad == 0;
 }
 
-bool run_segments(bool bench) {
+bool run_segments(const k::QsaShapes& s, bool bench) {
     const int fmt = k::kKvInt8, NS = 4, RESIDENT = NS - 1;
-    k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 24000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAXR = k::kQsaSegMaxRows;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
@@ -515,16 +540,29 @@ bool run_segments(bool bench) {
                         cold ? "cold, every block missing" : "steady", NS - 1, (long long) cap, us_seg, mb,
                         us_seg > 0 ? mb / 1e3 / (us_seg * 1e-6) : 0.0, us_solo);
         }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
     }
+    for (int i = 0; i < NS; ++i) {
+        ref[i].free_all(); pool[i].free_all(); twin[i].free_all(); host[i].free_all();
+        if (i != RESIDENT) { free_map(maps[i]); free_map(tmaps[i]); }
+    }
+    cudaFree(ident); cudaFree(d_str); cudaFree(d_res); cudaFree(d_rows); cudaFree(d_segs);
+    cudaFree(kc); cudaFree(vc); cudaFree(step); cudaFree(steps); cudaFree(ids); cudaFree(q);
+    cudaFree(scratch); cudaFree(out_ref); cudaFree(out_str); cudaFree(out_solo);
     return bad == 0;
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
-    std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
-    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), e = run(k::kKvNvfp4), d = run_segments(bench);
-    if (!a || !b || !c || !e || !d) ++g_fail;
-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
+    for (const k::QsaShapes& s : {k::qsa_qwen4_35b_shapes(), k::qsa_real_shapes()}) {
+        std::printf("kv_stream_parity [G=%lld, n_head=%lld]: streamed vs resident KV, bitwise\n",
+                    (long long) (s.n_head / s.n_head_kv), (long long) s.n_head);
+        const bool a = run(s, k::kKvInt8), b = run(s, k::kKvF16), c = run(s, k::kKvQ4),
+                   e = run(s, k::kKvNvfp4), d = run_segments(s, bench);
+        if (!a || !b || !c || !e || !d) ++g_fail;
+    }
+    std::printf(g_fail ? "FAIL\n" : "PASS (G=8 & G=12)\n");
     return g_fail ? 1 : 0;
 }

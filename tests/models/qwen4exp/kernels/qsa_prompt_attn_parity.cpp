@@ -35,18 +35,17 @@ template <typename T> T* up(const std::vector<T>& h) {
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0, 3 nvfp4
+int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0, 3 nvfp4
     if (fmt == 2 || fmt == 3) {
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
         if (major < 8) {
-            std::printf("SKIP %s ctx %lld: tensor-core kernel needs compute capability >= 8 (this device: %d)\n",
-                        fmt == 3 ? "nvfp4" : "q4_0", (long long) ctx, major);
+            std::printf("SKIP G=%lld %s ctx %lld: tensor-core kernel needs compute capability >= 8 (this device: %d)\n",
+                        (long long) (s.n_head / s.n_head_kv), fmt == 3 ? "nvfp4" : "q4_0", (long long) ctx, major);
             return 0;
         }
     }
-    const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);
@@ -249,10 +248,11 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     const bool ok1 = fp16_tc ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
     const bool ok2 = (fp16_tc ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
     const char* fname = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
-    std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
+    std::printf("%s [G=%lld] %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
-                ok1 && ok2 ? "PASS" : "FAIL", fname, (long long) ctx, (long long) nq, err_old,
+                ok1 && ok2 ? "PASS" : "FAIL", (long long) (NH / NKV), fname, (long long) ctx, (long long) nq, err_old,
                 err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
@@ -272,14 +272,18 @@ int main(int argc, char** argv) {
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
-    fails += run(1, ctx, nq, reps);
-    fails += run(0, ctx, nq, reps);   // FP16 KV
-    fails += run(2, ctx, nq, reps);   // Q4_0 KV
-    fails += run(3, ctx, nq, reps);   // Native NVFP4 KV (warp-pipelined Tensor-Core mode 2)
-    fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
-    fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
-    fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);
-    fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);
+    for (const k::QsaShapes& s : {k::qsa_qwen4_35b_shapes(), k::qsa_real_shapes()}) {
+        std::printf("=== qsa_prompt_attn_parity: n_head=%lld n_head_kv=%lld (G=%lld) ===\n",
+                    (long long) s.n_head, (long long) s.n_head_kv, (long long) (s.n_head / s.n_head_kv));
+        fails += run(s, 1, ctx, nq, reps);
+        fails += run(s, 0, ctx, nq, reps);   // FP16 KV
+        fails += run(s, 2, ctx, nq, reps);   // Q4_0 KV
+        fails += run(s, 3, ctx, nq, reps);   // Native NVFP4 KV (warp-pipelined Tensor-Core mode 2)
+        fails += run(s, 2, 1500, std::min<int64_t>(nq, 1500), reps);
+        fails += run(s, 3, 1500, std::min<int64_t>(nq, 1500), reps);
+        fails += run(s, 1, 1500, std::min<int64_t>(nq, 1500), reps);
+        fails += run(s, 1, 2100, std::min<int64_t>(nq, 256), reps);
+    }
     std::printf("FAILURES: %d\n", fails);
     return fails;
 }

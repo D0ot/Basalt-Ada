@@ -53,9 +53,9 @@ template <typename T> size_t bad(const T* a, const T* b, size_t n) {
 uint16_t f16(float x) { __half h = __float2half(x); uint16_t b; std::memcpy(&b, &h, 2); return b; }
 
 constexpr int NSLOT = 8, NL = 2, MAXROWS = k::kQsaSegMaxRows, MAX_CELLS = 6144;
-const k::QsaShapes S_ = k::qsa_real_shapes();
-const int NKV = (int) S_.n_head_kv, HD = (int) S_.head_dim, NH = (int) S_.n_head, IQ = (int) S_.idx_n_head,
-          ID = (int) S_.idx_dim, P = (int) S_.page_size, TS = (int) (S_.idx_block - 1) * ID;
+const k::QsaShapes S_BASE = k::qsa_real_shapes();
+const int NKV = (int) S_BASE.n_head_kv, HD = (int) S_BASE.head_dim, IQ = (int) S_BASE.idx_n_head,
+          ID = (int) S_BASE.idx_dim, P = (int) S_BASE.page_size, TS = (int) (S_BASE.idx_block - 1) * ID;
 const int PAGES = MAX_CELLS / P, MAXB = MAX_CELLS / 4 + 2;
 const size_t ROWS = (size_t) PAGES * NKV * P;
 
@@ -144,8 +144,16 @@ struct Out {
 };
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
+void free_slot(Slot& x) {
+    cudaFree(x.kq); cudaFree(x.vq); cudaFree(x.hkq); cudaFree(x.hvq);
+    cudaFree(x.ks); cudaFree(x.vs); cudaFree(x.hks); cudaFree(x.hvs);
+    cudaFree(x.kp); cudaFree(x.vp); cudaFree(x.table);
+    cudaFree(x.tail); cudaFree(x.dead); cudaFree(x.pooled); cudaFree(x.snap); cudaFree(x.bpos);
+}
+
+void run_for_shapes(const k::QsaShapes& S_, int iters) {
+    const int NH = (int) S_.n_head;
+    std::printf("=== qsa_seg_parity: n_head=%d n_head_kv=%d (G=%d) ===\n", NH, NKV, NH / NKV);
     const k::RopeScaling& sc = k::rope_scaling();
     const int cap = (int) k::qsa_selection_width(k::kTopkMaxCells, S_);
     const size_t sf = k::qsa_decode_attn_scratch_floats(cap, S_);
@@ -441,7 +449,29 @@ int main(int argc, char** argv) {
         std::printf("S %d (%d rows): kv_post %6.1f -> %6.1f us | scores %6.1f -> %6.1f | attn+merge %6.1f -> %6.1f | commit "
                     "(%d layers) %6.1f -> %6.1f   (per-segment launches -> one segment launch)\n",
                     nseg, R, kv_s, kv_g, sc_s, sc_g, at_s, at_g, NL, cm_s, cm_g);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
     }
-    std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise)");
+    cudaStreamDestroy(cs);
+    for (int l = 0; l < NL; ++l) {
+        for (Slot& x : A[l]) free_slot(x);
+        for (Slot& x : B[l]) free_slot(x);
+        cudaFree(d_slots[l]);
+    }
+    cudaFree(d_rows); cudaFree(d_segs);
+    cudaFree(kcur0); cudaFree(vcur); cudaFree(raw); cudaFree(qfull); cudaFree(qidx0);
+    cudaFree(knorm); cudaFree(iknorm); cudaFree(qnorm); cudaFree(iqnorm);
+    cudaFree(steps); cudaFree(pos_q); cudaFree(pos_k); cudaFree(pos_i); cudaFree(cpos);
+    for (Out& o : O) {
+        cudaFree(o.kcur); cudaFree(o.qcur); cudaFree(o.qidx); cudaFree(o.scores);
+        cudaFree(o.attn); cudaFree(o.gated); cudaFree(o.scratch); cudaFree(o.ids); cudaFree(o.xq);
+    }
+}
+
+int main(int argc, char** argv) {
+    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
+    run_for_shapes(k::qsa_qwen4_35b_shapes(), iters);
+    run_for_shapes(k::qsa_real_shapes(), iters);
+    std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise, G=8 & G=12)");
     return g_fail ? 1 : 0;
 }

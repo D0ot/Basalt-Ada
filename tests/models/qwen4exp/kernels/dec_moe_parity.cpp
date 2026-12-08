@@ -565,11 +565,11 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n"
-                     "       dec_moe_parity --kq [--bench]\n       dec_moe_parity --gsq [layer,layer,...] [--bench]\n");
+                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--35b] [--bench | --stress N]\n"
+                     "       dec_moe_parity --kq [--35b] [--bench]\n       dec_moe_parity --gsq [layer,layer,...] [--bench]\n");
         return 2;
     }
-    bool bench = false;
+    bool bench = false, shape_35b = false;
     int stress_n = 0;
     bool stress_dup = false, stress_torn = false;
     unsigned stress_seed = 4242u;
@@ -577,6 +577,7 @@ int main(int argc, char** argv) {
     std::vector<int> layers;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) { bench = true; continue; }
+        if (std::strcmp(argv[i], "--35b") == 0) { shape_35b = true; continue; }
         if (std::strcmp(argv[i], "--stress") == 0 && i + 1 < argc) { stress_n = std::atoi(argv[++i]); continue; }
         if (std::strcmp(argv[i], "--stress-dup") == 0) { stress_dup = true; continue; }
         if (std::strcmp(argv[i], "--stress-torn") == 0) { stress_torn = true; continue; }
@@ -586,8 +587,11 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
-    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0,
+    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0 || std::strcmp(argv[1], "--nvfp4-35b") == 0,
+               kq = std::strcmp(argv[1], "--kq") == 0 || std::strcmp(argv[1], "--kq-35b") == 0,
                gsq = std::strcmp(argv[1], "--gsq") == 0;
+    if (std::strcmp(argv[1], "--nvfp4-35b") == 0 || std::strcmp(argv[1], "--kq-35b") == 0) shape_35b = true;
+    if (shape_35b) { H = 2048; FF = 512; NE = 256; KK = 8; }
     const bool synth = nvfp4 || kq || gsq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);

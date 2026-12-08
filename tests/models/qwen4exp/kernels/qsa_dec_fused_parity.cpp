@@ -61,16 +61,11 @@ struct State {
 };
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
-    const bool split = argc > 2 && std::atoi(argv[2]) != 0;
-    const int fmt = argc > 3 ? std::atoi(argv[3]) : 0;   // 0=int8, 1=q4_0, 2=nvfp4, 3=nvfp4_rot
-    const bool idx_fp8 = argc > 4 && std::atoi(argv[4]) != 0;
+void run_for_shapes(const k::QsaShapes& s, int iters, bool split, int fmt, bool idx_fp8) {
     const bool q4 = fmt == 1;
     const bool nvfp4 = fmt == 2 || fmt == 3;
     const bool rot = fmt == 1 || fmt == 3;
     const bool fp4 = q4 || nvfp4;
-    const k::QsaShapes s = k::qsa_real_shapes();
     const int NKV = (int) s.n_head_kv, HD = (int) s.head_dim, NH = (int) s.n_head, IQ = (int) s.idx_n_head,
               ID = (int) s.idx_dim, P = (int) s.page_size;
     const int max_cells = 4096, pages = max_cells / P, MT = 8;
@@ -296,7 +291,8 @@ int main(int argc, char** argv) {
     }
     if (bad) ++g_fail;
     const char* label = fmt == 3 ? "NVFP4(rot)" : fmt == 2 ? "NVFP4" : fmt == 1 ? "Q4_0" : "int8";
-    std::printf("%s (idx_fp8=%d, split=%d): %d windows, %lld cells: %s\n", label, (int) idx_fp8, (int) split,
+    std::printf("[G=%lld] %s (idx_fp8=%d, split=%d): %d windows, %lld cells: %s\n",
+                (long long) (NH / NKV), label, (int) idx_fp8, (int) split,
                 windows, (long long) p, bad ? "FAIL" : "bitwise");
     for (int n : {1, 2, 3, 4, 8}) {
         float ms[2] = {0, 0};
@@ -318,7 +314,30 @@ int main(int argc, char** argv) {
         const double bytes = (double) n * (row_bytes + pool_bytes);
         std::printf("n %d: separate kernels %7.2f us | fused %6.2f us (%.1f GB/s) | %.2fx\n", n, 1e3 * ms[0] / iters,
                     1e3 * ms[1] / iters, bytes / (1e6 * ms[1] / iters), ms[0] / ms[1]);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
     }
-    std::printf("%s\n", g_fail ? "qsa_dec_fused_parity: FAIL" : "qsa_dec_fused_parity: OK (bitwise)");
+    cudaStreamDestroy(cs);
+    cudaFree(d_table);
+    for (State& x : st) {
+        cudaFree(x.kq); cudaFree(x.vq); cudaFree(x.hkq); cudaFree(x.hvq);
+        cudaFree(x.k4); cudaFree(x.v4); cudaFree(x.hk4); cudaFree(x.hv4);
+        cudaFree(x.ks); cudaFree(x.vs); cudaFree(x.hks); cudaFree(x.hvs);
+        cudaFree(x.tail); cudaFree(x.dead); cudaFree(x.pooled); cudaFree(x.snap); cudaFree(x.bpos);
+    }
+    cudaFree(kcur0); cudaFree(kcur[0]); cudaFree(kcur[1]); cudaFree(vcur); cudaFree(vrot); cudaFree(raw);
+    cudaFree(knorm); cudaFree(iknorm); cudaFree(qnorm); cudaFree(iqnorm); cudaFree(qfull);
+    cudaFree(qcur[0]); cudaFree(qcur[1]); cudaFree(qidx0); cudaFree(qidx[0]); cudaFree(qidx[1]);
+    cudaFree(steps); cudaFree(pos);
+}
+
+int main(int argc, char** argv) {
+    const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
+    const bool split = argc > 2 && std::atoi(argv[2]) != 0;
+    const int fmt = argc > 3 ? std::atoi(argv[3]) : 0;   // 0=int8, 1=q4_0, 2=nvfp4, 3=nvfp4_rot
+    const bool idx_fp8 = argc > 4 && std::atoi(argv[4]) != 0;
+    run_for_shapes(k::qsa_qwen4_35b_shapes(), iters, split, fmt, idx_fp8);
+    run_for_shapes(k::qsa_real_shapes(), iters, split, fmt, idx_fp8);
+    std::printf("%s\n", g_fail ? "qsa_dec_fused_parity: FAIL" : "qsa_dec_fused_parity: OK (bitwise, G=8 & G=12)");
     return g_fail ? 1 : 0;
 }

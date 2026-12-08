@@ -74,9 +74,9 @@ void quantize_block_q4_0_host(const float* x, k::block_q4_0& blk) {
 }
 }  // namespace
 
-int main() {
-    std::printf("=== Running kv_hybrid_parity test ===\n");
-    k::QsaShapes s = k::qsa_real_shapes();
+bool run_for_shapes(k::QsaShapes s) {
+    std::printf("=== Running kv_hybrid_parity test [G=%lld, n_head=%lld] ===\n",
+                (long long) (s.n_head / s.n_head_kv), (long long) s.n_head);
     s.page_size = 64;
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size, G = D / k::KV_Q8_GROUP;
     const int QH = (int) s.n_head, PER = QH / H;   // query heads per KV head
@@ -311,6 +311,7 @@ int main() {
         std::printf("[4/4] mode-3 BATCHED attention (verify's form): %s (vs dequant ref %.2e)\n",
                     bok ? "PASS" : "FAIL", max_b);
         if (!bok) g_fail = 1;
+        cudaFree(d_q2); cudaFree(d_ids2); cudaFree(d_steps2); cudaFree(d_scr2); cudaFree(d_at2);
     }
 
     std::vector<float> ref_deq, ref_true;
@@ -344,13 +345,23 @@ int main() {
                         pok ? "PASS" : "FAIL", max_p);
             if (!pok) g_fail = 1;
         }
+        cudaFree(d_at4);
     }
 
     const bool attn_ok = max_deq < 5e-3;   // fp32 kernel math vs fp64-ish host accumulation
     std::printf("[3/3] mode-3 attention + output fwht: %s (vs dequant ref %.2e, vs true fp32 %.2e)\n",
                 attn_ok ? "PASS" : "FAIL", max_deq, max_true);
 
-    const bool ok = append_bad == 0 && gather_bad == 0 && attn_ok && g_fail == 0;
-    std::printf("=== kv_hybrid_parity: %s ===\n", ok ? "ALL PASS" : "FAILED");
+    cudaFree(d_table); cudaFree(d_kq); cudaFree(d_ks); cudaFree(d_v4);
+    cudaFree(d_kcur); cudaFree(d_vcur); cudaFree(d_step); cudaFree(d_ids);
+    cudaFree(d_ksc); cudaFree(d_vsc); cudaFree(d_q); cudaFree(d_scr); cudaFree(d_attn);
+    return append_bad == 0 && gather_bad == 0 && attn_ok && g_fail == 0;
+}
+
+int main() {
+    const bool ok8 = run_for_shapes(k::qsa_qwen4_35b_shapes());
+    const bool ok12 = run_for_shapes(k::qsa_real_shapes());
+    const bool ok = ok8 && ok12 && g_fail == 0;
+    std::printf("=== kv_hybrid_parity (G=8 & G=12): %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

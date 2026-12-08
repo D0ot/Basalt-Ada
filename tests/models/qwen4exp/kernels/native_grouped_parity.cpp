@@ -613,14 +613,13 @@ void bench_wide(cudaStream_t s, std::mt19937& rng, int R, int type, int phase) {
 // wrote, then times the 48 calls in a graph.  The launches cover n_ff 640 and the down formats IQ4_NL / Q2_0
 // (dec_moe_formats_ok); any other shape is refused.
 void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T, int pool, int rounds,
-                bool mess = false, int up = -1) {
-    const int64_t H = 2560;
+                bool mess = false, int up = -1, int64_t H = 2560, int KK = 10) {
     if (!k::dec_moe_formats_ok(gu, dt, H, ff, up)) {
-        std::printf("glue %s/%s ff %d: not a shape the glue launches cover  FAIL\n", name_of(gu), name_of(dt), ff);
+        std::printf("glue %s/%s %lldx%d: not a shape the glue launches cover  FAIL\n", name_of(gu), name_of(dt), (long long) H, ff);
         ++g_fail;
         return;
     }
-    const int KK = 10, NEXP = 256, NL = 48;
+    const int NEXP = 256, NL = KK == 8 ? 40 : 48;
     Setup S(gu, dt, H, ff, T, KK, pool, rng, s, up);
     std::vector<int32_t> ids((size_t) T * KK);
     {
@@ -635,7 +634,7 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
                 r[5] = r[0];
                 r[6] = NEXP + 3;
                 r[8] = -1;
-                if (t % 2) r[9] = r[3];
+                if ((t % 2) && KK > 9) r[9] = r[3];
                 if (t > 0) r[4] = ids[(size_t) (t - 1) * KK + 4];   // the same id in two tokens
                 if (t % 3 == 2) r[7] = 2;   // not a blob's id
             }
@@ -785,12 +784,15 @@ int main(int argc, char** argv) {
     if (do_glue) {   // only the engine-shaped glue call: no format sweep
         if (glue_one) {   // one configuration, as the options give it
             glue_bench(s, rng, bo.gu, bo.down, bo.ff, glue_t, glue_pool, 60);
-        } else {   // every format pair the launches cover, every window width
+        } else {   // every format pair the launches cover, across both Qwen4-35B-A3B (2048x512 top-8) and 122B (2560x640 top-10)
             for (int gu : {16, 17, 18, 21, 22, 42})
-                for (int dt : {20, 42, 6})
+                for (int dt : {20, 42, 6}) {
+                    for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, gu, dt, 512, T, glue_pool, 20, false, -1, 2048, 8);
                     for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
+                }
+            for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 21, 20, 512, T, glue_pool, 20, true, -1, 2048, 8);
             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
-            // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
+            // a layer of IQ2_S gate with IQ2_XXS up (122B UD-IQ1_S)
             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
         }
         std::printf("native_grouped_parity: %d failures\n", g_fail);
@@ -803,7 +805,11 @@ int main(int argc, char** argv) {
     for (int dt : {10, 11, 18, 22, 16, 17, 19}) check(19, dt, 5120, 2304, s, rng);   // 5120 x 2304 experts: IQ1_S gate/up, K-quant / i-quant down
     for (int gu : {16, 17, 18, 21, 22, 42}) check(gu, 10, 5120, 2304, s, rng);   // the gate/up pair kernel at 5120-value rows
     check(40, 40, 512, 256, s, rng);                                    // NVFP4: its own pair, with the scale tail
-    check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
+    check(21, 20, 2048, 512, s, rng);                                   // Qwen4-35B-A3B shapes
+    check(40, 40, 2048, 512, s, rng);
+    check(12, 7, 2048, 512, s, rng);
+    check(13, 8, 2048, 512, s, rng);
+    check(21, 20, 2560, 640, s, rng);                                   // Flash-Next 122B shapes
     check(40, 40, 2560, 640, s, rng);
     for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
         for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);

@@ -47,9 +47,9 @@ struct Pools {
 };
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    const k::QsaShapes s = k::qsa_real_shapes();
+void run_for_shapes(const k::QsaShapes& s, int iters) {
+    std::printf("=== qsa_dec_attn_parity: n_head=%lld n_head_kv=%lld (G=%lld) ===\n",
+                (long long) s.n_head, (long long) s.n_head_kv, (long long) (s.n_head / s.n_head_kv));
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
     std::mt19937 rng(7);
@@ -292,6 +292,8 @@ int main(int argc, char** argv) {
             const double ur = 1e3 * ms_ref / iters, un = 1e3 * ms_new / iters;
             std::printf("   bench: ref (attn+merge+gate) %7.2f us %6.1f GB/s | new %7.2f us %6.1f GB/s | %.2fx\n", ur,
                         bytes / ur / 1e3, un, bytes / un / 1e3, ur / un);
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
         }
         cudaFree(ids);
         cudaFree(scr_ref);
@@ -349,7 +351,7 @@ int main(int argc, char** argv) {
                 out[1] = down(out_new, (size_t) NH * D);
                 double max_ref = 0, e_old = 0, e_new = 0, e_vs_old = 0;
                 for (int h = 0; h < NH; ++h) {
-                    const int kvh = h / 12;
+                    const int kvh = h / (NH / H);
                     std::vector<double> sc;
                     std::vector<int> rowv;
                     for (int c = 0; c < w; ++c) {
@@ -405,6 +407,18 @@ int main(int argc, char** argv) {
         cudaFree(scr);
         cudaFree(ids);
     }
-    std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise)");
+    cudaStreamDestroy(st);
+    cudaFree(p.kq); cudaFree(p.vq); cudaFree(p.ks); cudaFree(p.vs); cudaFree(p.kp); cudaFree(p.vp); cudaFree(p.table);
+    cudaFree(q4_pool[0]); cudaFree(q4_pool[1]); cudaFree(nv4_pool[0]); cudaFree(nv4_pool[1]);
+    cudaFree(q); cudaFree(qfull); cudaFree(steps);
+    cudaFree(out_ref); cudaFree(out_new); cudaFree(gated_ref); cudaFree(gated_new);
+    cudaFree(out_fm); cudaFree(gated_fm); cudaFree(xq_ref); cudaFree(xq_fm);
+}
+
+int main(int argc, char** argv) {
+    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
+    run_for_shapes(k::qsa_qwen4_35b_shapes(), iters);
+    run_for_shapes(k::qsa_real_shapes(), iters);
+    std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise, G=8 & G=12)");
     return g_fail ? 1 : 0;
 }

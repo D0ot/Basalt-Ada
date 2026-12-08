@@ -384,7 +384,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const basalt::kernels::QsaShapes S = basalt::kernels::qsa_real_shapes();
+    for (const basalt::kernels::QsaShapes& S : {basalt::kernels::qsa_qwen4_35b_shapes(), basalt::kernels::qsa_real_shapes()}) {
     const int64_t NH = S.n_head, NKV = S.n_head_kv, HD = S.head_dim, IDXN = S.idx_n_head, IDXD = S.idx_dim,
                   R = S.idx_block, TOPK = S.idx_top_k;
     const int64_t MAXC = basalt::kernels::kTopkMaxCells;
@@ -1547,6 +1547,7 @@ int main(int argc, char** argv) {
         }
         check(cudaStreamDestroy(cs), "csd");
     }
+    } // end dual-geometry loop (G=8 & G=12)
 
     std::printf("\nqsa: %d failures\n", g_bad);
     if (g_bad) return 1;

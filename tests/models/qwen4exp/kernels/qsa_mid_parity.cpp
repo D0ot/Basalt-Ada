@@ -39,7 +39,7 @@ const Case CASES[] = {
     {"Q6_K", 14, 210, {208, -1}}, {"Q8_0", 8, 34, {0, -1}},   {"Q4_K", 12, 144, {0, 2}}, {"Q5_K", 13, 176, {0, 2}},
     {"IQ4_XS", 23, 136, {0, -1}}, {"Q3_K", 11, 110, {108, -1}}, {"Q2_0", 42, 18, {0, -1}},
 };
-constexpr int NIN = 2560, NOUT = 24 * 512, TM = 8;
+constexpr int TM = 8;
 
 uint16_t sane_half(std::mt19937& rng) {
     const uint32_t r = rng();
@@ -54,7 +54,7 @@ double h2d(uint16_t h) {
     return (h >> 15) ? -v : v;
 }
 
-int run_case(const Case& c, cudaStream_t s, bool bench) {
+int run_case(const Case& c, int NIN, int NOUT, cudaStream_t s, bool bench) {
     int fails = 0;
     std::mt19937 rng(4242u + (unsigned) c.type * 17u);
     const std::size_t wbytes = k::native_mmvq_weight_bytes(c.type, NIN, NOUT);
@@ -219,7 +219,10 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     int fails = 0;
-    for (const Case& c : CASES) fails += run_case(c, s, bench && (c.type == 14 || c.type == 8));
-    std::printf("qsa_mid_parity: %s\n", fails ? "FAIL" : "OK (bitwise)");
+    for (const auto& [nin, nout] : {std::pair{2048, 16 * 512}, std::pair{2560, 24 * 512}}) {
+        std::printf("=== qsa_mid_parity: NIN=%d NOUT=%d (G=%d) ===\n", nin, nout, (nout / 512) / 2);
+        for (const Case& c : CASES) fails += run_case(c, nin, nout, s, bench && (c.type == 14 || c.type == 8));
+    }
+    std::printf("qsa_mid_parity: %s\n", fails ? "FAIL" : "OK (bitwise, G=8 & G=12)");
     return fails ? 1 : 0;
 }
