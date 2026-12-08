@@ -258,6 +258,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
     sh_read = glue_on && dec_hc_ffn && NE == 512 && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
               ((uintptr_t) w_gi->data & 15u) == 0;
+    sh_defer_gate = !sh_read && dm && shared_expert_defer_gate_enabled() && v_.sh_g_ != nullptr;
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc_ffn) {
@@ -406,7 +407,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
                                          v_.ev_sh2_);
             else
                 shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
-                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream);
+                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream, sh_defer_gate);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;

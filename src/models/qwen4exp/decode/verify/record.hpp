@@ -82,6 +82,7 @@ struct Verifier::WindowRecorder {
     int mid_ord = 0;   // the mid chain's launches so far in this graph
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
+    bool sh_defer_gate = false;   // shared_expert_multi left sigmoid(g) in v_.sh_g_ for dec_moe_combine's sh_mul
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;

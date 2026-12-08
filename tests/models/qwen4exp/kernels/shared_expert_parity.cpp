@@ -15,6 +15,7 @@
 //      checked the same way - it is computed and required to differ.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
@@ -458,6 +459,117 @@ int main(int argc, char** argv) {
                     "a null `shared` is observable", differs ? "yes" : "*** NO ***", rel_no_shared * 100);
         if (!differs) ++bad;
         cudaFree(d_p); cudaFree(d_w); cudaFree(d_s); cudaFree(d_y);
+    }
+
+    // ================= shared_expert_multi (2048 -> 512 -> 2048): dense_tc + defer_gate_scale =================
+    {
+        using namespace basalt::kernels;
+        constexpr int N3 = 2048, FF3 = 512, TM3 = 8;
+        std::mt19937 rng3(20261207);
+        std::normal_distribution<float> nd3(0.0f, 0.25f);
+        auto sane_half = [&]() -> uint16_t {
+            const uint32_t r = rng3();
+            return (uint16_t) (((r >> 31) << 15) | ((6u + (r >> 10) % 4u) << 10) | (r & 0x3ffu));
+        };
+        // Q8_0 (type 8, 34 B / 32 vals): exercises dense_tc_pair (gate+up [2048->512]) + dense_tc (down [512->2048])
+        auto make_q8_0 = [&](int n_in, int n_out) {
+            const size_t nblk = (size_t) n_out * (size_t) (n_in / 32);
+            std::vector<uint8_t> w(nblk * 34u);
+            for (size_t b = 0; b < nblk; ++b) {
+                const uint16_t dh = sane_half();
+                std::memcpy(&w[b * 34u], &dh, 2);
+                for (int j = 0; j < 32; ++j) w[b * 34u + 2u + (size_t) j] = (uint8_t) (int8_t) ((int) (rng3() % 63) - 31);
+            }
+            return w;
+        };
+        const auto wg3 = make_q8_0(N3, FF3), wu3 = make_q8_0(N3, FF3), wd3 = make_q8_0(FF3, N3);
+        std::vector<float> hx3((size_t) TM3 * N3);
+        for (auto& v : hx3) v = nd3(rng3);
+        std::vector<uint16_t> hgi3(N3);
+        for (auto& v : hgi3) v = bf16_from_f32(nd3(rng3) * 0.1f);
+
+        void *dwg3 = nullptr, *dwu3 = nullptr, *dwd3 = nullptr, *dxq3 = nullptr, *dxqr3 = nullptr;
+        float *dx3 = nullptr, *dga3 = nullptr, *dup3 = nullptr, *dg_eag = nullptr, *dg_def = nullptr;
+        float *dy_eag = nullptr, *dy_def = nullptr, *dy_rows = nullptr;
+        uint16_t* dwgi3 = nullptr;
+        const size_t qb3 = native_q8_1_bytes(N3, TM3);
+        check(cudaMalloc(&dwg3, wg3.size()), "m wg3");
+        check(cudaMalloc(&dwu3, wu3.size()), "m wu3");
+        check(cudaMalloc(&dwd3, wd3.size()), "m wd3");
+        check(cudaMalloc(&dxq3, qb3), "m xq3");
+        check(cudaMalloc(&dxqr3, qb3), "m xqr3");
+        check(cudaMalloc(&dx3, hx3.size() * 4), "m x3");
+        check(cudaMalloc(&dwgi3, hgi3.size() * 2), "m wgi3");
+        check(cudaMalloc(&dga3, (size_t) TM3 * FF3 * 4), "m ga3");
+        check(cudaMalloc(&dup3, (size_t) TM3 * FF3 * 4), "m up3");
+        check(cudaMalloc(&dg_eag, (TM3 + 4) * 4), "m geag");
+        check(cudaMalloc(&dg_def, (TM3 + 4) * 4), "m gdef");
+        check(cudaMalloc(&dy_eag, (size_t) TM3 * N3 * 4), "m yeag");
+        check(cudaMalloc(&dy_def, (size_t) TM3 * N3 * 4), "m ydef");
+        check(cudaMalloc(&dy_rows, (size_t) TM3 * N3 * 4), "m yrows");
+        check(cudaMemcpy(dwg3, wg3.data(), wg3.size(), cudaMemcpyHostToDevice), "c wg3");
+        check(cudaMemcpy(dwu3, wu3.data(), wu3.size(), cudaMemcpyHostToDevice), "c wu3");
+        check(cudaMemcpy(dwd3, wd3.data(), wd3.size(), cudaMemcpyHostToDevice), "c wd3");
+        check(cudaMemcpy(dx3, hx3.data(), hx3.size() * 4, cudaMemcpyHostToDevice), "c x3");
+        check(cudaMemcpy(dwgi3, hgi3.data(), hgi3.size() * 2, cudaMemcpyHostToDevice), "c wgi3");
+
+        cudaStream_t s3 = nullptr, s3b = nullptr;
+        cudaEvent_t ev3 = nullptr;
+        check(cudaStreamCreateWithFlags(&s3, cudaStreamNonBlocking), "s3");
+        check(cudaStreamCreateWithFlags(&s3b, cudaStreamNonBlocking), "s3b");
+        check(cudaEventCreateWithFlags(&ev3, cudaEventDisableTiming), "ev3");
+
+        NativeSharedWeights nw3;
+        nw3.gate_type = 8; nw3.gate_data = dwg3;
+        nw3.up_type = 8;   nw3.up_data = dwu3;
+        nw3.down_type = 8; nw3.down_data = dwd3;
+
+        for (int dtc_mode : {0, 1}) {
+            set_shared_expert_dtc_override(dtc_mode);
+            int defer_diff = 0, rows_diff = 0, col_diff = 0;
+            std::vector<float> col0_t1(N3);
+            for (int T : {1, 2, 3, 4, 5, 8}) {
+                nw3.q8_1 = dxq3;
+                shared_expert_multi(T, dx3, nw3, dwgi3, dga3, dup3, dg_eag, dy_eag, N3, FF3, s3, /*defer_gate_scale=*/false);
+                shared_expert_multi(T, dx3, nw3, dwgi3, dga3, dup3, dg_def, dy_def, N3, FF3, s3, /*defer_gate_scale=*/true);
+                native_quantize_q8_1(dx3, dxqr3, N3, T, s3);
+                check(cudaStreamSynchronize(s3), "sync pre rows");
+                nw3.q8_1 = dxqr3;
+                shared_expert_multi_rows(T, nw3, dga3, dup3, dy_rows, N3, FF3, s3, s3b, ev3);
+                check(cudaStreamSynchronize(s3), "sync post rows");
+
+                std::vector<float> heag((size_t) T * N3), hdef((size_t) T * N3), hrows((size_t) T * N3), hgsig((size_t) T);
+                check(cudaMemcpy(heag.data(), dy_eag, heag.size() * 4, cudaMemcpyDeviceToHost), "c heag");
+                check(cudaMemcpy(hdef.data(), dy_def, hdef.size() * 4, cudaMemcpyDeviceToHost), "c hdef");
+                check(cudaMemcpy(hrows.data(), dy_rows, hrows.size() * 4, cudaMemcpyDeviceToHost), "c hrows");
+                check(cudaMemcpy(hgsig.data(), dg_def, hgsig.size() * 4, cudaMemcpyDeviceToHost), "c hgsig");
+                if (T == 1) col0_t1 = heag;
+                else if (std::memcmp(col0_t1.data(), heag.data(), (size_t) N3 * 4) != 0) ++col_diff;
+                for (int t = 0; t < T; ++t) {
+                    for (int i = 0; i < N3; ++i) {
+                        const size_t idx = (size_t) t * N3 + (size_t) i;
+                        volatile float p_def = hdef[idx] * hgsig[(size_t) t];
+                        volatile float p_row = hrows[idx] * hgsig[(size_t) t];
+                        const float vd = p_def, vr = p_row;
+                        defer_diff += std::memcmp(&vd, &heag[idx], 4) != 0;
+                        rows_diff += std::memcmp(&vr, &heag[idx], 4) != 0;
+                    }
+                }
+            }
+            std::printf("  %-42s defer_diff=%d rows_diff=%d col0_T_diff=%d\n",
+                        dtc_mode ? "shared_expert_multi 2048x512 dtc+defer"
+                                 : "shared_expert_multi 2048x512 mmvq+defer",
+                        defer_diff, rows_diff, col_diff);
+            if (defer_diff != 0 || rows_diff != 0 || col_diff != 0) ++bad;
+        }
+        set_shared_expert_dtc_override(-1);
+
+        cudaEventDestroy(ev3);
+        cudaStreamDestroy(s3b);
+        cudaStreamDestroy(s3);
+        cudaFree(dwg3); cudaFree(dwu3); cudaFree(dwd3); cudaFree(dxq3); cudaFree(dxqr3);
+        cudaFree(dx3); cudaFree(dwgi3); cudaFree(dga3); cudaFree(dup3);
+        cudaFree(dg_eag); cudaFree(dg_def); cudaFree(dy_eag); cudaFree(dy_def); cudaFree(dy_rows);
     }
 
     std::printf("\nshared_expert: %d failures\n", bad);

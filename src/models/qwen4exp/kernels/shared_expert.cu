@@ -19,6 +19,7 @@
 // input and uses the BF16 MMVF plus an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1
 // MMVQ and FP32 SwiGLU.
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -31,6 +32,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <climits>
 #include <cstdio>
@@ -86,6 +88,41 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
 }  // namespace
 
 namespace {
+std::atomic<int> g_sh_dtc_override{-1};
+}  // namespace
+
+void set_shared_expert_dtc_override(int mode) noexcept {
+    g_sh_dtc_override.store(mode, std::memory_order_relaxed);
+}
+
+bool shared_expert_dtc_enabled() noexcept {
+    const int ovr = g_sh_dtc_override.load(std::memory_order_relaxed);
+    if (ovr >= 0) return ovr != 0;
+    static const int mode = []() {
+        if (const char* e = std::getenv("BASALT_SH_DTC"); e != nullptr && *e != '\0')
+            return std::atoi(e) != 0 ? 1 : 0;
+        return -1;
+    }();
+    if (mode >= 0) return mode != 0;
+#if BASALT_CUDA_CC >= 90
+    return dense_tc_mask() != 0;
+#else
+    // On sm_89 (46 SMs, 100 KiB/SM), shared_expert runs concurrently on high-priority side stream sh_hi_ beside
+    // main-stream router + dec_moe_glue; native_mmvq co-resides in leftover warps without monopolizing dynamic smem.
+    return false;
+#endif
+}
+
+bool shared_expert_defer_gate_enabled() noexcept {
+    static const bool on = []() {
+        if (const char* e = std::getenv("BASALT_SH_DEFER_GATE"); e != nullptr && *e != '\0')
+            return std::atoi(e) != 0;
+        return true;
+    }();
+    return on;
+}
+
+namespace {
 __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
     pdl_launch_dependents();
     pdl_wait();
@@ -97,29 +134,82 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
     }
 }
 
+__global__ void sigmoid_inplace_kernel(float* __restrict__ g, int n_tok) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int t = (int) threadIdx.x;
+    if (t < n_tok) g[t] = __fdividef(1.0f, 1.0f + __expf(-g[t]));
+}
+
 constexpr bool fused_swiglu_q81_enabled() { return true; }
+
+void shared_expert_proj_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
+                             int n_embd, int n_ff, void* stream, void* stream2, void* join) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    const void* xq = nw.q8_1;
+    const bool dtc_on = shared_expert_dtc_enabled() && (((uintptr_t) xq & 3u) == 0);
+    const bool dtc_gate = dtc_on && (((uintptr_t) nw.gate_data & 3u) == 0) &&
+                          dense_tc_supported(nw.gate_type, n_embd, n_ff, nw.gate_data) &&
+                          dense_tc_type_on(nw.gate_type);
+    const bool dtc_up = dtc_on && (((uintptr_t) nw.up_data & 3u) == 0) &&
+                        dense_tc_supported(nw.up_type, n_embd, n_ff, nw.up_data) &&
+                        dense_tc_type_on(nw.up_type);
+    const bool dtc_pair = dtc_gate && dtc_up &&
+                          ((((uintptr_t) nw.gate_data | (uintptr_t) nw.up_data) & 15u) == 0) &&
+                          dense_tc_pair_supported(nw.gate_type, nw.up_type, n_embd);
+    if (dtc_pair) {
+        dense_tc_pair(nw.gate_type, nw.gate_data, gate, n_ff, nw.up_type, nw.up_data, up, n_ff, xq, n_embd, n_tok,
+                      stream);
+        if (stream2 != nullptr) {   // keep any forked capture stream joined onto cs
+            cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
+            cudaStreamWaitEvent(cs, (cudaEvent_t) join, 0);
+        }
+    } else {
+        if (dtc_gate) dense_tc(nw.gate_type, nw.gate_data, xq, gate, n_embd, n_ff, n_tok, stream);
+        else native_mmvq(nw.gate_type, nw.gate_data, xq, gate, n_embd, n_ff, n_tok, stream);
+        void* const up_s = stream2 != nullptr ? stream2 : stream;
+        if (dtc_up) dense_tc(nw.up_type, nw.up_data, xq, up, n_embd, n_ff, n_tok, up_s);
+        else native_mmvq(nw.up_type, nw.up_data, xq, up, n_embd, n_ff, n_tok, up_s);
+        if (stream2 != nullptr) {
+            cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
+            cudaStreamWaitEvent(cs, (cudaEvent_t) join, 0);
+        }
+    }
+    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, n_ff, n_tok, stream);
+    const bool dtc_down = dtc_on && (((uintptr_t) nw.down_data & 3u) == 0) &&
+                          dense_tc_supported(nw.down_type, n_ff, n_embd, nw.down_data) &&
+                          dense_tc_type_on(nw.down_type);
+    if (dtc_down) dense_tc(nw.down_type, nw.down_data, nw.q8_1, out, n_ff, n_embd, n_tok, stream);
+    else native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, n_ff, n_embd, n_tok, stream);
+}
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream) {
-    if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
+                         int64_t n_ff, void* stream, bool defer_gate_scale) {
+    if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
+        n_embd <= 0 || n_ff <= 0 || n_embd > INT_MAX || n_ff > INT_MAX)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
-    const void* x_q8_1 = nw.q8_1;
-    native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
-    if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+    shared_expert_proj_rows(n_tok, nw, gate, up, out, (int) n_embd, (int) n_ff, stream, nullptr, nullptr);
+    if (n_tok > 1) {   // one gemv for all rows; either scale out in place or hand sigmoid(g) to dec_moe_combine
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
-        launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
-                   dim3(THREADS), 0, cs, out, g, (int) n_embd);
+        if (defer_gate_scale) {
+            launch_pdl(sigmoid_inplace_kernel, dim3(1u), dim3(32u), 0, cs, g, n_tok);
+        } else {
+            launch_pdl(sigmoid_scale_rows_kernel,
+                       dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
+                       dim3(THREADS), 0, cs, out, g, (int) n_embd);
+        }
     } else {
         bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
-        sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
-            out, g, (int) n_embd);
+        if (defer_gate_scale) {
+            sigmoid_inplace_kernel<<<1u, 32u, 0, cs>>>(g, 1);
+        } else {
+            sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
+                out, g, (int) n_embd);
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
@@ -128,19 +218,10 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2, void* join) {
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
+        n_embd <= 0 || n_ff <= 0 || n_embd > INT_MAX || n_ff > INT_MAX ||
         (stream2 != nullptr && join == nullptr))
         throw std::invalid_argument("shared_expert_multi_rows: needs 1..8 tokens, native weights, rows and a stream");
-    cudaStream_t cs = (cudaStream_t) stream;
-    native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-    if (stream2 != nullptr) {
-        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);
-        cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
-        cudaStreamWaitEvent(cs, (cudaEvent_t) join, 0);
-    } else {
-        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    }
-    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    shared_expert_proj_rows(n_tok, nw, gate, up, out, (int) n_embd, (int) n_ff, stream, stream2, join);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
 }
