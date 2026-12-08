@@ -58,12 +58,20 @@ def expand_shards(first: pathlib.Path) -> list[pathlib.Path]:
     return paths
 
 
-def check_split(files) -> None:
+def check_split(files, allow_missing_ple: bool = False) -> None:
     """The split keys as the engine checks them: shard 1 carries the metadata and every shard declares split.count / split.no consistently."""
     n = len(files)
     meta0 = files[0].metadata
     if n == 1:
-        if int(meta0.get("split.count", 1)) > 1:
+        sc0 = int(meta0.get("split.count", 1))
+        if sc0 > 1:
+            if allow_missing_ple and meta0.get("general.architecture") == "qwen4exp" \
+                    and sc0 == 2 and int(meta0.get("split.no", 0)) == 0:
+                total = meta0.get("split.tensors.count")
+                if total is not None and len(files[0].tensors) + 1 != total:
+                    raise ConvertError(f"{files[0].path.name} holds {len(files[0].tensors)} tensors, expected "
+                                       f"{total - 1} (all except the omitted PLE shard) for split.tensors.count={total}")
+                return
             raise ConvertError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
                                "-00001-of-0000N.gguf to find the others by")
         return
@@ -94,14 +102,14 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
+    def __init__(self, paths, described=frozenset(), size_of=None, allow_missing_ple: bool = False):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
             Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
-        check_split(self.files)
+        check_split(self.files, allow_missing_ple=allow_missing_ple)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
         self._maps: dict[pathlib.Path, np.ndarray] = {}
         self.where: dict[str, tuple] = {}

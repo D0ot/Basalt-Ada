@@ -538,6 +538,61 @@ class ConvertTest(unittest.TestCase):
         with self.assertRaises(S.ConvertError):
             S.SourceModel([bad_trunk, ple_path])
 
+    def test_no_ple_omits_engram_and_verifies(self):
+        """--no-ple builds a trunk-only qwen4exp .basalt from shard 1 alone without embedding per_layer_token_embd.weight."""
+        import verify_pack
+        self.tok["vocab.json"] = json.dumps({tok: i for i, tok in enumerate(TOKENS)}).encode()
+        g_trunk = GGUFWriter()
+        g_trunk.add("general.architecture", "qwen4exp")
+        g_trunk.add("general.name", "Qwen4-35B-A3B")
+        g_trunk.add("general.license", "apache-2.0")
+        g_trunk.add("qwen4exp.block_count", 2, "u32")
+        g_trunk.add("qwen4exp.nextn_predict_layers", 1, "u32")
+        g_trunk.add("tokenizer.ggml.tokens", TOKENS)
+        g_trunk.add("tokenizer.chat_template", "{{ x }}")
+        g_trunk.add("split.no", 0, "u32")
+        g_trunk.add("split.count", 2, "u32")
+        g_trunk.add_f32("token_embd.weight", self.embd)
+        g_trunk.add_f32("blk.0.ffn_gate_inp.weight", self.router)
+        for role in ("gate", "up", "down"):
+            g_trunk.add_f32(f"blk.0.ffn_{role}_exps.weight", self.experts[(0, role)])
+        g_trunk.add_f32("blk.1.ffn_gate_inp.weight", self.router)
+        g_trunk.add("split.tensors.count", len(g_trunk.tensors) + 1, "u32")
+        trunk_path = g_trunk.write(self.t / "Qwen4-35B-A3B-NoPle-00001-of-00002.gguf")
+
+        out_pack = self.t / "no_ple.basalt"
+        a = self.args(gguf=[str(trunk_path)], out=str(out_pack), mmproj=None, no_vision=True, compat_bf16=True)
+        a.no_ple = True
+        convert.convert(a)
+        m = ModelFile(str(out_pack))
+        meta = json.loads(m.read("meta"))
+        self.assertEqual(meta.get("ple"), {"embedded": False})
+        self.assertNotIn("per_layer_token_embd.weight", meta["tensors"])
+        self.assertTrue(verify_pack.verify(str(out_pack), [str(trunk_path)], workers=1))
+
+        # Also verify --no-ple strips per_layer_token_embd.weight even when present in a single-shard GGUF
+        g_full = GGUFWriter()
+        g_full.add("general.architecture", "qwen4exp")
+        g_full.add("general.name", "Qwen4-35B-A3B")
+        g_full.add("general.license", "apache-2.0")
+        g_full.add("qwen4exp.block_count", 1, "u32")
+        g_full.add("tokenizer.ggml.tokens", TOKENS)
+        g_full.add("tokenizer.chat_template", "{{ x }}")
+        g_full.add_f32("token_embd.weight", self.embd)
+        g_full.add_f32("per_layer_token_embd.weight", self.ple)
+        g_full.add_f32("blk.0.ffn_gate_inp.weight", self.router)
+        for role in ("gate", "up", "down"):
+            g_full.add_f32(f"blk.0.ffn_{role}_exps.weight", self.experts[(0, role)])
+        full_gguf = g_full.write(self.t / "full_single.gguf")
+        out_pack2 = self.t / "no_ple_from_full.basalt"
+        a2 = self.args(gguf=[str(full_gguf)], out=str(out_pack2), mmproj=None, no_vision=True, compat_bf16=True)
+        a2.no_ple = True
+        convert.convert(a2)
+        meta2 = json.loads(ModelFile(str(out_pack2)).read("meta"))
+        self.assertEqual(meta2.get("ple"), {"embedded": False})
+        self.assertNotIn("per_layer_token_embd.weight", meta2["tensors"])
+        self.assertTrue(verify_pack.verify(str(out_pack2), [str(full_gguf)], workers=1))
+
     def test_checkpoint_path_takes_mtp_dense_only(self):
         run = lambda *x: subprocess.run([sys.executable, str(Path(convert.__file__)), "--sections-from", str(self.t / "b"),
                                          "--checkpoint", str(self.t), "--out", str(self.t / "o"), *x],

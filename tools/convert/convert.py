@@ -447,12 +447,20 @@ class Job:
         self._report("hc8", len(data), time.time() - t)
 
 
-def source_paths(given) -> list[Path]:
+def source_paths(given, no_ple: bool = False) -> list[Path]:
     paths = [Path(p) for p in given]
     for p in paths:
         if not p.is_file():
             die(f"missing input: {p}")
-    return S.expand_shards(paths[0]) if len(paths) == 1 else paths
+    if len(paths) == 1:
+        if no_ple:
+            from gguf_reader import GGUFFile
+            md = GGUFFile(paths[0]).metadata
+            if md.get("general.architecture") == "qwen4exp" and int(md.get("split.count", 1)) == 2 \
+                    and int(md.get("split.no", 0)) == 0:
+                return [paths[0]]
+        return S.expand_shards(paths[0])
+    return paths
 
 
 def convert(a) -> None:
@@ -462,11 +470,14 @@ def convert(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     base = None
     dry = getattr(a, "dry_run", False)
+    no_ple = bool(getattr(a, "no_ple", False))
     try:
-        paths = source_paths(a.gguf)
+        paths = source_paths(a.gguf, no_ple=no_ple)
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
+    if no_ple and arch.name != "qwen4exp":
+        die(f"--no-ple is only supported for qwen4exp packs (got {arch.name})")
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
@@ -510,8 +521,11 @@ def convert(a) -> None:
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
-                              size_of=lambda name, t: arch.own_section_bytes(name, t))
+                              size_of=lambda name, t: arch.own_section_bytes(name, t),
+                              allow_missing_ple=no_ple)
         kv, tensors = source_tensors(model, arch.own_sections)
+        if no_ple:
+            tensors = [x for x in tensors if x[0] != "per_layer_token_embd.weight"]
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -692,6 +706,7 @@ def convert(a) -> None:
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
+                **({"ple": {"embedded": False}} if no_ple else {}),
             }
             if mtp_gguf is not None:
                 mtp_secs = ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"]
@@ -1019,6 +1034,8 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--no-ple", action="store_true",
+                    help="qwen4exp: omit per_layer_token_embd.weight from the pack (requires --ple-model at runtime)")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
     ap.add_argument("--checkpoint", metavar="DIR",

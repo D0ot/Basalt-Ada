@@ -78,11 +78,23 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     m = ModelFile(pack)
     meta = json.loads(m.read("meta"))
+    no_ple = (meta.get("ple") or {}).get("embedded") is False
     if isinstance(first_gguf, (str, Path)):
-        paths = S.expand_shards(Path(first_gguf))
+        ggufs = [Path(first_gguf)]
     else:
         ggufs = [Path(p) for p in first_gguf]
-        paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
+    if len(ggufs) == 1:
+        if no_ple:
+            md0 = S.GGUFFile(ggufs[0]).metadata
+            if md0.get("general.architecture") == "qwen4exp" and int(md0.get("split.count", 1)) == 2 \
+                    and int(md0.get("split.no", 0)) == 0:
+                paths = [ggufs[0]]
+            else:
+                paths = S.expand_shards(ggufs[0])
+        else:
+            paths = S.expand_shards(ggufs[0])
+    else:
+        paths = ggufs
     # The arch read from the first shard's own metadata ahead of the SourceModel: the own-section row geometry below
     # sizes its tensors, so this cannot wait for src.
     arch = A.for_architecture(S.GGUFFile(paths[0]).metadata.get("general.architecture"))
@@ -92,7 +104,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     # own section is truncation.
     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
-    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
+    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t),
+                        allow_missing_ple=no_ple)
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
@@ -186,7 +199,10 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
-    missing = [n for n in src.where if n not in where]
+    if no_ple and "per_layer_token_embd.weight" in meta["tensors"]:
+        bad("meta.ple.embedded is False, yet per_layer_token_embd.weight is present in meta.tensors")
+    omitted = {"per_layer_token_embd.weight"} if no_ple else set()
+    missing = [n for n in src.where if n not in where and n not in omitted]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
 

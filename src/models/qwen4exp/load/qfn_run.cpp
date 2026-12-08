@@ -175,10 +175,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {
-        // the source tensors (or --ple-model when set) hold the PLE table
+        // the source tensors (or --ple-model when set) hold the PLE table; open as a single GgufFile so
+        // standalone shard-2 GGUFs (e.g. split.no=1, split.count=2) and virtual .basalt views both work
         const std::string& ple_src = ple_model_source(o);
         try {
-            const basalt::GgufModel ple_gguf({ple_src});
+            const basalt::GgufFile ple_gguf(ple_src);
             if (ple_gguf.find("per_layer_token_embd.weight") == nullptr) {
                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", ple_src.c_str());
                 return 2;

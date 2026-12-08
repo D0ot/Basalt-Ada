@@ -45,10 +45,25 @@ int main() {
         const auto rel_f1 = tmp / "sub" / ".." / "a.basalt";
         check(same_ple_model_path(f1.string(), rel_f1.string()), "dot-dot relative path matches canonical file");
         check(!same_ple_model_path(f1.string(), f2.string()), "two distinct files on disk do not match");
+        {
+            basalt::models::qwen4exp::Options opt_alias;
+            opt_alias.model = f1.string();
+            opt_alias.ple_model = rel_f1.string();
+            check(ple_model_source(opt_alias) == opt_alias.model,
+                  "ple_model_source canonicalizes dot-dot alias back to --model");
+            opt_alias.ple_model = f2.string();
+            check(ple_model_source(opt_alias) == f2.string(),
+                  "ple_model_source keeps distinct external file path");
+        }
         const auto sym = tmp / "a_link.basalt";
         std::filesystem::create_symlink(f1, sym, ec);
         if (!ec) {
             check(same_ple_model_path(f1.string(), sym.string()), "symlink to same pack matches canonical file");
+            basalt::models::qwen4exp::Options opt_sym;
+            opt_sym.model = f1.string();
+            opt_sym.ple_model = sym.string();
+            check(ple_model_source(opt_sym) == opt_sym.model,
+                  "ple_model_source canonicalizes symlink alias back to --model");
         }
         std::filesystem::remove_all(tmp, ec);
     }

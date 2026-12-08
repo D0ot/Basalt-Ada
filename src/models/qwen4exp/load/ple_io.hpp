@@ -19,11 +19,6 @@ inline bool ple_auto_ram(bool experts_whole, bool known, uint64_t available, uin
     return experts_whole && known && available > reserve && available - reserve >= table_bytes;
 }
 
-/// Active PLE source path: `--ple-model` when set, otherwise `--model`.
-inline const std::string& ple_model_source(const Options& o) {
-    return o.ple_model.empty() ? o.model : o.ple_model;
-}
-
 /// True when two model paths refer to the same underlying file (handling symlinks and relative paths, with a lexical
 /// fallback when files do not exist on disk yet).
 inline bool same_ple_model_path(const std::string& a, const std::string& b) {
@@ -44,6 +39,12 @@ inline bool same_ple_model_path(const std::string& a, const std::string& b) {
     const auto cb = std::filesystem::weakly_canonical(b, ec);
     if (ec) return false;
     return ca == cb;
+}
+
+/// Active PLE source path: `--ple-model` when set and distinct from `--model`, otherwise `--model`
+/// (ensuring symlink or relative aliases pointing to `--model` reuse its registered virtual GGUF view).
+inline const std::string& ple_model_source(const Options& o) {
+    return (o.ple_model.empty() || same_ple_model_path(o.ple_model, o.model)) ? o.model : o.ple_model;
 }
 
 /// Minimum valid row count for `per_layer_token_embd.weight` implied by `head_offsets` + `head_vocab_sizes`.
