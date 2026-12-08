@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "ple_io.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -37,18 +38,20 @@ int vision(Context& context) {
             pio.keepalive_window_s = 60.0;
             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.model, err, pio)) {
+        const std::string& ple_src = ple_model_source(o);
+        const bool external_ple = !same_ple_model_path(ple_src, o.model);
+        if (!ple_table.open(ple_src, err, pio)) {
             return fatal_start_error(err);
         }
         if (pio.mode == basalt::kernels::PleIo::Direct) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
+            if (basalt::platform::disk_rotational(ple_src, dev) == 1)
                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
-                                     "recommended", o.model.c_str(), dev.c_str());
+                                     "recommended", ple_src.c_str(), dev.c_str());
         }
         if (pio.lock)
             basalt::log::info("basalt generate", "PLE table %s (--ple-io ram) in %.1f s",
@@ -107,6 +110,43 @@ int vision(Context& context) {
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = basalt::kernels::ple_consts_from_gguf(o.native_shards.front());
+        if (ple_table.head_dim() != basalt::kernels::ple_head_dim()) {
+            basalt::log::error("basalt generate",
+                               "PLE table %s has head_dim %d, expected %d for %s",
+                               ple_src.c_str(), ple_table.head_dim(), basalt::kernels::ple_head_dim(), o.model.c_str());
+            return 2;
+        }
+        const bool trunk_has_consts = basalt::kernels::ple_consts_present_in_gguf(o.native_shards.front());
+        if (trunk_has_consts && !ple_rows_compatible(ple_table.rows(), ss.ple.consts)) {
+            basalt::log::error("basalt generate",
+                               "PLE table %s has %llu rows, incompatible with %s (expected >= %llu rows)",
+                               ple_src.c_str(), (unsigned long long) ple_table.rows(), o.model.c_str(),
+                               (unsigned long long) ple_min_rows(ss.ple.consts));
+            return 2;
+        }
+        if (external_ple) {
+            if (!trunk_has_consts) {
+                try {
+                    basalt::GgufFile trunk_gguf(o.native_shards.front());
+                    if (const auto* tt = trunk_gguf.find("per_layer_token_embd.weight");
+                        tt != nullptr && tt->shape.size() == 2 && tt->shape[1] != ple_table.rows()) {
+                        basalt::log::error("basalt generate",
+                                           "--ple-model %s has %llu rows, expected %llu rows to match %s",
+                                           ple_src.c_str(), (unsigned long long) ple_table.rows(),
+                                           (unsigned long long) tt->shape[1], o.model.c_str());
+                        return 2;
+                    }
+                } catch (...) {
+                }
+            }
+            if (basalt::kernels::ple_consts_present_in_gguf(ple_src) &&
+                !ple_consts_equal(ss.ple.consts, basalt::kernels::ple_consts_from_gguf(ple_src))) {
+                basalt::log::error("basalt generate",
+                                   "--ple-model %s has qwen4exp.ple.* hash constants that do not match %s",
+                                   ple_src.c_str(), o.model.c_str());
+                return 2;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;

@@ -8,7 +8,8 @@ namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
     Options() { ple_io = "auto"; }   // the n-gram table in RAM when it fits after the experts are placed, else direct
-    int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
+    std::string ple_model;             ///< --ple-model: .basalt or .gguf supplying per_layer_token_embd.weight; empty = --model
+    int64_t ple_row_cache = 4 << 20;   ///< bounded row cache (4M rows: ~544 MiB at 136 B Q8_0, ~360 MiB at 90 B IQ4_NL); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     std::string dump_residual;

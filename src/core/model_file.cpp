@@ -390,9 +390,9 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         const Json* type_id = t.get("type_id");
         const Json* shape = t.get("shape");
         const Json* off = t.get("offset");
-        if (gg == nullptr || type_id == nullptr || shape == nullptr || !shape->is_array() || off == nullptr ||
+        if (type_id == nullptr || shape == nullptr || !shape->is_array() || off == nullptr ||
             shape->items.empty() || shape->items.size() > 4 || shape->count != shape->items.size()) {
-            err = path_ + ": meta.tensors['" + name + "'] is malformed (or there is no gguf section)";
+            err = path_ + ": meta.tensors['" + name + "'] is malformed";
             return false;
         }
         TensorInfo ti;
@@ -407,6 +407,9 @@ bool ModelFile::register_gguf_view(std::string& err) const {
                 err = path_ + ": tensor " + name + " names a missing section " + sn->s;
                 return false;
             }
+        } else if (sec == nullptr) {
+            err = path_ + ": meta.tensors['" + name + "'] has no section and there is no gguf section";
+            return false;
         }
         ti.offset = sec->offset + off->u64();
         if (const Json* nb = t.get("bytes"))

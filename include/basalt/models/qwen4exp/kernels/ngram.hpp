@@ -76,6 +76,8 @@ struct PleConsts {
 PleConsts ple_artifact_consts();
 /// Read PLE hash constants from a GGUF file (falls back to ple_artifact_consts() when keys are absent).
 PleConsts ple_consts_from_gguf(const std::string& gguf_path);
+/// True when the GGUF (or registered virtual .basalt GGUF view) defines any qwen4exp.ple.* hash metadata key.
+bool ple_consts_present_in_gguf(const std::string& gguf_path);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -189,6 +191,7 @@ public:
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
     bool locked() const;
     uint64_t rows() const;
+    int head_dim() const;
     /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0" or "BF16".
     const char* format() const;
 

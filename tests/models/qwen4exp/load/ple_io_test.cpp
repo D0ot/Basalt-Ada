@@ -1,9 +1,11 @@
-// tests/models/qwen4exp/load/ple_io_test.cpp - --ple-io auto: when the n-gram table goes into RAM (host only)
+// tests/models/qwen4exp/load/ple_io_test.cpp - --ple-io auto & --ple-model source/compatibility helpers (host only)
 #include "basalt/models/qwen4exp/options.hpp"
 #include "models/qwen4exp/load/ple_io.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 
 static int failures = 0;
 static void check(bool ok, const char* what) {
@@ -12,12 +14,72 @@ static void check(bool ok, const char* what) {
 }
 
 int main() {
-    using basalt::models::qwen4exp::generate::ple_auto_ram;
+    using namespace basalt::models::qwen4exp::generate;
     constexpr uint64_t GiB = 1ull << 30;
-    const uint64_t table = 21760487424ull;   // 160003584 rows x 136 B
+    const uint64_t table = 21760487424ull;   // 160003584 rows x 136 B (Qwen4-35B-A3B Q8_0)
     const uint64_t reserve = 4 * GiB;
 
-    check(basalt::models::qwen4exp::Options().ple_io == "auto", "Qwen4's default is auto");
+    basalt::models::qwen4exp::Options opt;
+    check(opt.ple_io == "auto", "Qwen4's default is auto");
+    check(opt.ple_row_cache == (4LL << 20), "Qwen4's default ple_row_cache is 4M rows");
+    check(opt.ple_model.empty(), "ple_model defaults to empty (use --model)");
+    opt.model = "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt";
+    check(ple_model_source(opt) == opt.model, "ple_model_source falls back to --model");
+    opt.ple_model = "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt";
+    check(ple_model_source(opt) == opt.ple_model, "ple_model_source prefers --ple-model when set");
+    check(!same_ple_model_path(opt.ple_model, opt.model), "distinct model and ple_model paths are not treated as same");
+    check(same_ple_model_path(opt.model, opt.model), "identical path matches itself");
+
+    // Verify filesystem equivalence across relative / symlinked paths
+    {
+        const auto tmp = std::filesystem::temp_directory_path() / "basalt_ple_io_test_dir";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+        std::filesystem::create_directories(tmp / "sub", ec);
+        const auto f1 = tmp / "a.basalt";
+        const auto f2 = tmp / "b.basalt";
+        {
+            std::ofstream(f1) << "pack-a";
+            std::ofstream(f2) << "pack-b";
+        }
+        const auto rel_f1 = tmp / "sub" / ".." / "a.basalt";
+        check(same_ple_model_path(f1.string(), rel_f1.string()), "dot-dot relative path matches canonical file");
+        check(!same_ple_model_path(f1.string(), f2.string()), "two distinct files on disk do not match");
+        const auto sym = tmp / "a_link.basalt";
+        std::filesystem::create_symlink(f1, sym, ec);
+        if (!ec) {
+            check(same_ple_model_path(f1.string(), sym.string()), "symlink to same pack matches canonical file");
+        }
+        std::filesystem::remove_all(tmp, ec);
+    }
+
+    // Row bounds & hash constant equality checks
+    {
+        basalt::kernels::PleConsts c{};
+        c.mult[0] = 23703573157769ull;
+        c.mult[1] = 20109073645365ull;
+        c.mult[2] = 8052911324071ull;
+        uint64_t off = 0;
+        for (int h = 0; h < basalt::kernels::PLE_N_HEADS; ++h) {
+            c.offset[h] = off;
+            c.vocab[h] = 10000220ull + (uint64_t) h;
+            off += c.vocab[h];
+        }
+        check(ple_min_rows(c) == off, "ple_min_rows sums 16 head vocab spans");
+        check(ple_rows_compatible(off, c), "exact row count is compatible");
+        check(ple_rows_compatible(off + 90, c), "128-row alignment padding (+90 rows) is compatible");
+        check(!ple_rows_compatible(off - 1, c), "truncated table (1 row short) is rejected");
+        check(!ple_rows_compatible(off + 1000000ull, c), "wrong-family table (+1M rows) is rejected");
+
+        basalt::kernels::PleConsts c2 = c;
+        check(ple_consts_equal(c, c2), "identical PleConsts compare equal");
+        c2.vocab[15] += 2;
+        check(!ple_consts_equal(c, c2), "modified head_vocab_sizes is detected");
+        c2 = c;
+        c2.mult[1] ^= 1ull;
+        check(!ple_consts_equal(c, c2), "modified layer_multipliers is detected");
+    }
+
     check(ple_auto_ram(true, true, 30 * GiB, reserve, table), "the RAM left holds the table and the reserve: RAM");
     check(!ple_auto_ram(true, true, 20 * GiB, reserve, table), "it does not: direct");
     check(ple_auto_ram(true, true, reserve + table, reserve, table), "exactly the table above the reserve: RAM");

@@ -1,6 +1,7 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/model_format.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -8,6 +9,7 @@
 #include "basalt/platform/file.hpp"
 #include "../meta.hpp"
 #include "context.hpp"
+#include "ple_io.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 
@@ -72,6 +74,25 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error(o.model + ": " + merr);
         }
         basalt::core::hc8_set_table(std::move(table));
+        // optional external PLE table (--ple-model): either another .basalt pack (registered into the virtual GGUF
+        // table alongside --model) or a standalone .gguf file
+        if (!o.ple_model.empty() && !same_ple_model_path(o.ple_model, o.model)) {
+            uint64_t ple_bytes = 0;
+            if (!basalt::platform::file_size(o.ple_model, ple_bytes) || ple_bytes == 0) {
+                return fatal_start_error("--ple-model " + o.ple_model + ": no such file, or it is empty");
+            }
+            uint8_t magic[sizeof(basalt::core::kModelMagic)] = {};
+            std::string perr;
+            if (ple_bytes >= sizeof(basalt::core::FileHeader) &&
+                basalt::core::read_range_at(basalt::core::FileRange(o.ple_model, 0, sizeof(magic)), 0, magic,
+                                            sizeof(magic), perr) &&
+                std::memcmp(magic, basalt::core::kModelMagic, sizeof(magic)) == 0) {
+                basalt::core::ModelFile ple_mf;
+                if (!ple_mf.open(o.ple_model, perr) || !ple_mf.load_meta(perr) || !ple_mf.register_gguf_view(perr)) {
+                    return fatal_start_error("--ple-model: " + perr);
+                }
+            }
+        }
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
@@ -154,15 +175,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {
-        // the source tensors hold the PLE table
+        // the source tensors (or --ple-model when set) hold the PLE table
+        const std::string& ple_src = ple_model_source(o);
         try {
-            const basalt::GgufModel model(o.native_shards);
-            if (model.find("per_layer_token_embd.weight") == nullptr) {
-                basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
+            const basalt::GgufModel ple_gguf({ple_src});
+            if (ple_gguf.find("per_layer_token_embd.weight") == nullptr) {
+                basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", ple_src.c_str());
                 return 2;
             }
         } catch (const std::exception& e) {
-            basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), e.what());
+            basalt::log::error("basalt generate", "%s: %s", ple_src.c_str(), e.what());
             return 2;
         }
     }

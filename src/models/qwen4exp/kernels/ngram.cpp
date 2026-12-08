@@ -54,6 +54,17 @@ PleConsts ple_consts_from_gguf(const std::string& gguf_path) {
     return c;
 }
 
+bool ple_consts_present_in_gguf(const std::string& gguf_path) {
+    try {
+        GgufFile f(gguf_path);
+        return f.get("qwen4exp.ple.layer_multipliers") != nullptr ||
+               f.get("qwen4exp.ple.head_vocab_sizes") != nullptr ||
+               f.get("qwen4exp.ple.head_offsets") != nullptr;
+    } catch (...) {
+        return false;
+    }
+}
+
 PleConsts ple_artifact_consts() {
     // the GGUF metadata, verbatim.  Written once here rather than derived, because `head_offsets` is
     // ALSO in the metadata as its own array - and deriving one from the other would hide a mismatch between
@@ -260,7 +271,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // then fit inside the file at its own offset; alone in its shard (the original's shard 2) it fills it exactly.
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
-    const bool alone = impl_->file->tensors().size() == 1;
+    const bool alone = !impl_->file->is_virtual() && impl_->file->tensors().size() == 1;
     if (alone ? need != have : t->offset + need > have) {
         char buf[256];
         std::snprintf(buf, sizeof buf,
@@ -381,6 +392,7 @@ void PleTable::close() {
     impl_->data = nullptr;
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
+    impl_->head_dim = ple_head_dim();
     impl_->fmt = PleFormat::IQ4_NL;
 }
 
@@ -393,6 +405,7 @@ const char* PleTable::format() const {
 }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
+int PleTable::head_dim() const { return impl_->head_dim; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
 
 bool PleTable::lock_in_ram(std::string& err, const std::string& source) {
@@ -469,6 +482,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
 }
 
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+    if (!is_open()) { err = "PleTable::gather_rows on a closed table"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot

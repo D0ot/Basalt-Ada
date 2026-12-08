@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
+#include "../load/ple_io.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -47,7 +48,14 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,
                            g.head_dim, g.idx_key_dim, g.n_expert, g.n_ff};
     h = conversation_store_hash(geo, sizeof geo, h);
-    return basalt::core::conversation_store_hash_file(o.model, h);
+    h = basalt::core::conversation_store_hash_file(o.model, h);
+    const std::string& ple_src = generate::ple_model_source(o);
+    if (!generate::same_ple_model_path(ple_src, o.model)) {
+        static constexpr char kPleTag[] = " ple_model ";
+        h = conversation_store_hash(kPleTag, sizeof(kPleTag) - 1, h);
+        h = basalt::core::conversation_store_hash_file(ple_src, h);
+    }
+    return h;
 }
 
 // Save only on a switch/rewind, not on each continuing request. No graph
