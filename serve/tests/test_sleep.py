@@ -85,10 +85,14 @@ class IdleSleep(unittest.TestCase):
             self.assertEqual(self.svc.sleep(), "asleep")                 # once
         self.assertEqual((self.engine.sleeps, self.engine.wakes), (1, 0))
         self.assertTrue(self.svc.v1_status()["asleep"])
+        with urllib.request.urlopen(self.base + "/props", timeout=10) as r:
+            self.assertTrue(json.loads(r.read().decode())["is_sleeping"])
         self.assertEqual(self.svc.metrics()["live"]["state"], "asleep")
         self.assertIn(self.chat()["choices"][0]["finish_reason"], ("stop", "length"))
         self.assertEqual((self.engine.sleeps, self.engine.wakes), (1, 1))
         self.assertFalse(self.engine.asleep)
+        with urllib.request.urlopen(self.base + "/props", timeout=10) as r:
+            self.assertFalse(json.loads(r.read().decode())["is_sleeping"])
 
     def test_stays_awake_when_the_gpu_state_would_not_fit_in_ram(self):
         with mock.patch.object(self.svc, "used_vram_mib", return_value=40000), \

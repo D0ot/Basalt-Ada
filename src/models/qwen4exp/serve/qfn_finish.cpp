@@ -131,9 +131,15 @@ void QfnRequest::report_request(const DoneCounts& dc) {
                 basalt::kernels::kv_stream_counters(runtime_.ss.qsa_states[runtime_.ss.qsa_ord0 + j].map);
             miss += c.misses; look += c.lookups; over = over || c.overflow;
         }
+        basalt::kernels::QsaShapes qs = basalt::kernels::qsa_real_shapes();
+        qs.n_head = runtime_.g.n_head;
+        qs.n_head_kv = runtime_.g.n_head_kv;
+        qs.head_dim = runtime_.g.head_dim;
+        const double blk_bytes = (double) basalt::kernels::kv_block_bytes(
+            qs, basalt::core::qsa_kv_format(runtime_.ss.qsa_states[runtime_.ss.qsa_primary()]));
         basalt::log::info("basalt serve", "KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
                              "from RAM%s", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                     (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                     (unsigned long long) look, (double) miss * blk_bytes / 1048576.0,
                      over ? " - OVERFLOW (too few resident cells)" : "");
     }
     if (sfx_windows > 0)

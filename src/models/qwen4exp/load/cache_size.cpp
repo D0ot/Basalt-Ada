@@ -316,11 +316,17 @@ int cache_size(Context& context) {
         }
     }
     // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
-    // including the reserve that a grow must keep free above it (#1406)
+    // including the reserve that a grow must keep free above it (#1406).  With KV streaming (--kv-resident > 0),
+    // kv_floor is 0 because the VRAM K/V pages are fixed, so segment the expert cache directly when VMM is supported
+    // in single-GPU --serve mode so --idle-sleep (SLEEP / WAKE) still releases and restores expert VRAM cleanly.
     if (kv_floor > 0) {
         xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
             (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, 0,
             (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
+    } else if (o.serve && !multi_gpu && !o.vram_elastic && o.kv_resident > 0 && o.vram_segment_mib >= 64 &&
+               basalt::core::vmm::supported()) {
+        o.vram_elastic = true;
+        xcache.set_segment_bytes((int64_t) o.vram_segment_mib << 20);
     }
     if (o.expert_cache > 0) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left

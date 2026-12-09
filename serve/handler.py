@@ -753,7 +753,7 @@ def make_handler(target: Service | Router):
                      "total_slots": svc.slot_stats()["total"], "model_alias": svc.model, "chat_template": svc.template.source,
                      "modalities": {"vision": svc.vision is not None, "video": svc.video_on()},
                      "models_autoload": hasattr(svc.engine, "restart"),
-                     "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}
+                     "is_sleeping": (not svc.loaded()) or (getattr(svc.engine, "asleep", False) is True), "chat_template_caps": dict(svc.dialect.caps)}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
