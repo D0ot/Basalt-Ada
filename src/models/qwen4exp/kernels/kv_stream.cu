@@ -167,6 +167,74 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     resolve_block(m, ids, steps, n_q, cap, page_size);
 }
 
+__global__ void __launch_bounds__(RT) claim_append_kernel(KvStreamMap m, long long b_lo, long long b_whole,
+                                                          long long claim_lo, long long b_hi) {
+    __shared__ int s_nmiss, s_cut;
+    __shared__ int warp_sums[32];
+    const int epoch = m.ctl[0] + 1;
+    if (threadIdx.x == 0) {
+        s_nmiss = 0;
+        if (b_lo < b_whole && b_lo >= 0 && b_lo < m.n_blocks) {
+            const int sl0 = m.page_table[b_lo];
+            if (sl0 >= 0) {
+                m.slot_stamp[sl0] = epoch;
+                m.slot_ref[sl0] = 1;
+            }
+        }
+    }
+    __syncthreads();
+    for (long long b = claim_lo + threadIdx.x; b < b_hi; b += RT) {
+        const int sl = m.page_table[b];
+        if (sl >= 0) {
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl] = 1;
+        } else if (sl == -1) {
+            m.miss_block[atomicAdd(&s_nmiss, 1)] = (int) b;
+        }
+    }
+    __syncthreads();
+    const int need = s_nmiss, n = (int) m.n_slots;
+    int hand = m.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = m.slot_stamp[j] == epoch;
+        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        int total = 0;
+        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            m.miss_slot[got + rank] = j;
+            m.slot_stamp[j] = epoch;
+        } else if (threadIdx.x < cut && !mine) {
+            m.slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += RT) {
+        const int b = m.miss_block[k];
+        if (k >= placed) continue;
+        const int sl = m.miss_slot[k];
+        const int old = m.slot_block[sl];
+        if (old >= 0) m.page_table[old] = -1;
+        m.slot_block[sl] = b;
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+        m.page_table[b] = sl;
+    }
+    if (threadIdx.x == 0) {
+        m.ctl[0] = epoch;
+        m.ctl[1] = hand;
+    }
+}
+
 __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nblk) {
     const int need = m.ctl[2];
     for (int k = blk; k < need; k += nblk) {
@@ -229,6 +297,19 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");
+}
+
+void kv_stream_claim_append(const KvStreamMap& m, int64_t p0, int64_t T, const QsaShapes& s, void* stream) {
+    if (T <= 0 || m.ctl == nullptr || m.n_slots < kKvStreamMinSlots || s.page_size <= 0) return;
+    const int64_t b_lo = p0 / s.page_size;
+    const int64_t b_whole = (p0 + s.page_size - 1) / s.page_size;
+    const int64_t b_hi = std::min<int64_t>(m.n_blocks, (p0 + T + s.page_size - 1) / s.page_size);
+    const int64_t cap_claim = std::max<int64_t>(1, m.n_slots / 2);
+    const int64_t claim_lo = std::max<int64_t>(b_whole, b_hi - cap_claim);
+    if (claim_lo >= b_hi && b_lo >= b_whole) return;
+    claim_append_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(
+        m, (long long) b_lo, (long long) b_whole, (long long) claim_lo, (long long) b_hi);
+    check("claim append");
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,

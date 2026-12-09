@@ -42,9 +42,26 @@ struct KvStreamMap {
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
 inline constexpr int64_t kKvStreamMinSlots = 1024;
+/// Conservative upper bound on distinct pages one QSA query can select (512 full 4-cell blocks + partial + tail).
+inline constexpr int64_t kKvStreamMaxBlocksPerQuery = 516;
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
+/// Sub-batch width for streamed prefill attention: up to 512 queries at once while all blocks fit in `n_slots`,
+/// otherwise bounded so `batch * kKvStreamMaxBlocksPerQuery <= n_slots - 64` (zero Clock-Sweep overflow).
+inline int64_t kv_stream_prefill_batch(int64_t n_slots, int64_t total_blocks, int64_t n_q) {
+    if (n_q <= 0) return 0;
+    if (total_blocks <= n_slots) return n_q < 512 ? n_q : 512;
+    const int64_t safe = (n_slots > 64 ? (n_slots - 64) : n_slots) / kKvStreamMaxBlocksPerQuery;
+    const int64_t step = safe > 1 ? safe : 1;
+    return n_q < step ? n_q : step;
+}
+
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+
+/// Pre-claims VRAM slots in `m` for newly appended whole/tail blocks of `[p0, p0 + T)` (up to `m.n_slots / 2`
+/// blocks, stamping a resident partial start block `p0 / page_size` so it is not evicted) without PCIe H2D copies,
+/// allowing `kv_append*` to populate both VRAM slots and mapped pinned `host` in one pass.
+void kv_stream_claim_append(const KvStreamMap& m, int64_t p0, int64_t T, const QsaShapes& s, void* stream);
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,

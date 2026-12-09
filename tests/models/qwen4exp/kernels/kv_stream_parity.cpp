@@ -18,6 +18,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 
 #include <cuda_runtime.h>
@@ -552,6 +553,128 @@ bool run_segments(const k::QsaShapes& s, bool bench) {
     cudaFree(scratch); cudaFree(out_ref); cudaFree(out_str); cudaFree(out_solo);
     return bad == 0;
 }
+// Streamed prefill parity: exercises kv_stream_claim_append + batched/step kv_append + sub-batched kv_stream_resolve
+// + qsa_prompt_attn_batch across unaligned chunk boundaries (T=1, 3, 101, 2048), T > n_slots*4 eviction, and follow-up
+// turns against a fully resident identity-mapped pool (bitwise identical outputs, bijection invariant, 0 overflows).
+bool run_prefill_stream(const k::QsaShapes& s, int fmt) {
+    const char* name = fmt == k::kKvNvfp4 ? "nvfp4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
+    const int64_t N = 16000, n_blocks = (N + 3) / 4, n_slots = 1536;   // 6,144 resident cells < 16,000 total cells
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAX_T = 2500;
+    const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
+    std::mt19937 rng(91 + 7 * fmt);
+    std::normal_distribution<float> nd(0.f, 1.f);
+
+    Pools ref, slots, host;
+    ref.alloc(n_blocks, s, fmt, false);
+    slots.alloc(n_slots, s, fmt, false);
+    host.alloc(n_blocks, s, fmt, true);
+    int32_t* ident = dalloc<int32_t>(n_blocks);
+    {
+        std::vector<int32_t> t((size_t) n_blocks);
+        for (int64_t i = 0; i < n_blocks; ++i) t[(size_t) i] = (int32_t) i;
+        ck(cudaMemcpy(ident, t.data(), (size_t) n_blocks * 4, cudaMemcpyHostToDevice), "ident");
+    }
+    k::KvStreamMap m;
+    m.page_table = dalloc<int32_t>(n_blocks);
+    m.slot_block = dalloc<int32_t>(n_slots); m.slot_stamp = dalloc<int32_t>(n_slots); m.slot_ref = dalloc<int32_t>(n_slots);
+    m.miss_block = dalloc<int32_t>(n_slots); m.miss_slot = dalloc<int32_t>(n_slots);
+    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+    m.n_blocks = n_blocks; m.n_slots = n_slots;
+    k::kv_stream_reset(m, nullptr);
+
+    float* kc = dalloc<float>(MAX_T * H * D);
+    float* vc = dalloc<float>(MAX_T * H * D);
+    int32_t* step = dalloc<int32_t>(k::kStepCount);
+    int32_t* steps = dalloc<int32_t>(MAX_T * k::kStepCount);
+    int32_t* ids = dalloc<int32_t>(MAX_T * cap);
+    float* q = dalloc<float>(MAX_T * NH * D);
+    float* out_ref = dalloc<float>(MAX_T * NH * D);
+    float* out_str = dalloc<float>(MAX_T * NH * D);
+
+    const std::vector<int64_t> chunks = {101, 1, 3, 512, 2400, 2048, 2500, 17, 2500, 2500, 64};
+    int64_t p0 = 0;
+    int bad = 0, n_chunks = 0;
+    std::vector<int32_t> pt((size_t) n_blocks), sb((size_t) n_slots);
+
+    for (int64_t T : chunks) {
+        if (p0 + T > N) T = N - p0;
+        if (T <= 0) break;
+        ++n_chunks;
+        std::vector<float> hk((size_t) (T * H * D)), hv((size_t) (T * H * D)), hq((size_t) (T * NH * D));
+        for (auto& x : hk) x = nd(rng);
+        for (auto& x : hv) x = nd(rng);
+        for (auto& x : hq) x = nd(rng);
+        ck(cudaMemcpy(kc, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "kc");
+        ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "vc");
+        ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
+
+        k::kv_stream_claim_append(m, p0, T, s, nullptr);
+        if (fmt == k::kKvNvfp4) {
+            k::kv_append_nvfp4(ref.p.k_q4, ref.p.v_q4, ident, p0, T, kc, vc, s, nullptr, nullptr, nullptr);
+            k::kv_append_nvfp4(slots.p.k_q4, slots.p.v_q4, m.page_table, p0, T, kc, vc, s, nullptr, &host.p, nullptr);
+        } else if (fmt == k::kKvQ4) {
+            k::kv_append_q4(ref.p.k_q4, ref.p.v_q4, ident, p0, T, kc, vc, s, nullptr, nullptr, nullptr);
+            k::kv_append_q4(slots.p.k_q4, slots.p.v_q4, m.page_table, p0, T, kc, vc, s, nullptr, &host.p, nullptr);
+        } else {
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t pos = p0 + t;
+                const int32_t st4[4] = {(int32_t) pos, (int32_t) (pos + 1), (int32_t) ((pos + 1) / 4), 0};
+                ck(cudaMemcpy(step, st4, sizeof(st4), cudaMemcpyHostToDevice), "step");
+                append(ref, ident, step, kc + t * H * D, vc + t * H * D, s, fmt, nullptr);
+                append(slots, m.page_table, step, kc + t * H * D, vc + t * H * D, s, fmt, &host.p);
+            }
+        }
+
+        std::vector<int32_t> hids((size_t) (T * cap), 0), hst((size_t) (T * 4), 0);
+        for (int64_t t = 0; t < T; ++t) {
+            const int64_t pos = p0 + t, n_kv = pos + 1, width = std::min<int64_t>(n_kv, cap);
+            const std::vector<int32_t> sel = selection(n_kv, width, rng);
+            std::copy(sel.begin(), sel.end(), hids.begin() + (size_t) (t * cap));
+            hst[(size_t) (t * 4 + 0)] = (int32_t) pos;
+            hst[(size_t) (t * 4 + 1)] = (int32_t) n_kv;
+            hst[(size_t) (t * 4 + 2)] = (int32_t) (n_kv / 4);
+            hst[(size_t) (t * 4 + 3)] = (int32_t) width;
+        }
+        ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ids");
+        ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
+
+        const bool ok_ref = k::qsa_prompt_attn_batch(q, ref.attn(ident), ids, steps, cap, s, out_ref, T, nullptr);
+        const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
+        const int64_t q_step = k::kv_stream_prefill_batch(n_slots, total_blocks, T);
+        bool ok_str = ok_ref;
+        for (int64_t q0 = 0; q0 < T && ok_str; q0 += q_step) {
+            const int64_t nb = std::min(q_step, T - q0);
+            k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids + q0 * cap,
+                                 steps + q0 * k::kStepCount, nb, cap, s, nullptr);
+            ok_str = k::qsa_prompt_attn_batch(q + q0 * NH * D, slots.attn(m.page_table), ids + q0 * cap,
+                                              steps + q0 * k::kStepCount, cap, s, out_str + q0 * NH * D, nb, nullptr);
+        }
+        if (!ok_str) { ++bad; break; }
+
+        std::vector<float> a((size_t) (T * NH * D)), b2((size_t) (T * NH * D));
+        ck(cudaMemcpy(a.data(), out_ref, a.size() * 4, cudaMemcpyDeviceToHost), "out_ref");
+        ck(cudaMemcpy(b2.data(), out_str, b2.size() * 4, cudaMemcpyDeviceToHost), "out_str");
+        if (std::memcmp(a.data(), b2.data(), a.size() * 4) != 0) ++bad;
+
+        ck(cudaMemcpy(pt.data(), m.page_table, (size_t) n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
+        ck(cudaMemcpy(sb.data(), m.slot_block, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "sb");
+        for (int64_t b = 0; b < n_blocks; ++b)
+            if (pt[(size_t) b] != -1 && (pt[(size_t) b] < 0 || pt[(size_t) b] >= n_slots || sb[(size_t) pt[(size_t) b]] != b)) { ++bad; break; }
+        for (int64_t sl = 0; sl < n_slots; ++sl)
+            if (sb[(size_t) sl] != -1 && (sb[(size_t) sl] < 0 || sb[(size_t) sl] >= n_blocks || pt[(size_t) sb[(size_t) sl]] != sl)) { ++bad; break; }
+        p0 += T;
+    }
+    const k::KvStreamCounters cnt = k::kv_stream_counters(m);
+    if (cnt.overflow || cnt.lookups == 0 || cnt.misses == 0) ++bad;
+    std::printf("  prefill %-5s: %lld cells in %d chunks (claim_append + sub-batched prompt_attn), %llu lookups, %llu misses, overflow=%d, %d failures\n",
+                name, (long long) p0, n_chunks, (unsigned long long) cnt.lookups, (unsigned long long) cnt.misses,
+                (int) cnt.overflow, bad);
+
+    ref.free_all(); slots.free_all(); host.free_all(); free_map(m);
+    cudaFree(ident); cudaFree(kc); cudaFree(vc); cudaFree(step); cudaFree(steps);
+    cudaFree(ids); cudaFree(q); cudaFree(out_ref); cudaFree(out_str);
+    return bad == 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -560,8 +683,10 @@ int main(int argc, char** argv) {
         std::printf("kv_stream_parity [G=%lld, n_head=%lld]: streamed vs resident KV, bitwise\n",
                     (long long) (s.n_head / s.n_head_kv), (long long) s.n_head);
         const bool a = run(s, k::kKvInt8), b = run(s, k::kKvF16), c = run(s, k::kKvQ4),
-                   e = run(s, k::kKvNvfp4), d = run_segments(s, bench);
-        if (!a || !b || !c || !e || !d) ++g_fail;
+                   e = run(s, k::kKvNvfp4), d = run_segments(s, bench),
+                   pa = run_prefill_stream(s, k::kKvInt8), pb = run_prefill_stream(s, k::kKvF16),
+                   pc = run_prefill_stream(s, k::kKvQ4), pe = run_prefill_stream(s, k::kKvNvfp4);
+        if (!a || !b || !c || !e || !d || !pa || !pb || !pc || !pe) ++g_fail;
     }
     std::printf(g_fail ? "FAIL\n" : "PASS (G=8 & G=12)\n");
     return g_fail ? 1 : 0;

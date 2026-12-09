@@ -40,22 +40,18 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
     rope(m.Kc, T, 2, 256, 512, p0, basalt::kernels::rope_scaling(), m.cs);
-    // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
-    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-    const bool staged = st.kv_mode == 1;
-    if (staged) {
-        basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                            core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
-    }
+    // KV streaming (`kv_mode == 1`): pre-claim VRAM slots in `st.map` for newly appended whole/tail blocks of
+    // `[p0, p0 + T)` so `kv_append*` populates both VRAM slots and mapped pinned `st.host` directly without a
+    // full-context `m.stage` buffer or `O(p0)` PCIe H2D staging before sparse Top-K selection.
+    const bool streamed = st.kv_mode == 1;
+    if (streamed) basalt::kernels::kv_stream_claim_append(st.map, p0, T, s, m.cs);
     const basalt::kernels::KvHostPools* host_w = &st.host;
     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
-                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
-                  staged ? &m.stage : nullptr);
+                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr, nullptr);
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                      nullptr, staged ? &m.stage : nullptr);
+                                      nullptr, nullptr);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
@@ -63,14 +59,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         }
         if (st.kv_nvfp4)
             basalt::kernels::kv_append_nvfp4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                             host_w, staged ? &m.stage : nullptr);
+                                             host_w, nullptr);
         else if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                          host_w, staged ? &m.stage : nullptr);
+                                          host_w, nullptr);
         else
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr);
+                      host_w, nullptr);
     }
     split_q(m.Qf, m.q, T, m.cs);
     rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
@@ -155,19 +151,41 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
-    const basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                       : core::qsa_attn_pools(st);
+    const basalt::kernels::QsaAttnPools pools = core::qsa_attn_pools(st);
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
     // accuracy but not bitwise (qsa_prompt_attn.hpp): FP16/INT8/NVFP4 run warp-pipelined Tensor-Core kernels,
-    // K8V4/Q4_0 run prompt_attn_kernel modes 3/4.
-    if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                            m.attn, T, m.cs))
+    // K8V4/Q4_0 run prompt_attn_kernel modes 3/4.  When streamed (`kv_mode == 1`), resolve Top-K selected blocks
+    // directly into `st.map` in overflow-safe sub-batches so only missed selected pages cross PCIe and `st.map`
+    // enters decode already warm.
+    if (streamed) {
+        const int fmt = core::qsa_kv_format(st);
+        const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
+        const int64_t q_step = basalt::kernels::kv_stream_prefill_batch(st.n_slots, total_blocks, T);
+        for (int64_t q0 = 0; q0 < T; q0 += q_step) {
+            const int64_t nb = std::min(q_step, T - q0);
+            const int32_t* ids0 = m.sel_ids + q0 * m.cap;
+            const int32_t* steps0 = m.steps_dev + q0 * basalt::kernels::kStepCount;
+            basalt::kernels::kv_stream_resolve(st.map, pools, st.host, fmt, ids0, steps0, nb, m.cap, s, m.cs);
+            if (!basalt::kernels::qsa_prompt_attn_batch(m.q + q0 * QDIM, pools, ids0, steps0, m.cap, s,
+                                                        m.attn + q0 * QDIM, nb, m.cs)) {
+                for (int64_t a0 = 0; a0 < nb; a0 += m.attn_batch) {
+                    const int64_t ab = std::min(m.attn_batch, nb - a0);
+                    basalt::kernels::qsa_decode_attn_batch(
+                        m.q + (q0 + a0) * QDIM, pools, ids0 + a0 * m.cap,
+                        steps0 + a0 * basalt::kernels::kStepCount, m.cap, s, m.attn_scratch,
+                        m.attn + (q0 + a0) * QDIM, ab, m.cs);
+                }
+            }
+        }
+    } else if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                       m.attn, T, m.cs)) {
         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
             const int64_t nb = std::min(m.attn_batch, T - t0);
             basalt::kernels::qsa_decode_attn_batch(m.q + t0 * QDIM, pools, m.sel_ids + t0 * m.cap,
                                                    m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
                                                    s, m.attn_scratch, m.attn + t0 * QDIM, nb, m.cs);
         }
+    }
     if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;

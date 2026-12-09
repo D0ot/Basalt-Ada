@@ -65,27 +65,12 @@ bool fused_ring() {
     return all;
 }
 
-// the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
+// Streamed sessions (`kv_mode == 1`) resolve Top-K selected blocks directly through each layer's Clock-Sweep VRAM
+// slots (`st.map` + `qsa_attn_pools(st)`), requiring zero full-context per-layer staging VRAM (`0 B` vs 576..1152 MiB @ 1M).
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok) {
-    const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
-    if (q0.kv_q4 || q0.kv_nvfp4) {
-        const size_t fp4_b = (size_t) (q0.kv_nvfp4 ? basalt::kernels::kv_nvfp4_bytes_per_head((int) s.head_dim)
-                                                   : basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-        st.k_q4 = o.take<uint8_t>(rows * fp4_b, ok);
-        st.v_q4 = o.take<uint8_t>(rows * fp4_b, ok);
-        st.nvfp4 = q0.kv_nvfp4;
-    } else if (q0.kv_int8) {
-        st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
-        st.v_q = o.take<int8_t>(rows * s.head_dim, ok);
-        st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
-        st.v_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
-    } else {
-        st.k_pool = o.take<uint16_t>(rows * s.head_dim, ok);
-        st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
-    }
+    (void) o; (void) ss; (void) s; (void) ok;
+    st = basalt::kernels::KvHostPools{};
 }
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table) {
     basalt::kernels::QsaAttnPools p;
