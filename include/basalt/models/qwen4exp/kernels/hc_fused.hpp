@@ -26,6 +26,7 @@ namespace basalt::kernels {
 
 struct HcFusedArgs {
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
+    int n_embd = 2560;                  ///< the width: Flash-Next's (2560, hc_lr 320), or 2048 (hc_lr 256, no router)
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
@@ -48,6 +49,9 @@ struct HcFusedArgs {
     /// mixed's q8_1 rows (36-byte blocks, [T][n_embd / 32]), or null: written by the router items, or without a
     /// router by the up slices
     void* xq = nullptr;
+    /// Without w_router (e.g. Half-1 FFN on 256-expert A3B): true writes IEEE quantize_q8_1_rows blocks;
+    /// false writes FTZ native_quantize_q8_1 blocks.
+    bool xq_ieee = false;
     /// With a router: the shared expert's gate-input row (bf16 [n_embd], 16-byte aligned), or null.  The router items
     /// dot it with mixed as a router row (the MMVF's arithmetic) and write sigmoid of the dot per token to gate_sh, as
     /// shared_expert_multi's gate kernel does.

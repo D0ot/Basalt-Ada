@@ -55,6 +55,8 @@ struct DecRecArgs {
     unsigned long long* stamps = nullptr;   // bench: 10 per-phase timestamps per block
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
+    // dec_gdn_rec_seg_split: a one-row segment writes its state back in place (the commit skips state replay)
+    bool single_in_place = false;
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
@@ -120,6 +122,7 @@ struct GdnCommitLayers {
     size_t state_stride = 0, h_stride = 0, gb_stride = 0;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
+    bool conv_only = false;   // the window wrote the state in place: update conv history alone
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);

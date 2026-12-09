@@ -634,6 +634,11 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
         out[(size_t) (T - 1) * value_dim] = (sm.red_o[u][0][lane] + sm.red_o[u][1][lane] + sm.red_o[u][2][lane] + sm.red_o[u][3][lane]) *
                                             rsqrtf((float) S);
     }
+    if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
+        float* sb = const_cast<float*>(base);
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+    }
 }
 
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row

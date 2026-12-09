@@ -490,6 +490,11 @@ private:
     /// the commit, so the GDN kernels take slot identity as data.
     basalt::kernels::SegRow* h_segb_ = nullptr; basalt::kernels::SegRow* m_segb_ = nullptr;
     basalt::kernels::SegRow* segb_ = nullptr;
+    // each segment's first row alone (entries past the window's segments carry j = 1): the segment kernels launch one
+    // block row a segment instead of one a window row
+    basalt::kernels::SegRow* h_segf_ = nullptr; basalt::kernels::SegRow* m_segf_ = nullptr;
+    basalt::kernels::SegRow* segf_ = nullptr;
+    int segf_cap_ = 0;
     float* seg_gates_ = nullptr;           ///< [2 * max_t][h_v] precomputed GDN alpha/beta for batch windows
     /// The QSA chain's segment tables (qsa_seg.hpp): one entry per row and per segment, staged with the segment table;
     /// the per-layer, per-slot pointers are uploaded once.
@@ -586,8 +591,15 @@ private:
     cudaGraphExec_t commit_exec_ = nullptr;
     struct SoloGraphs {
         cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit = nullptr;
+        bool stale[9] = {}, stale_nr[9] = {}, stale_commit = false;   // still pointed at an earlier session
     };
     std::map<SessionState*, SoloGraphs> solo_sets_;   // the solo graphs of the sessions not bound now
+    // One set of solo graphs serves the other sessions (the slots) besides init's: a session bound without its own takes
+    // that set, and each graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
+    SessionState* home_ss_ = nullptr;
+    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_ = false;
+    /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
+    bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

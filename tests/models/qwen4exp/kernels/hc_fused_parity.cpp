@@ -11,8 +11,10 @@
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -52,11 +54,13 @@ int main(int argc, char** argv) {
     bool tol = false;
     int stamp_reps = 1;
     bool check_only = false;   // --check-only: stop after the output checks (for the sanitizers)
+    bool a3b = false;          // --a3b: test the 2048-wide / hc_lr 256 build (Qwen4-35B-A3B, no router)
     int rot = 0, rotpad = 0, stress = 0;   // --rot N: the timing and stamp runs cycle through N weight sets (every read starts with its matrices out of L2)
     std::string block_list = "2:4,2:100,2:165,6:4,6:100,8:169";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--tol") tol = true;
+        else if (a == "--a3b") a3b = true;
         else if (a == "--stamp-reps" && i + 1 < argc) stamp_reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--rot" && i + 1 < argc) rot = std::max(0, std::atoi(argv[++i]));
         else if (a == "--rotpad" && i + 1 < argc) rotpad = std::atoi(argv[++i]);
@@ -71,8 +75,15 @@ int main(int argc, char** argv) {
         std::printf("hc_fused_parity: the fused read does not run on this device\n");
         return 1;
     }
+    if (a3b) {
+        auto geo = basalt::core::active_geometry();
+        geo.n_embd = 2048;
+        geo.hc = 4;
+        geo.hc_lr = 256;
+        basalt::core::set_active_geometry(geo);
+    }
     K::fused_gr_check();
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, TM = 8;
+    const int N = a3b ? 2048 : 2560, HC = 4, D = N * HC, LR = a3b ? 256 : 320, NE = 512, KT = 10, TM = 8;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -200,6 +211,7 @@ int main(int argc, char** argv) {
         } else {
             K::HcFusedArgs a;
             const WSet w = wcur >= 0 ? ws[wcur] : WSet{dwd, dwu, dwi, dwr};
+            a.n_embd = N;
             a.T = T; a.R = x.R; a.R_out = x.R; a.apply = apply; a.bo_prev = dbo; a.inj_prev = dinj;
             a.w_norm = dwn; a.w_down = w.wd; a.w_up = w.wu; a.w_inject = inject ? w.wi : nullptr;
             a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
@@ -250,6 +262,7 @@ int main(int argc, char** argv) {
     std::vector<std::vector<float>> by_t(t_hi + 1);
     for (int T = t_lo; T <= t_hi; ++T)
         for (int mode = 0; mode < 3; ++mode) {   // 0: attention-side read, 1: FFN read + router, 2: the head's read
+            if (a3b && mode == 1) continue;
             const bool inject = mode != 2, router = mode == 1;
             for (int apply = 0; apply < 2; ++apply) {
                 std::vector<float> v[2];
@@ -296,7 +309,7 @@ int main(int argc, char** argv) {
                         if (cnt[pt] && ref[pt] > 0 && mx[pt] > kRelTol * ref[pt]) bad = true;
                     if (bad) ++failures;
                     if (!tol && !bad) {
-                        if (mode == 1 && apply == 1) by_t[T] = v[1];
+                        if (mode == (a3b ? 0 : 1) && apply == 1) by_t[T] = v[1];
                         continue;
                     }
                     std::printf("T %d mode %d apply %d%s:", T, mode, apply, bad ? " FAIL" : "");
@@ -311,7 +324,7 @@ int main(int argc, char** argv) {
                     }
                     std::printf(" routed experts differing %d of %d | hash %016llx\n", idiff, router ? T * KT : 0,
                                 (unsigned long long) hsh);
-                    if (mode == 1 && apply == 1) by_t[T] = v[1];
+                    if (mode == (a3b ? 0 : 1) && apply == 1) by_t[T] = v[1];
                 }
             }
         }
@@ -345,14 +358,14 @@ int main(int argc, char** argv) {
         cudaMemcpy(o[1].R, Rr.data(), Rr.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dbo, bor.data(), bor.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dinj, injr.data(), injr.size() * 4, cudaMemcpyHostToDevice);
-        run(1, TH, true, true, true);
+        run(1, TH, true, true, !a3b);
         cudaStreamSynchronize(s);
         const std::vector<float> vr = fetch(1, TH);
         cudaMemcpy(dbo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dinj, inj.data(), inj.size() * 4, cudaMemcpyHostToDevice);
         int badc = 0;
         size_t off = 0;
-        for (int pt = 0; pt < 8; ++pt) {
+        for (int pt = 0; pt < (a3b ? 5 : 8); ++pt) {
             for (int k = 0; k < TH; ++k)
                 badc += std::memcmp(&vr[off + (size_t) (TH - 1 - k) * per[pt]], &by_t[TH][off + (size_t) k * per[pt]],
                                     (size_t) per[pt] * 4) != 0;
@@ -399,17 +412,20 @@ int main(int argc, char** argv) {
             std::vector<std::vector<float>> v(2);
             std::vector<uint8_t> q[2];
             unsigned cnt[3] = {0, 0, 0};
-            for (int counted = 0; counted < 2; ++counted) {
+            for (int counted = 0; counted < (a3b ? 1 : 2); ++counted) {
                 void* const xqd = counted ? dxq : dxq0;
                 cudaMemset(dpc, 0, 12);
                 cudaMemset(xqd, 0xee, qb);
                 reset(1);
                 Out& x = o[1];
                 K::HcFusedArgs a;
+                a.n_embd = N;
                 a.T = T; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
                 a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
                 a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
-                a.w_router = dwr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w; a.xq = xqd;
+                if (!a3b) { a.w_router = dwr; a.logits = x.logits; a.ids = x.ids; a.weights = x.w; }
+                else { a.xq_ieee = true; }   // match IEEE q8_ref & quantize_q8_1_rows
+                a.xq = xqd;
                 a.pub_ctr = counted ? dpc : nullptr;
                 {
                     K::PdlScope ps(true);
@@ -424,6 +440,7 @@ int main(int argc, char** argv) {
                 cudaMemcpy(q[counted].data(), xqd, q[counted].size(), cudaMemcpyDeviceToHost);
                 cudaMemcpy(cnt, dpc, 12, cudaMemcpyDeviceToHost);
             }
+            if (a3b) { v[1] = v[0]; q[1] = q[0]; }
             std::vector<float> mix((size_t) T * N);
             cudaMemcpy(mix.data(), o[1].mix, mix.size() * 4, cudaMemcpyDeviceToHost);
             std::vector<uint8_t> qr(q[1].size());
@@ -431,11 +448,40 @@ int main(int argc, char** argv) {
             const bool bad = std::memcmp(v[0].data(), v[1].data(), v[0].size() * 4) != 0 ||
                              std::memcmp(q[0].data(), q[1].data(), q[0].size()) != 0 ||
                              std::memcmp(qr.data(), q[1].data(), qr.size()) != 0 ||
-                             cnt[0] != K::hc_fused_pub_arrivals() || cnt[1] != 1u || cnt[2] != 1u ||
+                             (!a3b && (cnt[0] != K::hc_fused_pub_arrivals() || cnt[1] != 1u || cnt[2] != 1u)) ||
                              (!by_t[T].empty() && std::memcmp(v[1].data(), by_t[T].data(), v[1].size() * 4) != 0);
             if (bad) std::printf("T %d: a counting read differs (counts %u of %u, %u, %u)\n", T, cnt[0], K::hc_fused_pub_arrivals(), cnt[1],
                                  cnt[2]);
             pbad += bad;
+            if (a3b) {   // verify both Half-1 IEEE (quantize_q8_1_rows) and Half-0 FTZ (native_quantize_q8_1)
+                const size_t qbt = (size_t) T * (N / 32) * 36;
+                K::quantize_q8_1_rows(o[1].mix, T, N, dxq, s);
+                cudaStreamSynchronize(s);
+                std::vector<uint8_t> qri(qbt);
+                cudaMemcpy(qri.data(), dxq, qbt, cudaMemcpyDeviceToHost);
+                if (std::memcmp(q[0].data(), qri.data(), qbt) != 0) {
+                    std::printf("T %d: xq_ieee=true differs from quantize_q8_1_rows\n", T);
+                    ++pbad;
+                }
+                cudaMemset(dxq0, 0xdd, qb);
+                reset(1);
+                Out& x = o[1];
+                K::HcFusedArgs af;
+                af.n_embd = N; af.T = T; af.R = x.R; af.R_out = x.R; af.apply = true; af.bo_prev = dbo; af.inj_prev = dinj;
+                af.w_norm = dwn; af.w_down = dwd; af.w_up = dwu; af.w_inject = dwi;
+                af.lo = x.lo; af.rs = x.rs; af.inject_out = x.io; af.mixed = x.mix; af.xn = x.xn;
+                af.xq = dxq0; af.xq_ieee = false;
+                K::hc_fused_read(af, s);
+                K::native_quantize_q8_1(x.mix, dxq, N, T, s);
+                cudaStreamSynchronize(s);
+                std::vector<uint8_t> qf(qbt), qrf(qbt);
+                cudaMemcpy(qf.data(), dxq0, qbt, cudaMemcpyDeviceToHost);
+                cudaMemcpy(qrf.data(), dxq, qbt, cudaMemcpyDeviceToHost);
+                if (std::memcmp(qf.data(), qrf.data(), qbt) != 0) {
+                    std::printf("T %d: xq_ieee=false differs from native_quantize_q8_1\n", T);
+                    ++pbad;
+                }
+            }
         }
         std::printf("hc_fused_parity: %d window sizes where a counting read's outputs, xq or counts differ (must be 0)\n",
                     pbad);
@@ -449,7 +495,7 @@ int main(int argc, char** argv) {
     // native_quantize_q8_1's bytes, and the shared expert's projections from them (shared_expert_multi_rows, gate and
     // up on two streams) times gate_sh, one IEEE product per value, are shared_expert_multi's output bit for bit
     // (random Q6_K gate/up and Q8_0 down at the model's shapes, a random bf16 gate-input row)
-    {
+    if (!a3b) {
         const int FF = 640;
         std::mt19937 wr8(23);
         auto sane_half = [&]() {   // a normal fp16 in +-[2^-10, 2^-5)
@@ -593,7 +639,7 @@ int main(int argc, char** argv) {
                 const Out saved = o[1];
                 o[1] = so[i];
                 cudaMemcpyAsync(o[1].R, r.data(), r.size() * 4, cudaMemcpyHostToDevice, s);
-                run(1, T, true, true, true);
+                run(1, T, true, true, !a3b);
                 o[1] = saved;
             }
             cudaStreamSynchronize(s);
@@ -618,7 +664,7 @@ int main(int argc, char** argv) {
     // previous kernels leave them; the read alone timed)
     {
     for (int T = t_lo; T <= t_hi; ++T)
-        for (int router = 0; router < 2; ++router) {
+        for (int router = 0; router < (a3b ? 1 : 2); ++router) {
             const double bytes = 2.0 * LR * D * 2 + HC * D * 2 + (router ? (double) NE * N * 2 : 0.0);
             const double bytes_f = q8 ? (2.0 * LR * D + HC * D) * (1.0 + 2.0 / 32) + (router ? (double) NE * N * 2 : 0.0) : bytes;
             double hot[2], cold[2];
@@ -758,7 +804,7 @@ int main(int argc, char** argv) {
             while (*(volatile int*) h_started < k && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {}
             const int held = *(volatile int*) h_started;
             t0 = std::chrono::steady_clock::now();
-            run(1, T, true, true, true);
+            run(1, T, true, true, !a3b);
             bool done = false;
             while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3))
                 if (cudaStreamQuery(s) == cudaSuccess) { done = true; break; }

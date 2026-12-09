@@ -54,20 +54,60 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dense_proj(4, GL.to, GL.wo0, v_.xq_, v_.bo_, Z0, (int) N, n, cs);
         goto gdn_done;
     }
-    // conv, gates, recurrence, gated norm and the output's q8_1 in dec_gdn_rec's one or two launches; at
-    // 2/3 the z projection runs on the side stream beside the recurrence (gdn_window.hpp)
-    {
-    // a batch window may take the fused recurrence where the qkv and z projections are one pair launch.
-    // on sm_89 (no sm_90+ dec_gdn_rec cluster kernel), forking z on the side stream beside dec_gdn_rec_split
-    // beats serializing dense_tc_pair ahead of dec_gdn_rec_split.
-    const bool pair_ok = (BASALT_CUDA_CC >= 90) && wqkv->native_data != nullptr && wg->native_data != nullptr &&
+    const bool want_pair = [&] {
+        if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
+        if (BASALT_CUDA_CC >= 90) return true;
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, v_.device_);
+        return sms >= 96;   // RTX 4090 (128 SMs) / 6000 Ada win with dense_tc_pair; 46-SM 4070 / 56-SM 4070S prefer z_fork
+    }();
+    const bool pair_ok = want_pair && wqkv->native_data != nullptr && wg->native_data != nullptr &&
                          kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
     const bool ab_aligned = (((uintptr_t) wa->data | (uintptr_t) wb->data | (uintptr_t) xm) & 15u) == 0;
+    if (v_.batch_rec_ && batch_gdn_in_place(N) && ab_aligned &&
+        v_.seg_gates_ != nullptr && v_.segf_ != nullptr) {
+        const bool z_fork = !pair_ok && !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
+                            v_.ev_join_ != nullptr;
+        DecRecArgs ra;
+        ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
+        ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
+        ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
+        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
+        ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
+        ra.y = v_.y_; ra.o = v_.y_; ra.single_in_place = true;
+        if (!read_q8 && (wqkv->native_data != nullptr || wg->native_data != nullptr))
+            native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+        if (z_fork) {
+            cudaEventRecord(v_.ev_fork_, cs);
+            cudaStreamWaitEvent(v_.sh_cs_, v_.ev_fork_, 0);
+            dense_proj_w(2, wg, xm, v_.xq_, v_.z_, (int) N, (int) ZV, n, v_.sh_cs_);
+            cudaEventRecord(v_.ev_join_, v_.sh_cs_);
+        }
+        dec_gdn_gates(ra, n, v_.seg_gates_, cs);
+        if (pair_ok) {
+            kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C, wg->native_type, wg->native_data,
+                                   v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
+        } else {
+            dense_proj_w(1, wqkv, xm, v_.xq_, qkv, (int) N, (int) C, n, cs);
+            if (!z_fork) dense_proj_w(2, wg, xm, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+        }
+        dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_),
+                              std::min(n, kVerifyMaxT), n, cs, nullptr, 0, 0, v_.seg_gates_, !z_fork);
+        if (z_fork) {
+            cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+            dec_gdn_rec_norm(ra, n, cs);
+        }
+        dense_proj_w(4, wout, v_.y_, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+        return true;
+    }
+    // conv, gates, recurrence, gated norm and the output's q8_1 in dec_gdn_rec's one or two launches; at
+    // 2/3 the z projection runs on the side stream beside the recurrence (gdn_window.hpp)
+    {
     const bool seg_split_ok = v_.batch_rec_ && v_.seg_gates_ != nullptr && n <= kDecMaxT;
     const int gdnf = (wout->native_data != nullptr &&
                       (!v_.batch_rec_ || seg_split_ok || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
-                      (N == 2560 || N == 2048) && ab_aligned && n <= kVerifyMaxT)
+                      dec_gdn_rec_supported((int) N) && ab_aligned && n <= kVerifyMaxT)
                          ? dec_gdnf_mode()
                          : 0;
 #if BASALT_CUDA_CC >= 90

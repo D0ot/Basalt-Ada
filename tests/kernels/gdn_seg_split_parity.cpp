@@ -181,6 +181,64 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
 }
 
+void run_single_in_place(const Geo& g, int n_seg) {
+    const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
+    const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3;
+    std::vector<std::vector<float>> init_s(n_seg);
+    std::vector<float*> st_ref(n_seg), st_ip(n_seg);
+    std::vector<SegRow> rows_ip(n_seg);
+    for (int k = 0; k < n_seg; ++k) {
+        init_s[k] = randn(sf, 0.05f);
+        st_ref[k] = up(init_s[k]);
+        st_ip[k] = up(init_s[k]);
+        rows_ip[k] = SegRow{st_ip[k], k, 0, 1, 1, k, 0};
+    }
+    SegRow* d_rows = up(rows_ip);
+    DecRecArgs a;
+    a.qkv = up(randn((size_t) n_seg * C, 1.f));
+    a.conv_w = up(randn((size_t) C * 4, 0.5f));
+    a.x = up(randn((size_t) n_seg * E, 1.f));
+    a.w_alpha = up(randbf((size_t) g.h_v * E, 0.02f));
+    a.w_beta = up(randbf((size_t) g.h_v * E, 0.02f));
+    a.dt = up(randn(g.h_v, 0.5f));
+    a.ssm_a = up(randn(g.h_v, 0.5f));
+    a.z = up(randn((size_t) n_seg * VD, 1.f));
+    a.gamma = up(randn(SS, 1.f));
+    a.h = (float*) zeros((size_t) n_seg * C * 4);
+    a.gate = (float*) zeros((size_t) n_seg * g.h_v * 4);
+    a.beta = (float*) zeros((size_t) n_seg * g.h_v * 4);
+    a.y = (float*) zeros((size_t) n_seg * VD * 4);
+    a.o = a.y;
+    a.yq = zeros((size_t) n_seg * (VD / 32) * 36);
+    a.C = C; a.n_embd = E; a.h_k = g.h_k; a.h_v = g.h_v; a.eps = 1e-6f;
+    a.single_in_place = true;
+    float* gates = (float*) zeros((size_t) 2 * n_seg * g.h_v * 4);
+    dec_gdn_gates(a, n_seg, gates, S0);
+    dec_gdn_rec_seg_split(a, d_rows, 0, n_seg, 1, n_seg, S0, nullptr, 0, 0, gates);
+    int32_t* d_one = up(std::vector<int32_t>{1});
+    for (int k = 0; k < n_seg; ++k) {
+        GdnCommitLayers c;
+        c.h = a.h + (size_t) k * C; c.qkv = a.qkv + (size_t) k * C;
+        c.gate = a.gate + (size_t) k * g.h_v; c.beta = a.beta + (size_t) k * g.h_v;
+        c.state_stride = sf; c.h_stride = (size_t) n_seg * C; c.gb_stride = (size_t) n_seg * g.h_v;
+        c.C = C; c.h_k = g.h_k; c.h_v = g.h_v; c.n_layers = 1; c.n_keep = d_one;
+        c.state = st_ref[k]; c.conv_only = false;
+        gdn_commit_layers(c, S0, 16, 8);
+        c.state = st_ip[k]; c.conv_only = true;
+        gdn_commit_layers(c, S0, 16, 8);
+    }
+    bool ok = cudaStreamSynchronize(S0) == cudaSuccess;
+    for (int k = 0; k < n_seg; ++k) ok = same("state+conv", st_ref[k], st_ip[k], sf * 4) && ok;
+    std::printf("n_embd %d single_in_place %dx1 vs gdn_commit_layers: %s\n", E, n_seg, ok ? "bitwise" : "FAIL");
+    if (!ok) ++fails;
+    for (int k = 0; k < n_seg; ++k) { cudaFree(st_ref[k]); cudaFree(st_ip[k]); }
+    for (const void* p : {(const void*) d_rows, (const void*) d_one, (const void*) a.qkv, (const void*) a.conv_w,
+                          (const void*) a.x, (const void*) a.w_alpha, (const void*) a.w_beta, (const void*) a.dt,
+                          (const void*) a.ssm_a, (const void*) a.z, (const void*) a.gamma, (const void*) a.h,
+                          (const void*) a.gate, (const void*) a.beta, (const void*) a.y, (const void*) a.yq, (const void*) gates})
+        cudaFree(const_cast<void*>(p));
+}
+
 }  // namespace
 
 int main() {
@@ -194,6 +252,9 @@ int main() {
     for (const auto& m : mixes) run(qwen4, m, true, GdnGate::Sigmoid, true);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
+    run(qwen4, {1, 1, 1, 1, 1, 1, 1, 1}, false, GdnGate::Sigmoid, true);
+    run_single_in_place(qwen4, 8);
+    run_single_in_place(small, 8);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
