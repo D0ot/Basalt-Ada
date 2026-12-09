@@ -793,12 +793,16 @@ void launch_qsa_dec_attn_g(int mode, AttnArgs& a, const QsaShapes& s, int64_t n_
 }
 
 template <int G>
-void launch_qsa_dec_attn_seg_g(bool int8, const AttnArgs& a, const QsaShapes& s, int64_t n_q, cudaStream_t st) {
+void launch_qsa_dec_attn_seg_g(int kv_mode, const AttnArgs& a, const QsaShapes& s, int64_t n_q, cudaStream_t st) {
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (int8) {
+    if (kv_mode == 1) {
         constexpr size_t bytes = sizeof(ChunkSmem<1, G>);
         opt_in<2, G>(attn_chunk_v2<1, true, G>, bytes);
         launch_pdl(attn_chunk_v2<1, true, G>, grid, dim3(THREADS), bytes, st, a);
+    } else if (kv_mode == 6) {
+        constexpr size_t bytes = sizeof(ChunkSmem<6, G>);
+        opt_in<8, G>(attn_chunk_v2<6, true, G>, bytes);
+        launch_pdl(attn_chunk_v2<6, true, G>, grid, dim3(THREADS), bytes, st, a);
     } else {
         constexpr size_t bytes = sizeof(ChunkSmem<0, G>);
         opt_in<3, G>(attn_chunk_v2<0, true, G>, bytes);
@@ -844,13 +848,17 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     }
 }
 
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                       const float* q_full, float* attn_gated, void* xq) {
     if (n_q <= 0) return;
     if (s.head_dim != HD || !qsa_g_supported(s) || cap <= 0 || !scratch || !ids || !steps ||
         n_q > 65535 || t.n_rows < n_q) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported geometry, table or buffers");
+        std::exit(1);
+    }
+    if (kv_mode != 0 && kv_mode != 1 && kv_mode != 6) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported kv_mode %d (0 fp16, 1 int8, 6 nvfp4)", kv_mode);
         std::exit(1);
     }
     AttnArgs a;
@@ -864,8 +872,8 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
-    if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_seg_g<8>(int8, a, s, n_q, st);
-    else launch_qsa_dec_attn_seg_g<12>(int8, a, s, n_q, st);
+    if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_seg_g<8>(kv_mode, a, s, n_q, st);
+    else launch_qsa_dec_attn_seg_g<12>(kv_mode, a, s, n_q, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: %s", cudaGetErrorString(e));

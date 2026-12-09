@@ -4,6 +4,7 @@
 // mixed row counts at different positions, segment order shuffled against slot order; INT8 and FP16 pools; then a
 // microbench line per kernel (one segment call vs one call per segment).
 //   qsa_seg_parity [iters]
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
@@ -59,10 +60,12 @@ const int NKV = (int) S_BASE.n_head_kv, HD = (int) S_BASE.head_dim, IQ = (int) S
 const int PAGES = MAX_CELLS / P, MAXB = MAX_CELLS / 4 + 2;
 const size_t ROWS = (size_t) PAGES * NKV * P;
 
+constexpr size_t NVFP4_ROW = sizeof(k::row_nvfp4_256);
 // one slot's state of one layer
 struct Slot {
     int8_t *kq, *vq, *hkq, *hvq;
     uint16_t *ks, *vs, *hks, *hvs, *kp, *vp;
+    uint8_t *kq4, *vq4, *hkq4, *hvq4;
     int32_t* table;
     float *tail, *dead, *pooled, *snap;
     int32_t* bpos;
@@ -76,18 +79,27 @@ Slot make_slot(std::mt19937& rng) {
     x.ks = dalloc<uint16_t>(ROWS * HD / 64); x.vs = dalloc<uint16_t>(ROWS * HD / 64);
     x.hks = dalloc<uint16_t>(ROWS * HD / 64); x.hvs = dalloc<uint16_t>(ROWS * HD / 64);
     x.kp = dalloc<uint16_t>(ROWS * HD); x.vp = dalloc<uint16_t>(ROWS * HD);
+    x.kq4 = dalloc<uint8_t>(ROWS * NVFP4_ROW); x.vq4 = dalloc<uint8_t>(ROWS * NVFP4_ROW);
+    x.hkq4 = dalloc<uint8_t>(ROWS * NVFP4_ROW); x.hvq4 = dalloc<uint8_t>(ROWS * NVFP4_ROW);
     x.table = dalloc<int32_t>(PAGES);
     x.tail = dalloc<float>(TS); x.dead = dalloc<float>(ID); x.pooled = dalloc<float>((size_t) MAXB * ID);
     x.snap = dalloc<float>(TS); x.bpos = dalloc<int32_t>(1);
     std::vector<int8_t> c(ROWS * HD);
     std::vector<uint16_t> sc(ROWS * HD / 64), hp(ROWS * HD);
+    std::vector<uint8_t> fp4(ROWS * NVFP4_ROW);
+    float row_f[256];
     for (int which = 0; which < 2; ++which) {
         for (auto& v : c) v = (int8_t) ((int) (rng() % 255) - 127);
         for (auto& v : sc) v = f16(ud(rng));
         for (auto& v : hp) v = f16(nd(rng) * 0.7f);
+        for (size_t r = 0; r < ROWS; ++r) {
+            for (int d = 0; d < 256; ++d) row_f[d] = nd(rng) * 0.7f;
+            k::host_quantize_row_nvfp4_256(row_f, *reinterpret_cast<k::row_nvfp4_256*>(fp4.data() + r * NVFP4_ROW));
+        }
         up(which ? x.vq : x.kq, c);
         up(which ? x.vs : x.ks, sc);
         up(which ? x.vp : x.kp, hp);
+        up(which ? x.vq4 : x.kq4, fp4);
     }
     std::vector<int32_t> tb(PAGES);
     std::iota(tb.begin(), tb.end(), 0);
@@ -112,26 +124,32 @@ Slot clone(const Slot& a) {
     cp(b.kq, a.kq, ROWS * HD); cp(b.vq, a.vq, ROWS * HD); cp(b.hkq, a.hkq, ROWS * HD); cp(b.hvq, a.hvq, ROWS * HD);
     cp(b.ks, a.ks, ROWS * HD / 64); cp(b.vs, a.vs, ROWS * HD / 64); cp(b.hks, a.hks, ROWS * HD / 64);
     cp(b.hvs, a.hvs, ROWS * HD / 64); cp(b.kp, a.kp, ROWS * HD); cp(b.vp, a.vp, ROWS * HD);
+    cp(b.kq4, a.kq4, ROWS * NVFP4_ROW); cp(b.vq4, a.vq4, ROWS * NVFP4_ROW);
+    cp(b.hkq4, a.hkq4, ROWS * NVFP4_ROW); cp(b.hvq4, a.hvq4, ROWS * NVFP4_ROW);
     cp(b.table, a.table, PAGES); cp(b.tail, a.tail, TS); cp(b.dead, a.dead, ID); cp(b.pooled, a.pooled, (size_t) MAXB * ID);
     cp(b.snap, a.snap, TS); cp(b.bpos, a.bpos, 1);
     return b;
 }
-k::KvHostPools host_of(const Slot& x) {
+k::KvHostPools host_of(const Slot& x, int mode) {
     k::KvHostPools h;
-    h.k_q = x.hkq; h.v_q = x.hvq; h.k_scale = x.hks; h.v_scale = x.hvs;
+    if (mode == 6) { h.k_q4 = x.hkq4; h.v_q4 = x.hvq4; h.nvfp4 = true; }
+    else if (mode == 1) { h.k_q = x.hkq; h.v_q = x.hvq; h.k_scale = x.hks; h.v_scale = x.hvs; }
     return h;
 }
-k::QsaSegSlot seg_slot(const Slot& x) {
+k::QsaSegSlot seg_slot(const Slot& x, int mode) {
     k::QsaSegSlot t;
-    t.k_pool = x.kp; t.v_pool = x.vp; t.k_q = x.kq; t.v_q = x.vq; t.k_scale = x.ks; t.v_scale = x.vs;
-    t.page_table = x.table; t.host = host_of(x); t.tail = x.tail; t.dead = x.dead; t.pooled = x.pooled;
+    if (mode == 6) { t.k_q4 = x.kq4; t.v_q4 = x.vq4; t.nvfp4 = true; }
+    else if (mode == 1) { t.k_q = x.kq; t.v_q = x.vq; t.k_scale = x.ks; t.v_scale = x.vs; }
+    else { t.k_pool = x.kp; t.v_pool = x.vp; }
+    t.page_table = x.table; t.host = host_of(x, mode); t.tail = x.tail; t.dead = x.dead; t.pooled = x.pooled;
     t.tail_snap = x.snap; t.block_pos = x.bpos; t.max_cells = MAX_CELLS;
     return t;
 }
-k::QsaAttnPools pools_of(const Slot& x, bool int8) {
+k::QsaAttnPools pools_of(const Slot& x, int mode) {
     k::QsaAttnPools a;
     a.page_table = x.table;
-    if (int8) { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
+    if (mode == 6) { a.k_q4 = x.kq4; a.v_q4 = x.vq4; a.nvfp4 = true; }
+    else if (mode == 1) { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
     else { a.k_pool = x.kp; a.v_pool = x.vp; }
     return a;
 }
@@ -147,7 +165,8 @@ struct Out {
 void free_slot(Slot& x) {
     cudaFree(x.kq); cudaFree(x.vq); cudaFree(x.hkq); cudaFree(x.hvq);
     cudaFree(x.ks); cudaFree(x.vs); cudaFree(x.hks); cudaFree(x.hvs);
-    cudaFree(x.kp); cudaFree(x.vp); cudaFree(x.table);
+    cudaFree(x.kp); cudaFree(x.vp); cudaFree(x.kq4); cudaFree(x.vq4);
+    cudaFree(x.hkq4); cudaFree(x.hvq4); cudaFree(x.table);
     cudaFree(x.tail); cudaFree(x.dead); cudaFree(x.pooled); cudaFree(x.snap); cudaFree(x.bpos);
 }
 
@@ -168,12 +187,15 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
     for (int l = 0; l < NL; ++l)
         for (int i = 0; i < NSLOT; ++i) { A[l].push_back(make_slot(rng)); B[l].push_back(clone(A[l].back())); }
     std::vector<k::QsaSegSlot*> d_slots(NL);
-    for (int l = 0; l < NL; ++l) {
-        std::vector<k::QsaSegSlot> h;
-        for (const Slot& x : B[l]) h.push_back(seg_slot(x));
-        d_slots[l] = dalloc<k::QsaSegSlot>(NSLOT);
-        up(d_slots[l], h);
-    }
+    for (int l = 0; l < NL; ++l) d_slots[l] = dalloc<k::QsaSegSlot>(NSLOT);
+    auto upload_slots = [&](int mode) {
+        for (int l = 0; l < NL; ++l) {
+            std::vector<k::QsaSegSlot> h;
+            for (const Slot& x : B[l]) h.push_back(seg_slot(x, mode));
+            up(d_slots[l], h);
+        }
+    };
+    upload_slots(1);
     k::QsaSeg *d_rows = dalloc<k::QsaSeg>(MAXROWS), *d_segs = dalloc<k::QsaSeg>(NSLOT);
 
     // inputs of a window, shared by both variants
@@ -252,15 +274,17 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
         return b;
     };
     // the solo chain for segment j of layer l (the kernels the verify window runs on one sequence's rows)
-    auto solo_kv = [&](const Window& w, int j, int l, bool int8) {
+    auto solo_kv = [&](const Window& w, int j, int l, int mode) {
         Slot& x = A[l][w.slot[j]];
-        if (!int8) return;
+        if (mode == 0) return;
         k::QsaDecKvPost a = kv_args(O[0], true, w.first[j]);
-        a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = x.table; a.host = host_of(x);
+        if (mode == 6) { a.k_q4 = x.kq4; a.v_q4 = x.vq4; a.nvfp4 = true; a.kv_rot = false; }
+        else { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
+        a.page_table = x.table; a.host = host_of(x, mode);
         a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.block_pos = x.bpos; a.tail_snap = x.snap;
         k::qsa_dec_kv_post(a, w.len[j], S_, sc, cs);
     };
-    auto solo_rest = [&](const Window& w, int j, int l, bool int8) {
+    auto solo_rest = [&](const Window& w, int j, int l, int mode) {
         Slot& x = A[l][w.slot[j]];
         const int f = w.first[j], n = w.len[j];
         k::qsa_dec_q_post(q_args(O[0], f), n, S_, sc, cs);
@@ -268,7 +292,7 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
                             O[0].scores + (size_t) f * MAXB, cs);
         k::qsa_block_topk(O[0].scores + (size_t) f * MAXB, steps + f * k::kStepCount, n, MAXB, cap, S_,
                           O[0].ids + (size_t) f * cap, cs);
-        k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(x, int8), O[0].ids + (size_t) f * cap,
+        k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(x, mode), O[0].ids + (size_t) f * cap,
                         steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f, O[0].attn + (size_t) f * NH * HD, n, cs,
                         qfull + (size_t) f * NH * 2 * HD, O[0].gated + (size_t) f * NH * HD, O[0].xq + f * q8row);
     };
@@ -277,16 +301,16 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
         t.slots = d_slots[l]; t.rows = d_rows; t.segs = d_segs; t.n_rows = w.R; t.n_seg = std::min(w.R, NSLOT);   // as many entries as rows, the unused ones skipped
         return t;
     };
-    auto seg_kv = [&](const Window& w, int l, bool int8) {
-        if (!int8) return;
-        k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), w.R, S_, sc, int8, cs);
+    auto seg_kv = [&](const Window& w, int l, int mode) {
+        if (mode == 0) return;
+        k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), w.R, S_, sc, mode != 0, cs);
     };
-    auto seg_rest = [&](const Window& w, int l, bool int8) {
+    auto seg_rest = [&](const Window& w, int l, int mode) {
         const k::QsaSegTable t = seg_table(w, l);
         k::qsa_dec_q_post(q_args(O[1], 0), w.R, S_, sc, cs);
         k::qsa_block_scores_seg(t, O[1].qidx, steps, w.R, MAXB, S_, O[1].scores, cs);
         k::qsa_block_topk(O[1].scores, steps, w.R, MAXB, cap, S_, O[1].ids, cs);
-        k::qsa_dec_attn_seg(O[1].qcur, t, int8, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
+        k::qsa_dec_attn_seg(O[1].qcur, t, mode, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
                             O[1].gated, O[1].xq);
     };
     auto commit_solo = [&](const Window& w, int j) {
@@ -328,12 +352,17 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
                 cmp("host v codes", bad(a.hvq, b.hvq, ROWS * HD), tot);
                 cmp("host k scales", bad(a.hks, b.hks, ROWS * HD / 64), tot);
                 cmp("host v scales", bad(a.hvs, b.hvs, ROWS * HD / 64), tot);
+                cmp("nvfp4 k", bad(a.kq4, b.kq4, ROWS * NVFP4_ROW), tot);
+                cmp("nvfp4 v", bad(a.vq4, b.vq4, ROWS * NVFP4_ROW), tot);
+                cmp("host nvfp4 k", bad(a.hkq4, b.hkq4, ROWS * NVFP4_ROW), tot);
+                cmp("host nvfp4 v", bad(a.hvq4, b.hvq4, ROWS * NVFP4_ROW), tot);
             }
     };
 
     // ---- parity: windows of random segments
-    auto parity = [&](const char* label, int nseg, const std::vector<int>& start, int windows, bool int8,
+    auto parity = [&](const char* label, int nseg, const std::vector<int>& start, int windows, int mode,
                       int max_rows) {
+        upload_slots(mode);
         size_t tot = 0;
         std::vector<int> pos0(NSLOT, 0);
         for (int i = 0; i < NSLOT; ++i) pos0[i] = start[i % start.size()];
@@ -358,9 +387,9 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
             for (int l = 0; l < NL; ++l) {
                 for (Out& o : O) { cpy(o.kcur, kcur0, (size_t) R * NKV * HD); cpy(o.qidx, qidx0, (size_t) R * IQ * ID); }
                 // the indexer appends of a layer-0 window are the commit's to redo: the snapshot keeps the pre-window tail
-                for (int j = 0; j < w.S; ++j) { solo_kv(w, j, l, int8); solo_rest(w, j, l, int8); }
-                seg_kv(w, l, int8);
-                seg_rest(w, l, int8);
+                for (int j = 0; j < w.S; ++j) { solo_kv(w, j, l, mode); solo_rest(w, j, l, mode); }
+                seg_kv(w, l, mode);
+                seg_rest(w, l, mode);
                 ck(cudaStreamSynchronize(cs), "sync");
                 size_t d = 0;
                 cmp("kcur", bad(O[0].kcur, O[1].kcur, (size_t) R * NKV * HD), d);
@@ -374,7 +403,7 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
                 if (d) std::printf("  window %d layer %d (S %d, R %d)\n", wi, l, w.S, R);
                 tot += d;
             }
-            if (int8) {
+            if (mode != 0) {
                 // commit the window's kept rows on a restored tail, then advance
                 for (int j = 0; j < w.S; ++j) commit_solo(w, j);
                 commit_seg(w);
@@ -388,15 +417,17 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
         }
         cmp_state(tot, true);
         if (tot) ++g_fail;
-        std::printf("%-30s S %d %s, %d windows, %d rows: %s\n", label, nseg, int8 ? "int8" : "fp16", windows, rows_total,
+        const char* mname = mode == 6 ? "nvfp4" : mode == 1 ? "int8" : "fp16";
+        std::printf("%-30s S %d %-5s, %d windows, %d rows: %s\n", label, nseg, mname, windows, rows_total,
                     tot ? "FAIL" : "bitwise");
     };
-    for (int mode = 1; mode >= 0; --mode) {
+    for (int mode : {6, 1, 0}) {
         parity("one sequence", 1, {1700}, 24, mode, 8);
         parity("two, one at cell 0", 2, {0, 3000}, 24, mode, 12);
         parity("five, around the width", 5, {5, 2040, 2049, 2300, 5000}, 24, mode, 14);
         parity("eight, mixed", 8, {0, 1, 2047, 2051, 3333, 4096, 5400, 100}, 24, mode, 16);
     }
+    upload_slots(1);
 
     // ---- microbench: a fixed window of 5 segments (8 rows) and of 8 segments (8 rows), one call vs one per segment
     for (int nseg : {2, 5, 8}) {
@@ -423,8 +454,8 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
             cudaEventElapsedTime(&ms, e0, e1);
             return 1e3 * ms / iters;
         };
-        const double kv_s = time([&] { for (int j = 0; j < nseg; ++j) solo_kv(w, j, 0, true); });
-        const double kv_g = time([&] { seg_kv(w, 0, true); });
+        const double kv_s = time([&] { for (int j = 0; j < nseg; ++j) solo_kv(w, j, 0, 1); });
+        const double kv_g = time([&] { seg_kv(w, 0, 1); });
         const double sc_s = time([&] {
             for (int j = 0; j < nseg; ++j)
                 k::qsa_block_scores(A[0][j].pooled, A[0][j].dead, O[0].qidx + (size_t) w.first[j] * IQ * ID,
@@ -434,14 +465,14 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
         const double at_s = time([&] {
             for (int j = 0; j < nseg; ++j) {
                 const int f = w.first[j];
-                k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(A[0][j], true), O[0].ids + (size_t) f * cap,
+                k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(A[0][j], 1), O[0].ids + (size_t) f * cap,
                                 steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f, O[0].attn + (size_t) f * NH * HD,
                                 w.len[j], cs, qfull + (size_t) f * NH * 2 * HD, O[0].gated + (size_t) f * NH * HD,
                                 O[0].xq + f * q8row);
             }
         });
         const double at_g = time([&] {
-            k::qsa_dec_attn_seg(O[1].qcur, t, true, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
+            k::qsa_dec_attn_seg(O[1].qcur, t, 1, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
                                 O[1].gated, O[1].xq);
         });
         const double cm_s = time([&] { for (int j = 0; j < nseg; ++j) commit_solo(w, j); });

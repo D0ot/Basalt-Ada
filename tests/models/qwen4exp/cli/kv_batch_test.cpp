@@ -22,14 +22,21 @@ int main() {
         check(kv_batch_refusal(kv, 0).empty(), "no batch takes any format");
     }
     const std::string r = kv_batch_refusal("k8v4", 8);
-    check(has(r, "--kv k8v4") && has(r, "8 slots") && has(r, "parallel") && has(r, "--kv int8") && has(r, "resident --kv fp16"),
+    check(has(r, "--kv k8v4") && has(r, "8 slots") && has(r, "parallel") && has(r, "--kv int8") &&
+          has(r, "resident --kv fp16") && has(r, "resident --kv nvfp4"),
           "k8v4 with slots is refused by name, with the formats that work");
-    const std::string r_nv = kv_batch_refusal("nvfp4", 4);
-    check(has(r_nv, "--kv nvfp4") && has(r_nv, "4 slots") && has(r_nv, "--kv int8"),
-          "nvfp4 with slots is refused by name, with the formats that work");
-    check(kv_batch_refusal("fp16", 2).empty(), "a resident fp16 runs with slots");
-    check(!kv_batch_refusal("q4_0", 2).empty() && !kv_batch_refusal("nvfp4", 2).empty() &&
-          !kv_batch_refusal("k8v4", 2).empty(),
-          "the other formats are refused too");
+    check(kv_batch_refusal("int8", 4, 32768).empty(), "streamed int8 runs with slots");
+    check(kv_batch_refusal("fp16", 2, 0).empty(), "a resident fp16 runs with slots");
+    check(!kv_batch_refusal("fp16", 2, 32768).empty(), "a streamed fp16 with slots is refused");
+    check(kv_batch_refusal("nvfp4", 2, 0, false).empty(), "a resident unrotated nvfp4 runs with slots");
+    check(kv_batch_refusal("nvfp4", 8, 0, false).empty(), "a resident unrotated nvfp4 runs with 8 slots");
+    const std::string r_nv_str = kv_batch_refusal("nvfp4", 4, 32768, false);
+    check(has(r_nv_str, "--kv nvfp4") && has(r_nv_str, "4 slots") && has(r_nv_str, "--kv int8"),
+          "streamed nvfp4 with slots is refused by name");
+    const std::string r_nv_rot = kv_batch_refusal("nvfp4", 2, 0, true);
+    check(has(r_nv_rot, "rotated --kv nvfp4") && has(r_nv_rot, "2 slots"),
+          "rotated nvfp4 with slots is refused by name");
+    check(!kv_batch_refusal("q4_0", 2).empty() && !kv_batch_refusal("k8v4", 2).empty(),
+          "q4_0 and k8v4 are refused with slots");
     return failures == 0 ? 0 : 1;
 }

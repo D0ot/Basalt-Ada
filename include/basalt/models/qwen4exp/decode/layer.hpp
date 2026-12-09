@@ -266,6 +266,14 @@ struct QsaState {
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
 };
 
+/// The state's K/V format as the `kv_mode` codes of the attention kernels (`qsa_dec_attn.cu`'s `kv_mode_of`):
+/// 0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4.
+inline int qsa_kv_mode_code(const QsaState& st) {
+    if (st.kv_nvfp4) return 6;
+    if (st.kv_q4) return 5;
+    return st.kv_int8 ? 1 : 0;
+}
+
 /// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats) is identical in every QSA layer.  `with_rope = false` sizes a
 /// state that borrows it; `share_rope` points `st` at another state's table instead of building a copy (the session
 /// builds it once, in the first QSA layer).

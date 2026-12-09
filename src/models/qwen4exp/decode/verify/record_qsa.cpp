@@ -55,9 +55,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // cache keeps the per-token path, which writes the host copy.
     const bool fused_q4 = !fused_pre && st.kv_q4 && st.kv_rot && st.kv_mode == 0 && st.host.k_q4 == nullptr &&
                           qsa_dec_fused_supported(s);
-    // --kv nvfp4 in the same prelude (resident or --kv-resident streamed, unrotated by default or rotated via
-    // BASALT_NVFP4_ROT=1): append_nvfp4_row writes both the VRAM slot and host.k_q4/v_q4 in one launch.
-    const bool fused_nvfp4 = !fused_pre && !v_.batch_rec_ && st.kv_nvfp4 && qsa_dec_fused_supported(s);
+    // --kv nvfp4 in the same prelude (solo: resident or --kv-resident streamed; batch windows: resident unrotated
+    // mode 6 via QsaSegSlot's k_q4/v_q4): append_nvfp4_row writes the slot's 4-bit pools in one launch.
+    const bool fused_nvfp4 = !fused_pre && st.kv_nvfp4 &&
+                             (!v_.batch_rec_ || (!st.kv_rot && st.kv_mode == 0)) && qsa_dec_fused_supported(s);
     const bool fused_4b = fused_q4 || fused_nvfp4;
     auto kv_post_args = [&] {
         QsaDecKvPost kp;
@@ -79,7 +80,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // a batch window's rows are different sequences: the per-slot pointers come from the layer's table
     const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
     auto kv_post = [&](const QsaDecKvPost& a, cudaStream_t q) {
-        if (v_.batch_rec_) qsa_dec_kv_post_seg(a, seg_tab, (int) n, s, rope_scaling(), st.kv_int8, q);
+        if (v_.batch_rec_) qsa_dec_kv_post_seg(a, seg_tab, (int) n, s, rope_scaling(), st.kv_int8 || st.kv_nvfp4, q);
         else qsa_dec_kv_post(a, n, s, rope_scaling(), q);
     };
     auto q_post_args = [&] {
@@ -269,9 +270,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         stamp(cur_step, 12);
-        attn_q8 = true;
-        qsa_dec_attn_seg(v_.qcur_, seg_tab, st.kv_int8, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
-                         v_.qfull_, v_.attn32_, v_.xq_);
+        gated_merge = !st.kv_rot && !st.kv_hybrid;
+        attn_q8 = gated_merge;
+        qsa_dec_attn_seg(v_.qcur_, seg_tab, qsa_kv_mode_code(st), v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_,
+                         v_.attn_, n, cs, gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
+                         gated_merge ? v_.xq_ : nullptr);
     } else {
     {
         {
