@@ -396,6 +396,12 @@ window, the non-causal draft block, top-k candidates and the candidate-path sele
 proposed tokens), the gated attention and the GDN output gate. Licensed under the Apache License, Version 2.0,
 reproduced above.
 
+The Qwen4 prompt path's BF16 indexer block scorer (block_scores_bf16_kernel in
+src/models/qwen4exp/kernels/qsa_select.cu) is adapted from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh,
+and its partitioned radix top-k (src/models/qwen4exp/kernels/qsa_topk_part.cu) from ninfer's
+src/ops/softmax_attention/qsa/indexer/select.cuh, indexer/rtx5090/radix.cuh and
+src/ops/softmax_attention/kernels/topk_512.cuh. Licensed under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.

@@ -132,6 +132,50 @@ int main(int argc, char** argv) {
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
     }
 
+    // ---- Single-pass BF16 MMA prompt block scorer (`qsa_block_scores_bf16`) parity & FP8 guard check
+    if (k::qsa_block_scores_bf16_ready(S_)) {
+        const bool fp8_refused = !k::qsa_block_scores_bf16(d_pooled, d_dead, d_q, d_steps, 1, MAXB, S_, d_a, st, 64, true);
+        g_fail += !fp8_refused;
+        std::printf("%-30s BF16 MMA idx_fp8=true fallback guard: %s\n", "qsa_block_scores_bf16",
+                    fp8_refused ? "refused ok" : "FAIL");
+        for (const Case& c : cases) {
+            std::vector<float> q((size_t) c.nq * IQ * ID);
+            for (auto& x : q) x = nd(rng);
+            std::vector<int32_t> steps((size_t) c.nq * k::kStepCount, 0);
+            for (int i = 0; i < c.nq; ++i) {
+                steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
+                steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
+                steps[i * k::kStepCount + k::kStepWidth] = 1;
+            }
+            up(d_q, q);
+            up(d_steps, steps);
+            const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
+            ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
+            ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
+            const bool ran = k::qsa_block_scores_bf16(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_a, st, active, false);
+            k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active, false, false);
+            ck(cudaStreamSynchronize(st), "sync bf16");
+            const auto got = down(d_a, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB);
+            double max_rel = 0;
+            bool tail_exact = ran, finite_ok = ran;
+            for (int i = 0; ran && i < c.nq; ++i) {
+                for (int b = 0; b <= c.nbid[i]; ++b) {
+                    const float gv = got[(size_t) i * MAXB + b], rv = ref[(size_t) i * MAXB + b];
+                    if (!std::isfinite(gv)) { finite_ok = false; break; }
+                    if (b == c.nbid[i]) {
+                        tail_exact = tail_exact && (gv == rv);
+                    } else {
+                        max_rel = std::max(max_rel, std::fabs((double) gv - (double) rv) / std::max(1.0, std::fabs((double) rv)));
+                    }
+                }
+            }
+            const bool ok = ran && finite_ok && tail_exact && max_rel < 2.0e-2;
+            g_fail += !ok;
+            std::printf("[BF16] %-23s tail=%s, max rel vs FP32 %.3g  %s\n", c.label,
+                        tail_exact ? "bitwise" : "DIFFERS", max_rel, ok ? "ok" : "FAIL");
+        }
+    }
+
     // ---- FP8 E4M3 (`QsaIdxFp8Row`, 144 B/row) pooled block keys parity across decode, reference, segment, and TC
     {
         std::vector<k::QsaIdxFp8Row> pooled_fp8((size_t) MAXB);
