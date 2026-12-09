@@ -400,8 +400,7 @@ bool enabled() {
     return available() && g.n_embd == 2560 && g.n_ff == 640;
 }
 bool requested() {
-    const auto& g = basalt::core::active_geometry();
-    return available() && g.n_embd == 2560 && g.n_ff == 640;
+    return available();
 }
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }

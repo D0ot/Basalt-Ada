@@ -395,11 +395,14 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool MIX = GU && WU != WT;
+    constexpr bool SB256 = WT != T_Q2_0 && WT != T_IQ4_NL;
     constexpr int TR = tile_rows(WW), WR = weight_rows(WW);
     constexpr int WT_BYTES = WR * WLD, WS_FLOATS = WR * 4, ACT_STAGE = TR * AB;
-    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;   // 64-value stages along K
-    constexpr int NFB = (GU ? 1280 : 2560) / WR;          // weight-row blocks per tile
-    constexpr int ACT_LD = NS * AB;                       // bytes per activation row: 3200 (a token), 800 (a row's H)
+    const int k_dim = GU ? geo.n_embd : geo.n_ff;
+    const int ns = k_dim / 64;                                        // 64-value stages along K
+    const int nfb = (GU ? 2 * geo.n_ff : geo.n_embd) / WR;            // weight-row blocks per tile
+    const size_t act_ld = (size_t) ns * AB;                           // bytes per activation row (a token, or a row's H)
+    const size_t ha_ld = (size_t) (geo.n_ff / 64) * AB;
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT) || (MIX && per16(WU));
     extern __shared__ __align__(16) uint8_t smem[];
@@ -438,10 +441,10 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
     const int ur = dec ? tid >> 1 : 0, uj = tid & 1;
     const bool urow = MIX && (ur & 8);                            // a mixed layer: this thread decodes an up row
     const int bs = MIX ? (urow ? block_bytes(WU) : BS) : BS;
-    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
+    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * nfb;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
-        const int2 tl = tb.tiles[t0 + w / NFB];
-        const int fb = w % NFB, e = tl.x, row0 = tl.y;
+        const int2 tl = tb.tiles[t0 + w / nfb];
+        const int fb = w % nfb, e = tl.x, row0 = tl.y;
         if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
         const int nrows = min(TR, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
@@ -451,18 +454,19 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                                        (size_t) (fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * (urow ? geo.up_row : geo.gu_row)
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
         auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
-            if (GU) return wrow + (s >> 2) * bs;
+            if constexpr (SB256) return wrow + (s >> 2) * bs;
             return WT == T_IQ4_NL ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
-        auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
+        auto sub = [&](int s) { return SB256 ? 2 * (s & 3) + uj : uj; };
         // the weight bytes into L2 ahead of the register loads (one stage ahead only - less than a DRAM round trip):
         // gate/up PF super-blocks ahead (the row's two threads take a block's first and last line), down the whole row
-        // slice at once (180 or 360 bytes a row)
+        // slice at once
         constexpr int PF = 2;
+        const int nsb = k_dim / 256;
         auto prefetch_sb = [&](int sb) {
-            if (dec && sb < GU_ROWS_K / 256) pf_l2(wrow + sb * bs + (uj ? bs - 1 : 0));
+            if (dec && sb < nsb) pf_l2(wrow + sb * bs + (uj ? bs - 1 : 0));
         };
-        if (GU) {
+        if constexpr (GU) {
 #pragma unroll
             for (int sb = 0; sb < PF; ++sb) prefetch_sb(sb);
         } else if (dec) {
@@ -477,7 +481,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
             uint8_t* st = stages + (s % ASTAGES) * ACT_STAGE;
             for (int c = tid; c < TR * 5; c += THREADS) {
                 const int r = c / 5, q = c % 5;
-                if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + s * AB + q * 16);
+                if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * act_ld + (size_t) s * AB + q * 16);
             }
         };
         auto put = [&](const uint32_t (&raw)[5], int buf) {
@@ -493,7 +497,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
         };
 #pragma unroll
         for (int s = 0; s < ASTAGES - 1; ++s) {
-            if (s < NS) load_act(s);
+            if (s < ns) load_act(s);
             cp_commit();
         }
         uint32_t raw[5] = {0, 0, 0, 0, 0};
@@ -513,10 +517,10 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
             for (int n = 0; n < 2; ++n)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
-        for (int s = 0; s < NS; ++s) {
+        for (int s = 0; s < ns; ++s) {
             cp_wait<ASTAGES - 2>();
             __syncthreads();
-            if (s + ASTAGES - 1 < NS) load_act(s + ASTAGES - 1);
+            if (s + ASTAGES - 1 < ns) load_act(s + ASTAGES - 1);
             cp_commit();
             if (GU && (s & 3) == 0) prefetch_sb((s >> 2) + PF);
             if (on0) {
@@ -568,9 +572,9 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
             }
             // the next stage's weights (into the other buffer, read after the next barrier).  (Decoding them before
             // this stage's products instead was slower.)
-            if (s + 1 < NS) {
+            if (s + 1 < ns) {
                 put(raw, (s + 1) & 1);
-                if (dec && s + 2 < NS) load(s + 2);
+                if (dec && s + 2 < ns) load(s + 2);
             }
         }
         if (!on0) continue;
@@ -596,7 +600,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if (r < nrows) {
-                        uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (blk >> 1) * AB;
+                        uint8_t* o = out + (size_t) (row0 + r) * ha_ld + (blk >> 1) * AB;
                         const int hh = blk & 1;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) __float2int_rn(h[i] * inv);
@@ -613,7 +617,9 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         const int r = nb0 + 8 * n + 2 * tig + (q & 1);
-                        if (r < nrows) dm[(size_t) (row0 + r) * 2560 + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = acc[i][n][q];
+                        if (r < nrows)
+                            dm[(size_t) (row0 + r) * (size_t) geo.n_embd + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] =
+                                acc[i][n][q];
                     }
                 }
         }
@@ -637,30 +643,26 @@ constexpr int V2_SMEM_MAX = 99 * 1024;                     // dynamic shared mem
 // gate/up: d_w's factor on the super-block's d
 __host__ __device__ constexpr float v2_dsf(int t) { return t == T_IQ3_XXS ? 0.25f : t == T_IQ3_S ? 1.0f : 0.125f; }
 template <int WT, bool GU> struct V2 {
-    static constexpr int K = GU ? GU_ROWS_K : D_ROWS_K;
-    static constexpr int NC = K / 128;                      // chunks
-    // raw bytes of a row per unit: gate/up a 256-value super-block, down a 128-value chunk of 18-byte blocks
-    static constexpr int RB = GU ? block_bytes(WT) : (WT == T_Q2_0 ? 2 : 4) * 18;
-    static constexpr int CPR = GU ? 2 : 1;                  // chunks per unit
-    static constexpr int NU = NC / CPR;
+    static constexpr bool SB256 = WT != T_Q2_0 && WT != T_IQ4_NL;
+    // raw bytes of a row per unit: a 256-value super-block (2 chunks), or a 128-value chunk of 18-byte blocks (1 chunk)
+    static constexpr int RB = SB256 ? block_bytes(WT) : (WT == T_Q2_0 ? 2 : 4) * 18;
+    static constexpr int CPR = SB256 ? 2 : 1;               // chunks per unit
     // the raw copies' granularity: 16 bytes, or 4 where a unit and its offset within 16 would not fit a slot
     static constexpr int CG = RB + 14 <= 112 ? 16 : 4;
     // bytes per row of a raw buffer: >= RB + CG - 2 (the blobs are 2-byte aligned), a multiple of 16, 20 or 28 words
     // (rows g = 0..7 of a decode load fall in distinct banks)
     static constexpr int SLOT = RB + CG - 2 <= 80 ? 80 : 112;
     static constexpr int NP = SLOT / CG;
-    static constexpr bool P16 = GU && per16(WT);            // a scale per 16 values: two m16n8k16 per sub-block
-    static constexpr int NFB = (GU ? 1280 : 2560) / V2_WR;  // items per routed-row pair of tiles
-    static constexpr int ACT_LD = K / 64 * AB;              // bytes per activation row (a token, or a row of H)
+    static constexpr bool P16 = SB256 && per16(WT);         // a scale per 16 values: two m16n8k16 per sub-block
     static constexpr int OFF_RAW = 2 * V2_ACT;
     static constexpr int RAWBUF = V2_WR * SLOT;
     static constexpr int OFF_SROW = OFF_RAW + 2 * RAWBUF;
     static constexpr int OFF_GRID = OFF_SROW + V2_NR * 4;
     // the codebook in shared memory when it fits, else read from global memory
-    static constexpr int GSM = GU && OFF_GRID + grid_bytes(WT) + 16 <= V2_SMEM_MAX ? grid_bytes(WT) : 0;
+    static constexpr int GSM = SB256 && OFF_GRID + grid_bytes(WT) + 16 <= V2_SMEM_MAX ? grid_bytes(WT) : 0;
     static constexpr int OFF_MISC = OFF_GRID + GSM;
     static constexpr int SMEM = OFF_MISC + 16;
-    static_assert(SLOT >= RB + CG - 2 && SLOT % 16 == 0 && NC % CPR == 0 && SMEM <= V2_SMEM_MAX, "v2 layout");
+    static_assert(SLOT >= RB + CG - 2 && SLOT % 16 == 0 && SMEM <= V2_SMEM_MAX, "v2 layout");
     static_assert(V2_WR * NP % V2_THREADS == 0 && V2_NR * 12 % V2_THREADS == 0, "v2 copy loops");
     static_assert(8 * V2_NR * 4 <= V2_ACT, "the H scale exchange fits in a chunk stage");
 };
@@ -678,8 +680,13 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
     int* misc = (int*) (smem + C::OFF_MISC);                   // [0] an item, [1] the next item
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2;
     const uint32_t t = lane & 3;
+    const int k_dim = GU ? geo.n_embd : geo.n_ff;
+    const int nc = k_dim / 128, nu = nc / C::CPR;
+    const int nfb = (GU ? 2 * geo.n_ff : geo.n_embd) / V2_WR;
+    const size_t act_ld = (size_t) (k_dim / 64) * AB;
+    const size_t ha_ld = (size_t) (geo.n_ff / 64) * AB;
     [[maybe_unused]] const uint32_t* sgrid = nullptr;
-    if constexpr (GU) {
+    if constexpr (C::SB256) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         if constexpr (C::GSM > 0) {
             for (int i = tid; i < C::GSM / 4; i += V2_THREADS) ((uint32_t*) (smem + C::OFF_GRID))[i] = gs[i];
@@ -689,11 +696,11 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         }
     }
     [[maybe_unused]] uint32_t kv[4] = {0, 0, 0, 0};
-    if constexpr (!GU) {
+    if constexpr (WT == T_IQ4_NL) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
     }
-    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * C::NFB;
+    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * nfb;
     // ldsm4 of a pair of n8 tiles: lanes 0-7 tile 2p bytes 0-15, 8-15 tile 2p bytes 16-31, 16-31 the same of 2p + 1
     const int b_lane = ((lane & 7) + 8 * (lane >> 4)) * V2_CSTR + 16 * ((lane >> 3) & 1);
     // local weight row r of item block f: gate/up - feature 128 f + 8 (r >> 4) + (r & 7), its up row when bit 3 is set
@@ -712,8 +719,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
     __syncthreads();                                            // misc[0], the codebook
     int w = misc[0];
     while (w < nwork) {
-        const int2 tl = tb.tiles[t0 + w / C::NFB];
-        const int fb = w % C::NFB, e = tl.x, row0 = tl.y;
+        const int2 tl = tb.tiles[t0 + w / nfb];
+        const int fb = w % nfb, e = tl.x, row0 = tl.y;
         if (((row0 - tb.off[e]) & (V2_NR - 1)) != 0) {         // the second tile of an item: the next one
             __syncthreads();                                    // every thread has read misc[0]
             if (tid == 0) misc[0] = atomicAdd(ctr, 1);
@@ -736,17 +743,23 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         const uint8_t* myrow = row_ptr(blob, fb, tid);
         __syncthreads();                                        // srow
 
+        auto load_raw_step = [&](int dst, int u, int k) {
+            const int idx = tid + k * V2_THREADS, r = idx / C::NP, p = idx - r * C::NP;
+            const uint8_t* a = row_ptr(blob, fb, r) + u * C::RB;
+            const uint32_t mis = (uint32_t) (uintptr_t) a & (C::CG - 1u);
+            if (p < (int) ((mis + C::RB + C::CG - 1) / C::CG)) {
+                if constexpr (C::CG == 16) cp16(smem + dst + r * C::SLOT + 16 * p, a - mis + 16 * p);
+                else cp4(smem + dst + r * C::SLOT + C::CG * p, a - mis + C::CG * p);
+            }
+        };
         auto load_raw = [&](int u) {                            // unit u of every row into buffer u & 1
             const int dst = C::OFF_RAW + (u & 1) * C::RAWBUF;
+            if constexpr (C::NP <= 8) {
 #pragma unroll
-            for (int k = 0; k < V2_WR * C::NP / V2_THREADS; ++k) {
-                const int idx = tid + k * V2_THREADS, r = idx / C::NP, p = idx - r * C::NP;
-                const uint8_t* a = row_ptr(blob, fb, r) + u * C::RB;
-                const uint32_t mis = (uint32_t) (uintptr_t) a & (C::CG - 1u);
-                if (p < (int) ((mis + C::RB + C::CG - 1) / C::CG)) {
-                    if constexpr (C::CG == 16) cp16(smem + dst + r * C::SLOT + 16 * p, a - mis + 16 * p);
-                    else cp4(smem + dst + r * C::SLOT + C::CG * p, a - mis + C::CG * p);
-                }
+                for (int k = 0; k < V2_WR * C::NP / V2_THREADS; ++k) load_raw_step(dst, u, k);
+            } else {
+#pragma unroll 4
+                for (int k = 0; k < V2_WR * C::NP / V2_THREADS; ++k) load_raw_step(dst, u, k);
             }
         };
         auto load_act = [&](int c) {                            // chunk c of every routed row into stage c & 1
@@ -755,7 +768,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
             for (int k = 0; k < V2_NR * 12 / V2_THREADS; ++k) {
                 const int idx = tid + k * V2_THREADS, r = idx / 12, p = idx - r * 12;
                 if (r >= nrows) break;
-                const uint8_t* s = act + (size_t) srow[r] * C::ACT_LD + (size_t) (2 * c) * AB;
+                const uint8_t* s = act + (size_t) srow[r] * act_ld + (size_t) (2 * c) * AB;
                 if (p < 8) cp16(smem + so + r * V2_CSTR + 16 * p, s + (p >> 2) * AB + 16 * (p & 3));
                 else cp4(smem + so + V2_NR * V2_CSTR + 4 * ((p - 8) * V2_NR + r),
                          s + ((p - 8) >> 1) * AB + 64 + 4 * (p & 1));
@@ -766,7 +779,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         cp_commit();
 #pragma unroll
         for (int u = 1; u <= V2_PF; ++u)
-            if (u < C::NU) prefetch_unit(myrow, u);
+            if (u < nu) prefetch_unit(myrow, u);
 
         float acc[2][16][4];
 #pragma unroll
@@ -778,27 +791,27 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         uint32_t pr[2][2];                                      // the unit's rows in shared memory
         [[maybe_unused]] float dd[2][2];                        // gate/up: the super-block's d times v2_dsf
 #pragma unroll 1
-        for (int c = 0; c < C::NC; ++c) {
+        for (int c = 0; c < nc; ++c) {
             cp_wait<0>();
             __syncthreads();                                    // chunk c landed; chunk c - 1 is done everywhere
-            if (c + 1 < C::NC) {
+            if (c + 1 < nc) {
                 load_act(c + 1);
                 if ((c + 1) % C::CPR == 0) {
                     const int u = (c + 1) / C::CPR;
                     load_raw(u);
-                    if (u + V2_PF < C::NU) prefetch_unit(myrow, u + V2_PF);
+                    if (u + V2_PF < nu) prefetch_unit(myrow, u + V2_PF);
                 }
             }
             cp_commit();
             if (c == 1) {                                       // the next item's first units into L2
                 const int wn = misc[1];
                 if (wn < nwork) {
-                    const int2 tn = tb.tiles[t0 + wn / C::NFB];
+                    const int2 tn = tb.tiles[t0 + wn / nfb];
                     if (((tn.y - tb.off[tn.x]) & (V2_NR - 1)) == 0) {
-                        const uint8_t* nrow = row_ptr(b.blob[tn.x - b.e0], wn % C::NFB, tid);
+                        const uint8_t* nrow = row_ptr(b.blob[tn.x - b.e0], wn % nfb, tid);
 #pragma unroll
                         for (int u = 0; u < V2_PF; ++u)
-                            if (u < C::NU) prefetch_unit(nrow, u);
+                            if (u < nu) prefetch_unit(nrow, u);
                     }
                 }
             }
@@ -810,7 +823,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     for (int hh = 0; hh < 2; ++hh) {
                         pr[i][hh] = C::OFF_RAW + (u & 1) * C::RAWBUF + (32 * warp + 16 * i + 8 * hh + g) * C::SLOT +
                                     ((lo4[i][hh] + u * C::RB) & (C::CG - 1u));
-                        if constexpr (GU) dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * v2_dsf(WT);
+                        if constexpr (C::SB256) dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * v2_dsf(WT);
                     }
             }
             const int so = (c & 1) * V2_ACT;
@@ -827,8 +840,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     for (int hh = 0; hh < 2; ++hh) {
                         uint32_t lo, hi;
                         float d0, d1;
-                        v2_dec<WT>(smem, pr[i][hh], GU ? 4 * (c & 1) + j : j, t, sgrid, kv, GU ? dd[i][hh] : 0.0f, lo,
-                                   hi, d0, d1);
+                        v2_dec<WT>(smem, pr[i][hh], C::SB256 ? 4 * (c & 1) + j : j, t, sgrid, kv,
+                                   C::SB256 ? dd[i][hh] : 0.0f, lo, hi, d0, d1);
                         a[i][hh] = lo;
                         a[i][2 + hh] = hi;
                         dw[i][hh] = d0;
@@ -882,7 +895,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         if constexpr (GU) {
             // SwiGLU of feature 128 fb + 16 warp + 8 i + g; H per routed row and 32 features (warps 2k and 2k + 1):
             // each warp's max over its 16, exchanged through the chunk stage the last chunk did not use
-            float* sam = (float*) (smem + (C::NC & 1) * V2_ACT);   // [warp][routed row]
+            float* sam = (float*) (smem + (nc & 1) * V2_ACT);      // [warp][routed row]
 #pragma unroll
             for (int n = 0; n < 16; ++n)
 #pragma unroll
@@ -910,7 +923,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     const float am = fmaxf(acc[0][n][2 + cc], sam[(warp ^ 1) * V2_NR + r]);
                     if (r < nrows) {
                         const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-                        uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (blk >> 1) * AB;
+                        uint8_t* o = out + (size_t) (row0 + r) * ha_ld + (blk >> 1) * AB;
 #pragma unroll
                         for (int i = 0; i < 2; ++i)
                             o[32 * hh + 16 * (warp & 1) + 8 * i + g] =
@@ -927,7 +940,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     for (int q = 0; q < 4; ++q) {
                         const int r = 8 * n + 2 * (int) t + (q & 1);
                         if (r < nrows)
-                            dm[(size_t) (row0 + r) * 2560 + V2_WR * fb + 32 * warp + 16 * i + 8 * (q >> 1) + g] =
+                            dm[(size_t) (row0 + r) * (size_t) geo.n_embd + V2_WR * fb + 32 * warp + 16 * i + 8 * (q >> 1) + g] =
                                 acc[i][n][q];
                     }
         }
@@ -999,7 +1012,9 @@ const DevInfo& dev_info() {
     int occ = 1 << 20;
     d.ok = setup_one<T_IQ2_XXS, true>(occ) && setup_one<T_IQ2_XS, true>(occ) && setup_one<T_IQ2_S, true>(occ) &&
            setup_one<T_IQ3_XXS, true>(occ) && setup_one<T_IQ3_S, true>(occ) && setup_one<T_IQ4_XS, true>(occ) &&
-           setup_one<T_Q2_0, false>(occ) && setup_one<T_IQ4_NL, false>(occ);
+           setup_one<T_Q2_0, false>(occ) && setup_one<T_IQ4_NL, false>(occ) &&
+           setup_one<T_IQ2_XXS, false>(occ) && setup_one<T_IQ2_XS, false>(occ) && setup_one<T_IQ2_S, false>(occ) &&
+           setup_one<T_IQ3_XXS, false>(occ) && setup_one<T_IQ3_S, false>(occ) && setup_one<T_IQ4_XS, false>(occ);
     d.occ = d.ok ? occ : 1;
     int mocc = 1 << 20;
     d.mix_ok = d.ok;
@@ -1029,7 +1044,8 @@ int v2_occ() {
         int occ = 1 << 20;
         if (setup_v2<T_IQ2_XXS, true>(occ) && setup_v2<T_IQ2_XS, true>(occ) && setup_v2<T_IQ2_S, true>(occ) &&
             setup_v2<T_IQ3_XXS, true>(occ) && setup_v2<T_IQ3_S, true>(occ) && setup_v2<T_Q2_0, false>(occ) &&
-            setup_v2<T_IQ4_NL, false>(occ)) {
+            setup_v2<T_IQ4_NL, false>(occ) && setup_v2<T_IQ2_XXS, false>(occ) && setup_v2<T_IQ2_XS, false>(occ) &&
+            setup_v2<T_IQ2_S, false>(occ) && setup_v2<T_IQ3_XXS, false>(occ) && setup_v2<T_IQ3_S, false>(occ)) {
             d.v2 = 1;
             d.v2_occ = occ;
         } else {
@@ -1046,10 +1062,22 @@ int* v2_counters(const void* scratch, int64_t n, int n_expert) {
     return (int*) ((uint8_t*) const_cast<void*>(scratch) + at);
 }
 
+bool geom_ok(int n_embd, int n_ff) {
+    return (n_embd == 2560 && n_ff == 640) || (n_embd == 2048 && n_ff == 512);
+}
+void resolve_geom(int& n_embd, int& n_ff) {
+    if (n_embd <= 0 || n_ff <= 0) {
+        const auto& ag = basalt::core::active_geometry();
+        if (n_embd <= 0) n_embd = (int) ag.n_embd;
+        if (n_ff <= 0) n_ff = (int) ag.n_ff;
+    }
+}
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
 }
-bool d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
+bool d_covered(int t, int n_ff) {
+    return t == T_Q2_0 || t == T_IQ4_NL || ((n_ff % 256) == 0 && gu_covered(t));
+}
 
 template <int T, bool GU, int TU = T>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
@@ -1078,7 +1106,9 @@ void launch_v2(unsigned grid, const Batch& b, const NativeGeom& g, const Tables&
 bool v2_gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S;
 }
-bool v2_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
+bool v2_d_covered(int t, int n_ff) {
+    return t == T_Q2_0 || t == T_IQ4_NL || ((n_ff % 256) == 0 && v2_gu_covered(t));
+}
 
 // The work item's shape for a layer of `n` routed rows over `n_expert` experts: 128 routed rows when an expert has
 // about one such tile (56 to 112 rows on average), else 64.
@@ -1089,18 +1119,20 @@ int pick_ww(int64_t n, int n_expert) {
 
 }  // namespace
 
-bool native_supported(int gu_type, int d_type, int up_type) {
-    const auto& g = basalt::core::active_geometry();
-    if (g.n_embd != 2560 || g.n_ff != 640) return false;
+bool native_supported(int gu_type, int d_type, int up_type, int n_embd, int n_ff) {
+    resolve_geom(n_embd, n_ff);
+    if (!geom_ok(n_embd, n_ff)) return false;
     if (up_type >= 0 && up_type != gu_type)
-        return requested() && mix_covered(gu_type, up_type) && d_covered(d_type) && dev_info().mix_ok;
-    return requested() && gu_covered(gu_type) && d_covered(d_type) && dev_info().ok;
+        return requested() && mix_covered(gu_type, up_type) && d_covered(d_type, n_ff) && dev_info().mix_ok;
+    return requested() && gu_covered(gu_type) && d_covered(d_type, n_ff) && dev_info().ok;
 }
 
 void native_v2_override(int mode) { g_v2_override.store(mode); }
 bool native_v2_ready() { return v2_occ() > 0; }
-bool native_v2_covers(int gu_type, int d_type, int up_type) {
-    return ((up_type < 0 || up_type == gu_type) && v2_gu_covered(gu_type)) || v2_d_covered(d_type);
+bool native_v2_covers(int gu_type, int d_type, int up_type, int n_embd, int n_ff) {
+    resolve_geom(n_embd, n_ff);
+    if (!geom_ok(n_embd, n_ff)) return false;
+    return ((up_type < 0 || up_type == gu_type) && v2_gu_covered(gu_type)) || v2_d_covered(d_type, n_ff);
 }
 
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
@@ -1115,14 +1147,17 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
     NativeGeom g = g_in;
+    resolve_geom(g.n_embd, g.n_ff);
     if (g.up_type < 0) {
         g.up_type = g.gu_type;
         g.up_row = g.gu_row;
     }
     const bool mix = g.up_type != g.gu_type;
-    if (!d.ok || !(mix ? d.mix_ok && mix_covered(g.gu_type, g.up_type) : gu_covered(g.gu_type)) || !d_covered(g.d_type)) {
-        basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d are not covered here", g.gu_type,
-                           g.up_type, g.d_type);
+    if (!geom_ok(g.n_embd, g.n_ff) || !d.ok ||
+        !(mix ? d.mix_ok && mix_covered(g.gu_type, g.up_type) : gu_covered(g.gu_type)) ||
+        !d_covered(g.d_type, g.n_ff)) {
+        basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d (%dx%d) are not covered here",
+                           g.gu_type, g.up_type, g.d_type, g.n_embd, g.n_ff);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -1131,21 +1166,22 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / weight_rows(ww)), (int64_t) d.sms * (mix ? d.mix_occ : d.occ));
-    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / weight_rows(ww)), (int64_t) d.sms * d.occ);
+    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * ((2 * g.n_ff) / weight_rows(ww)),
+                                                       (int64_t) d.sms * (mix ? d.mix_occ : d.occ));
+    const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (g.n_embd / weight_rows(ww)), (int64_t) d.sms * d.occ);
     // v2: gate/up and down each on its own where it covers the format (H is the same either way)
-    const int occ2 = ((v2_gu_covered(g.gu_type) && !mix) || v2_d_covered(g.d_type)) ? v2_occ() : 0;
-    const bool v2_gu = occ2 > 0 && v2_gu_covered(g.gu_type) && !mix, v2_d = occ2 > 0 && v2_d_covered(g.d_type);
+    const int occ2 = ((v2_gu_covered(g.gu_type) && !mix) || v2_d_covered(g.d_type, g.n_ff)) ? v2_occ() : 0;
+    const bool v2_gu = occ2 > 0 && v2_gu_covered(g.gu_type) && !mix, v2_d = occ2 > 0 && v2_d_covered(g.d_type, g.n_ff);
     int* ctr = nullptr;
     if (occ2 > 0) {
         ctr = v2_counters(scratch, n, n_expert);
         ck(cudaMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2 counters");
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
-            basalt::log::info("basalt", "prompt experts on the v2 native kernels");
+            basalt::log::info("basalt", "prompt experts on the v2 native kernels (%dx%d)", g.n_embd, g.n_ff);
     }
     if (v2_gu) {
-        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<T_IQ3_XXS, true>::NFB, (int64_t) d.sms * occ2);
+        const unsigned gr = (unsigned) std::min<int64_t>(tiles * ((2 * g.n_ff) / V2_WR), (int64_t) d.sms * occ2);
         switch (g.gu_type) {
             case T_IQ2_XXS: launch_v2<T_IQ2_XXS, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
             case T_IQ2_XS: launch_v2<T_IQ2_XS, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
@@ -1169,11 +1205,26 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         default: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
     }
     if (v2_d) {
-        const unsigned gr = (unsigned) std::min<int64_t>(tiles * V2<T_IQ4_NL, false>::NFB, (int64_t) d.sms * occ2);
-        if (g.d_type == T_Q2_0) launch_v2<T_Q2_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
-        else launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s);
-    } else if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
-    else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
+        const unsigned gr = (unsigned) std::min<int64_t>(tiles * (g.n_embd / V2_WR), (int64_t) d.sms * occ2);
+        switch (g.d_type) {
+            case T_Q2_0: launch_v2<T_Q2_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ2_XXS: launch_v2<T_IQ2_XXS, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ2_XS: launch_v2<T_IQ2_XS, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ2_S: launch_v2<T_IQ2_S, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ3_XXS: launch_v2<T_IQ3_XXS, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ3_S: launch_v2<T_IQ3_S, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            default: launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+        }
+    } else switch (g.d_type) {
+        case T_Q2_0: launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ2_XXS: launch<T_IQ2_XXS, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ2_XS: launch<T_IQ2_XS, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ2_S: launch<T_IQ2_S, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ3_XXS: launch<T_IQ3_XXS, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ3_S: launch<T_IQ3_S, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_IQ4_XS: launch<T_IQ4_XS, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        default: launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+    }
     ck(cudaGetLastError(), "experts_native");
 }
 

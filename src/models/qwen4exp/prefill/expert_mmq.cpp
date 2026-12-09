@@ -72,12 +72,21 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* blob_dev, int slot) {
-    // gather the expert into its group slot (GGUF blocks, unchanged or converted)
     const size_t q = j % MMQ_GROUP;
     const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
+    const void** ptrs = (const void**) m.grp_gu;   // in place: the group's matrix pointers, where a gathered group's gate/up sit
     bool zero_copy = false;
     const void* w_ptrs_h[3 * MMQ_GROUP];
-    if (group_gather) {
+    if (in_place) {
+        const auto& f = lay.fmt[(size_t) l];
+        gg.blob[q] = blob_dev;
+        gg.n = (int) q + 1;
+        if (slot >= 0) gg_slots[gg_nslots++] = slot;
+        if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
+        mmq::point_group(gg, f.up_off, f.down_off, ptrs, m.cs, f.tail ? f.bytes - f.tail : 0,
+                         f.tail ? grp_scales(m.grp_d) : nullptr);
+        gg = mmq::GatherGroup{};
+    } else if (group_gather) {   // gather the expert into its group slot (GGUF blocks, unchanged or converted)
         gg.blob[q] = blob_dev;
         gg.n = (int) q + 1;
         if (slot >= 0) gg_slots[gg_nslots++] = slot;
@@ -110,7 +119,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     } else {
         mmq::gather_q2(blob_dev, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, m.cs);
     }
-    if (slot >= 0 && !group_gather) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+    if (slot >= 0 && !group_gather && !in_place) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
     // the group's products: gate/up, fused swiglu+q8_1, down
     const size_t j0 = j - q, g = j0 / MMQ_GROUP, n = order.size();
@@ -118,21 +127,25 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j + 1] - r0;
     int64_t maxr = 0;
     for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
-    if (!zero_copy) {
+    if (!zero_copy && !in_place) {
         // the zeroed tail after the group's last expert (see MMQ_TAIL)
         cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
         cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
     }
+    const bool split_up = mmq_ut != mmq_gt || (in_place && lay.fmt[(size_t) l].up_off != mmq_gb);
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
     gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
-    if (zero_copy) gu.w_ptrs = m.w_ptrs_dev;
-    if (mmq_ut != mmq_gt) {   // gate rows and up rows of two types: a product each, into the two halves of GU
+    if (in_place) gu.w_ptrs = ptrs;
+    else if (zero_copy) gu.w_ptrs = m.w_ptrs_dev;
+    // gate rows and up rows of two types (or, in place, not adjacent in the blob): a product each, into the two halves of GU
+    if (split_up) {
         gu.w_rows = FF;
         m.mmq_ctx->run(gu, m.cs);
         gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = m.GU + FF;
-        if (zero_copy) gu.w_ptrs = m.w_ptrs_dev + MMQ_GROUP;
+        if (in_place) gu.w_ptrs = ptrs + mmq::kGatherGroupMax;
+        else if (zero_copy) gu.w_ptrs = m.w_ptrs_dev + MMQ_GROUP;
     }
     m.mmq_ctx->run(gu, m.cs);
     if (lay.native && !scaled && (FF % 4) == 0) {
@@ -149,8 +162,15 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
     dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
     dn.ld_dst = N;
-    if (zero_copy) dn.w_ptrs = m.w_ptrs_dev + 2 * MMQ_GROUP;
+    if (in_place) dn.w_ptrs = ptrs + 2 * mmq::kGatherGroupMax;
+    else if (zero_copy) dn.w_ptrs = m.w_ptrs_dev + 2 * MMQ_GROUP;
     m.mmq_ctx->run(dn, m.cs);
+    if (in_place && gg_nslots > 0) {   // the blobs are read: give the ring slots back
+        const int rel = gg_slots[gg_nslots - 1];
+        cudaEventRecord(m.used[rel], m.cs);
+        for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+        gg_nslots = 0;
+    }
     return true;
 }
 

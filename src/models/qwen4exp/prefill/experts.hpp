@@ -99,7 +99,8 @@ struct Prefill::Run::Chunk::Experts {
     // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
-    const bool fused_nat = use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
+    const bool fused_nat = use_mmq && stream_all && lay.native &&
+                           fused::native_supported(mmq_gt, mmq_dt, mmq_ut, (int) N, (int) FF);
     const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
@@ -227,6 +228,12 @@ struct Prefill::Run::Chunk::Experts::Group {
     // (`flush`), so no more than a group's entries are ever held back from the issuer.
     const bool group_gather = stream_all && use_mmq && lay.native &&
                               MMQ_GROUP <= mmq::kGatherGroupMax;
+    // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
+    // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
+    // back after the group's down product.
+    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+                          mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
+                          mmq::read_past_bytes(mmq_dt, FF) == 0;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush

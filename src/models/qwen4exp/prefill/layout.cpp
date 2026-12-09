@@ -52,18 +52,15 @@ int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
-    if (!fused::enabled()) return false;
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
-    if (!lay.native) return true;
+    if (!lay.native) return fused::enabled();
+    if (!fused::requested() || lay.fmt.empty()) return false;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
     // not cover would run MMQ in them at the full chunk and overflow them.  A pack with such a layer keeps MMQ's
     // buffers; its covered layers still take the fused kernels.
-    static const bool all = [&lay] {
-        for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type)) return false;
-        return !lay.fmt.empty();
-    }();
-    return all;
+    for (const auto& f : lay.fmt)
+        if (!fused::native_supported(f.gu_type, f.d_type, f.up_type, (int) N, (int) FF)) return false;
+    return true;
 }
 
 // Streamed sessions (`kv_mode == 1`) resolve Top-K selected blocks directly through each layer's Clock-Sweep VRAM

@@ -19,18 +19,19 @@
 
 namespace basalt::prefill::fused {
 
-/// One layer's native expert geometry (cpu::NativeFmt's fields the kernels read; n_embd 2560, n_ff 640).
+/// One layer's native expert geometry (cpu::NativeFmt's fields the kernels read; 2560x640 or 2048x512).
 struct NativeGeom {
     int gu_type = -1, d_type = -1;    ///< ggml types
     size_t gu_row = 0, d_row = 0;     ///< bytes per gate row and per down row
     size_t up_off = 0, down_off = 0;  ///< inside the blob
     int up_type = -1;                 ///< the up rows' type and row bytes (-1: the gate's)
     size_t up_row = 0;
+    int n_embd = 0, n_ff = 0;         ///< 0: active_geometry()'s widths
 };
 
-/// enabled() (int8 MMA), and the kernels cover this gate/up and down pair on this device (`up_type`: the up rows'
-/// type, -1 for gu_type's; a mix is covered for the pairs the kernels are built for).
-bool native_supported(int gu_type, int d_type, int up_type = -1);
+/// requested() (int8 MMA), and the kernels cover this gate/up and down pair at (n_embd, n_ff) on this device
+/// (`up_type`: the up rows' type, -1 for gu_type's; 0 widths resolve from active_geometry()).
+bool native_supported(int gu_type, int d_type, int up_type = -1, int n_embd = 0, int n_ff = 0);
 
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
@@ -48,7 +49,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 void native_v2_override(int mode);
 /// v2 is wanted (the variable or the override) and its kernels run on the current device.
 bool native_v2_ready();
-/// Whether the v2 kernels take this layer's gate/up or its down (up_type -1: the gate's format).
-bool native_v2_covers(int gu_type, int d_type, int up_type = -1);
+/// Whether the v2 kernels take this layer's gate/up or its down (up_type -1: the gate's format; 0 widths: active_geometry()).
+bool native_v2_covers(int gu_type, int d_type, int up_type = -1, int n_embd = 0, int n_ff = 0);
 
 }  // namespace basalt::prefill::fused
