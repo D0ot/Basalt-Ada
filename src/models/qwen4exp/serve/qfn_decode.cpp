@@ -45,15 +45,11 @@ Flow QfnRequest::decode_begin() {
 }
 
 void QfnRequest::seed_tiers() {
-    {   // a request decoded here starts its adaptation from the experts its own prompt routed to
-        std::vector<uint32_t> hist;
-        int64_t hist_tokens = 0;
-        const bool seeded = !runtime_.drive.d.usage.empty() && runtime_.sp.route_hist_take(hist, hist_tokens) && (!in_slot || solo_req);
-        // a split read counted its stages' layers there
-        if (seeded && runtime_.split_hist.size() == hist.size())
-            for (size_t i = 0; i < hist.size(); ++i) hist[i] += runtime_.split_hist[i];
-        runtime_.split_hist.clear();
-        if (seeded) seed_usage_from_prompt(runtime_.drive.d.usage, hist, hist_tokens, runtime_.host_res, runtime_.g.n_expert, runtime_.peer);
+    if (!prompt_hist_.empty()) {
+        seed_usage_from_prompt(runtime_.drive.d.usage, prompt_hist_, prompt_hist_tokens_, runtime_.host_res,
+                               runtime_.loan_return_.state.protected_experts, runtime_.g.n_expert, runtime_.peer);
+        prompt_hist_.clear();
+        prompt_hist_tokens_ = 0;
     }
 }
 
@@ -195,6 +191,7 @@ inline int QfnRequest::before_window(int T, int64_t) {
                 return 2;
             }
         }
+        if (!runtime_.finish_loan_return(!runtime_.ver.loan_cpu_misses(), runtime_.err)) return 2;
         basalt::core::decode_gaps().mark(18);
     return 0;
 }
@@ -211,15 +208,21 @@ inline void QfnRequest::spawn_adapt(bool early) {
                     auto ms = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
                     const auto ta = Clock::now();
                     basalt::core::decode_events().stamp(8);
-                    std::vector<QfnRuntime::Swap> ranked;
                     const bool pre = early && runtime_.xq_stage == 0;
-                    if (pre) runtime_.rank_swaps(ranked, runtime_.xq_across);
+                    bool pre_sat = false;
+                    if (pre) {
+                        const size_t base = (size_t) runtime_.o.adapt_swaps;
+                        const size_t cap = runtime_.xq_saturated ? base * (size_t) kSatBoost : base;
+                        pre_sat = runtime_.rank_swaps(runtime_.xq_across, base, cap,
+                                                      base * (size_t) kSatRatio);
+                    }
                     const double ms_pre = ms(ta);
                     basalt::core::SpinWait spin;
                     while (early && adapt_go.load(std::memory_order_acquire) == 0) spin();
                     if (early && adapt_go.load(std::memory_order_acquire) != 1) return;
                     const auto tb = Clock::now();
-                    adapt_ok = runtime_.xq_stage != 0 ? runtime_.xq_advance(false) : runtime_.xq_round(pre ? &ranked : nullptr);
+                    if (pre) runtime_.xq_saturated = pre_sat;
+                    adapt_ok = runtime_.xq_stage != 0 ? runtime_.xq_advance(false) : runtime_.xq_round(pre);
                     basalt::core::decode_events().stamp(6);
                     std::string perr;
                     if (adapt_ok && !runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
@@ -333,6 +336,7 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
             }
             return false;
         }
+        if (!held.on && runtime_.loan_return_.state.active()) ++runtime_.loan_return_.windows;
     return true;
 }
 

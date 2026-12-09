@@ -163,6 +163,12 @@ public:
     uint64_t arena_held() const { return arena_held_; }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
+    // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
+    // Solo uses the device MoE at every valid width; segmented windows also require batch_dm_.
+    bool loan_cpu_misses(int segmented_rows = 0) const {
+        return dm_ != nullptr && !ar_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
+               (segmented_rows == 0 || batch_dm_);
+    }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
@@ -288,8 +294,15 @@ public:
     bool landed_need(uint32_t round, std::string& err);
     /// `f` runs on the calling thread of the next `run`, right after the window's graph is launched.
     void set_post_launch(std::function<void()> f) { post_launch_ = std::move(f); }
+    /// hands it over (empty if none) to run elsewhere: the next `run` no longer sees it.  The batch round takes it
+    /// on the windows' thread and gives the worker the copy, so `post_launch_` itself is only ever touched there.
+    std::function<void()> take_post_launch() {
+        std::function<void()> f = std::move(post_launch_);
+        post_launch_ = nullptr;
+        return f;
+    }
     /// runs it now if no window has since (a request ending)
-    void flush_post_launch() { if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); } }
+    void flush_post_launch() { if (auto f = take_post_launch()) f(); }
     /// `f` runs on the calling thread of the next `run`, once the host has served the last layer's ring (every routed
     /// entry of the window has been counted) and before the window's end is awaited.
     void set_served_hook(std::function<void()> f) { served_hook_ = std::move(f); }

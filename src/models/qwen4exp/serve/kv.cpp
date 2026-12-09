@@ -114,7 +114,7 @@ bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& 
 }
 
 bool QfnRuntime::kv_drain(std::string& e) {
-    if (!ver.wait_commit(e)) return false;
+    if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     for (const PfPart& p : pf_parts)
@@ -131,6 +131,7 @@ bool QfnRuntime::kv_drain(std::string& e) {
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnRuntime::cache_regrow(std::string& e) {
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
+    if (loan_return_.state.active() && !finish_loan_return(true, e)) return false;
     // On paged drivers (Windows WDDM), wait briefly after a recent KV map so NVML telemetry reflects the new pages (#1420).
     if (basalt::platform::gpu_memory_pages() && kv_mapped_at.time_since_epoch().count() != 0 &&
         std::chrono::duration<double, std::milli>(Clock::now() - kv_mapped_at).count() < 15.0) {
@@ -390,6 +391,13 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             if (xcache.slots_after_shrink(keep_slack) >= floor) keep = keep_slack;
         }
         const int64_t cache_before = xcache.mapped_bytes();
+        // The shortfall keep can stop just past a whole segment's start: `shrink` unmaps from the first
+        // segment at or past `keep`, so a keep past the last mapped segment's own start retains it whole
+        // and this pass gives the grow nothing.  One shrink at the nearest segment start below the mapped
+        // end - a boundary `shrink` selects exactly, so it always unmaps at least the last mapped segment -
+        // when the cache's floor allows it.  A refused shrink stays refused: the recheck decides, as before.
+        const int64_t cand = xcache.seg_start_below(cache_before);
+        if (cand >= 0 && keep > cand && xcache.slots_after_shrink(cand) >= floor) keep = cand;
         if (keep >= cache_before) return fail_room();
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xcache.shrink(keep, e)) return false;
