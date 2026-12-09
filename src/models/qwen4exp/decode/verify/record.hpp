@@ -57,9 +57,10 @@ struct Verifier::WindowRecorder {
     const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group)
     // each hyper-connection read (and the FFN read's router on 512-expert Flash-Next) as one kernel; the next read's
     // w_norm is prefetched into L2 at its end. Built for Flash-Next (2560/320) and Qwen4-35B-A3B (2048/256).
-    const bool dec_hc = kernels::hc_fused_supported() && g.hc == 4 &&
-                        ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256)) &&
-                        [] { const char* e = std::getenv("BASALT_HC_FUSED"); return e == nullptr || e[0] != '0'; }();
+    // Auto-enabled on sm_90+ (TMA) or >=96-SM sm_89 (4090/6000 Ada); <96-SM sm_89 (4070) uses high-occupancy hc8_gr
+    // inline-q8 by default unless BASALT_HC_FUSED=1 is set explicitly.
+    const bool dec_hc = kernels::hc_fused_auto_enabled() && kernels::hc_fused_supported() && g.hc == 4 &&
+                        ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
     // on sm_89 (no PDL), fusing the FFN read + router on 512-expert Flash-Next delays shared_expert fork; on
     // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
     // BASALT_HC_FFN=0/1 overrides for A/B benchmarking.

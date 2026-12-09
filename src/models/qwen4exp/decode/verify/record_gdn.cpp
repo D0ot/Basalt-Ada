@@ -12,6 +12,7 @@ namespace basalt::core {
 using namespace verify_detail;
 
 bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split) {
+    (void) l;
     using namespace basalt::kernels;
     const int n = T;
     float* xm = v_.mixed_;
@@ -52,7 +53,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dec_gdn_rec_norm(ra, n, cs);
 #endif
         dense_proj(4, GL.to, GL.wo0, v_.xq_, v_.bo_, Z0, (int) N, n, cs);
-        goto gdn_done;
+        return true;
     }
     const bool want_pair = [&] {
         if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
@@ -171,7 +172,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         }
         stamp(cur_step, 6);
         dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
-        goto gdn_done;
+        return true;
     }
     const bool pk_z = (BASALT_CUDA_CC >= 90) && gdnf_fork && v_.sh_hi_ != nullptr && n <= 2;
     if (pk_z) {   // z at the greatest priority beside qkv, then the one-launch recurrence
@@ -198,7 +199,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         }
         stamp(cur_step, 6);
         dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
-        goto gdn_done;
+        return true;
     }
     if (gdnf_fork && gdnf == 3) gdnf_z_side();
     dense_proj_w(1, wqkv, xm, v_.xq_, qkv, (int) N, (int) C, n, cs);
@@ -233,7 +234,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             stamp(cur_step, 6);
             dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
         }
-        goto gdn_done;
+        return true;
     }
     }
     if (v_.batch_rec_) {   // each row from its segment's conv history, the slots read from the table
@@ -258,7 +259,6 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     stamp(cur_step, 6);
     if (wout->native_data != nullptr) native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
     dense_proj_w(4, wout, v_.y_, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
-    gdn_done:;
     return true;
 }
 

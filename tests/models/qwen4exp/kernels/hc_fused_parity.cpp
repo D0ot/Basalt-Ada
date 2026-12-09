@@ -720,10 +720,10 @@ int main(int argc, char** argv) {
         // --stamp-reps N: the median over N reads of each phase's min/max over CTAs
         const int reps = stamp_reps;
         for (int T = t_lo; T <= t_hi; ++T) {
-            for (int rt = 0; rt < 2; ++rt)
+            for (int rt = 0; rt < (a3b ? 1 : 2); ++rt)
             for (int cold = 0; cold < 2; ++cold) {
                 if (rot && !cold) continue;
-                if (!rot && rt == 0) continue;
+                if (!a3b && !rot && rt == 0) continue;
                 std::vector<double> acc[3][15][2];
                 for (int rep = 0; rep < reps; ++rep) {
                     if (rot) wcur = (rep * 3) % rot;

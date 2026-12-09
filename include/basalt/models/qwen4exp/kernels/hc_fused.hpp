@@ -121,6 +121,10 @@ void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, 
 void hc_fused_init();
 /// The current device runs the fused read (enough SMs for the role split); hc_fused_init ran there.
 bool hc_fused_supported();
+/// Whether the persistent single-launch fused HC read is enabled by default on the current device
+/// (`sm_90+` TMA or `>= 96` SMs so down+up items overlap; `< 96`-SM `sm_89` GPUs such as 46-SM RTX 4070
+/// win with high-occupancy `hc8_gr` inline-q8). `BASALT_HC_FUSED=0|1` overrides at runtime.
+bool hc_fused_auto_enabled();
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);
 /// The bench only: per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up

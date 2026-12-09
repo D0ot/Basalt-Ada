@@ -497,7 +497,7 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
 // order) into cns.
 template <int T>
 __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* part, float* cns, bool ss) {
-    constexpr int NV = CN_W / 4 / THREADS + 1;   // float4 per thread and token: tid, then THREADS + tid when in range
+    constexpr int NV = (CN_W / 4 + THREADS - 1) / THREADS;   // float4 per thread and token: 1 for N=2048, 2 for N=2560
     const int c = hs >> 1, lane = tid & 31, warp = tid >> 5;
     float4 r[T][NV], bb[T][NV], g[NV];
     float ip[T];   // every token's gate input first: no load waits inside the token loop
@@ -1104,7 +1104,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     const int b = blockIdx.x, tid = threadIdx.x, nb = L.nb;
     unsigned long long* dbg = L.dbg;
     HcSync* sy = &g_hc_sync[L.slot];
+#ifdef HC_FUSED_VARIANT
+    const Items it(nb, L.nu, false);
+#else
     const Items it(nb, L.nu, a.w_router != nullptr);
+#endif
     stamp<DBG>(dbg, b, 0, tid);
     if (tid == 0) {
 #if __CUDA_ARCH__ >= 900
@@ -1118,7 +1122,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     }
     __syncthreads();
     int item = s_item;
-    const unsigned tag = s_tag;
+    [[maybe_unused]] const unsigned tag = s_tag;
     bool staged = false;   // the first down item's rows were requested before the wait
     bool cn_bars = false;  // the staged item uses dbars
     unsigned qpeek = 0;    // an up item: the queue's claim count seen while it runs
@@ -1204,6 +1208,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 }
             }
             stamp<DBG>(dbg, b, 3, tid);
+#ifndef HC_FUSED_VARIANT
         } else if (item >= it.t10) {
             // the top-10 once every router row has stored its logits: warp k takes token k
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 3;
@@ -1273,6 +1278,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 for (int q = q0 + (tid >> 5); q < q1; q += WARPS)
                     hc_q8_1_store_native(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), static_cast<HcQ81*>(a.xq_sh), q,
                                          tid & 31);
+#endif
         }
         staged = false;
         __syncthreads();
@@ -1358,6 +1364,10 @@ const DevInfo& dev_info() {
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
             d.major = major;
             d.sms = sms;
+#ifdef HC_FUSED_VARIANT
+            d.ok = ((major == 8 && minor >= 9) || major >= 9) && optin >= SMEM + 1024 &&
+                   cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess;
+#else
             d.ok = ((major == 8 && minor >= 9) || major >= 9) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
@@ -1368,6 +1378,7 @@ const DevInfo& dev_info() {
                 for (int e = 0; e < NE; ++e) f[e] = (float) (((e * 389) % NE) / 64.0 - 4.0 + (e % 97 == 0 ? 0.0 : 0.001));
                 d.ok = basalt::core::device_copy(d.t10, f.data(), NE * 4, cudaMemcpyHostToDevice) == cudaSuccess;
             }
+#endif
             for (int t = 0; t < MAXT && d.ok; ++t)
                 d.ok = cudaFuncSetAttribute(kKernels[0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
                        cudaFuncSetAttribute(kKernels[1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
@@ -1587,6 +1598,15 @@ bool hc_fused_supported_a3b();
 void hc_fused_set_debug_a3b(unsigned long long* dbg);
 // both widths' builds set up together: the first read may run inside a graph capture
 bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
+bool hc_fused_auto_enabled() {
+    if (const char* e = std::getenv("BASALT_HC_FUSED")) return e[0] != '0';
+    int dev = 0, major = 0, sms = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (major >= 9) return true;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    return sms >= 96;
+}
 void hc_fused_init() { (void) hc_fused_supported(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) {

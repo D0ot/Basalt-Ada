@@ -303,7 +303,9 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
     };
     auto seg_kv = [&](const Window& w, int l, int mode) {
         if (mode == 0) return;
-        k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), w.R, S_, sc, mode != 0, cs);
+        k::QsaDecKvPost a = kv_args(O[1], true, 0);
+        if (mode == 6) { a.nvfp4 = true; a.kv_rot = false; }
+        k::qsa_dec_kv_post_seg(a, seg_table(w, l), w.R, S_, sc, mode != 0, cs);
     };
     auto seg_rest = [&](const Window& w, int l, int mode) {
         const k::QsaSegTable t = seg_table(w, l);

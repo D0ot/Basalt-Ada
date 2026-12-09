@@ -14,8 +14,8 @@ constexpr bool dec_draft_par() { return true; }
 // Every hyper-connection read of those graphs (and the MLP read's router on 2560/512) as the one-kernel read, whose bits are
 // fused_gr_read_multi's.
 bool dec_draft_hcf(const ModelGeometry& g) {
-    static const bool on = basalt::kernels::hc_fused_supported();
-    return on && g.hc == 4 && ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
+    return basalt::kernels::hc_fused_auto_enabled() && basalt::kernels::hc_fused_supported() &&
+           g.hc == 4 && ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
 }
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)

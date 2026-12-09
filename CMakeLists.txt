@@ -201,7 +201,7 @@ if(_qwen4exp_cuobjdump)
   set(_qwen4exp_kernel_archives
     core kernels window_gemm mmq
     prefill_fp8 prefill_fp4 prefill_mxfp8 prefill_q8
-    model_qwen4exp_kernels model_qwen4exp_prefill)
+    model_qwen4exp_kernels model_qwen4exp_prefill model_qwen4exp_moe_fused)
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
     list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
