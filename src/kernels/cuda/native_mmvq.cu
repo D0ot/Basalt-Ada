@@ -2672,6 +2672,16 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    if (ncols > MAX_NCOLS && ncols <= 2 * MAX_NCOLS && n_in > 0 && n_in % Q8K == 0 &&
+        x_q8_1 != nullptr && y != nullptr) {
+        const std::size_t x_col_bytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS) {
+            const int nc = ncols - c0 < MAX_NCOLS ? ncols - c0 : MAX_NCOLS;
+            native_mmvq(ggml_type, weights, static_cast<const uint8_t*>(x_q8_1) + std::size_t(c0) * x_col_bytes,
+                        y + std::size_t(c0) * std::size_t(n_out), n_in, n_out, nc, stream);
+        }
+        return;
+    }
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;

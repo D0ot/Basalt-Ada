@@ -115,7 +115,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
-        } else if (v_.dm_->vram >= 0) {
+        } else if (v_.dm_->vram >= 0 && n <= kVerifyMaxT) {
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
                          (int) cap);

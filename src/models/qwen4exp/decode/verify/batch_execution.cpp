@@ -29,7 +29,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
                            std::string& err) {
     using namespace basalt::kernels;
     int R = 0;
-    for (int s = 0; s < S && s < 9; ++s) R += lens != nullptr ? lens[s] : 1;
+    for (int s = 0; s < S && s <= kBatchVerifyMaxT; ++s) R += lens != nullptr ? lens[s] : 1;
     if (S < 1 || S > max_t_ || R < S || R > max_t_) {
         err = "verify: batch rows out of range (init_slots)";
         return false;
@@ -58,10 +58,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const bool do_ple = ss_->ple.ready() && ple_stage();
-    uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+    uint32_t ple_rows[kBatchVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
-    for (int t = 0; t < kQsaSegMaxRows + 8; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
+    for (int t = 0; t < 2 * kQsaSegMaxRows; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
     for (int sg = 0, r0 = 0; sg < S; ++sg) {
         const int n = lens != nullptr ? lens[sg] : 1;
         const SessionState& sx = *slots_[(size_t) slots[sg]];

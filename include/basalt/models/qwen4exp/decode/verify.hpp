@@ -149,7 +149,7 @@ public:
     /// verifier refuses every later window.  True when the streams finished.
     bool release_gpu_waits(int timeout_ms);
 
-    /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
+    /// `max_t` <= kBatchVerifyMaxT (solo graphs stay capped at kVerifyMaxT).  `head` may be null.
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
     /// The device arena init carves for windows of up to max_t rows with this head: what a start that sizes its expert
@@ -485,10 +485,12 @@ private:
     /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
     std::map<uint64_t, cudaGraphExec_t> exec_bm_;
     std::map<int, cudaGraphExec_t> commit_bm_;
-    int last_rows_[8] = {};                ///< the slot of each row of the last batch window
-    const int32_t* bh_d_ = nullptr;        ///< set_batch_history
+    int last_rows_[basalt::kernels::kBatchVerifyMaxT] = {};                ///< the slot of each row of the last batch window
+    const int32_t* bh_d_ = nullptr;                                        ///< set_batch_history
     int bh_len_ = 0;
-    int last_nseg_ = 0, last_seg_slot_[8] = {}, last_seg_len_[8] = {};   ///< its segments
+    int last_nseg_ = 0;
+    int last_seg_slot_[basalt::kernels::kBatchVerifyMaxT] = {};
+    int last_seg_len_[basalt::kernels::kBatchVerifyMaxT] = {};   ///< its segments
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
     uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull); }
@@ -520,7 +522,7 @@ private:
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
     bool batch_stream_ = false;            ///< a slot's QSA K/V is streamed: batch windows resolve before attending
     void* arena_b_ = nullptr;
-    int64_t last_pos_b_[8] = {};
+    int64_t last_pos_b_[basalt::kernels::kBatchVerifyMaxT] = {};
     bool capture_batch(int R, std::string& err);
     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
     bool capture_commit_batch(int R, std::string& err);
@@ -584,7 +586,7 @@ private:
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[8] = {};
+    int32_t last_tokens_[basalt::kernels::kBatchVerifyMaxT] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;

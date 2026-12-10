@@ -181,7 +181,8 @@ unsigned int* Verifier::landed_words() const { return dm_ != nullptr && dm_->lan
 
 bool Verifier::landed_ok() const {
     if (landed_words() == nullptr || !landed_glue_) return false;
-    for (int t = 1; t <= max_t_; ++t)
+    const int solo_max = std::min(max_t_, basalt::kernels::kVerifyMaxT);
+    for (int t = 1; t <= solo_max; ++t)
         if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr || (ar_off_ ? stale_nr_[t] : stale_[t])) return false;
     return true;
 }

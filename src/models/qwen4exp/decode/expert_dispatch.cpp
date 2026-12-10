@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -87,7 +88,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                 float* out) {
     using namespace basalt::kernels::cpu;
     if (d.failed) return;
-    if (n_tok < 1 || n_tok > MAXT) {
+    if (n_tok < 1 || n_tok > basalt::kernels::kBatchVerifyMaxT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
         d.fail_layer = d.layers;
@@ -100,12 +101,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return;
     }
     const int64_t Hn = basalt::core::active_geometry().n_embd;
-    if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) MAXT);
+    const size_t tok_cap = (size_t) std::max<int64_t>(n_tok, MAXT);
+    if (d.act_multi.size() < tok_cap) d.act_multi.resize(tok_cap);
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
-    if (native && d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
+    if (native && d.nact_multi.size() < tok_cap * kNativeActBytes) d.nact_multi.resize(tok_cap * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
-    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (MAXT * k));
+    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) std::max<int64_t>(n_tok * k, MAXT * k));
     const auto c0 = std::chrono::steady_clock::now();
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
@@ -167,33 +169,46 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;
             if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
-            P.ptr[groups] = ptr;
-            P.start[groups] = entries;
+            const int gcap = native ? kMaxWindowEntries : MAXT;
+            int gcnt = 0;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
+                    if (gcnt == 0) {
+                        P.ptr[groups] = ptr;
+                        P.start[groups] = entries;
+                        ++groups;
+                    }
                     P.dst[entries] = (int32_t) i;
                     P.tok[entries] = (int32_t) (i / k);
                     ++entries;
+                    if (++gcnt == gcap) gcnt = 0;
                 }
-            ++groups;
         }
         P.start[groups] = entries;
+        int groups2 = 0;
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: the arena alias, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
-            P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
-            P.start2[q] = entries;
+            const unsigned long long p2 = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
+            const int gcap = native ? kMaxWindowEntries : MAXT;
+            int gcnt = 0;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
+                    if (gcnt == 0) {
+                        P.ptr2[groups2] = p2;
+                        P.start2[groups2] = entries;
+                        ++groups2;
+                    }
                     P.dst[entries] = (int32_t) i;
                     P.tok[entries] = (int32_t) (i / k);
                     ++entries;
+                    if (++gcnt == gcap) gcnt = 0;
                 }
             ++d.pcie_experts;
         }
-        P.start2[fetches] = entries;
+        P.start2[groups2] = entries;
         P.counts[0] = groups;
         P.counts[1] = entries;
-        P.counts[2] = fetches;
+        P.counts[2] = groups2;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (P.publish) P.publish(P.ctx);
         if (P.staged) P.staged(P.ctx);
@@ -226,11 +241,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     ExpertSource::SsdBatch ssd_batch;
     int32_t ssd_experts[kMaxWindowEntries];
     int n_ssd = 0;
+    int n_ssd_jobs = 0;
     int njobs = 0;
+    int n_cpu_jobs = 0;
     int n_ram_jobs = 0;
     ExpertJobMulti ram_jobs[kMaxWindowEntries];
     ExpertJobMulti ssd_jobs[kMaxWindowEntries];
     int16_t ssd_job_of_idx[kMaxWindowEntries];
+    int16_t ssd_next_job[kMaxWindowEntries];
+    std::vector<uint8_t> seen_miss((size_t) d.n_expert, 0);
     if (direct_ssd && any_cpu) {
         for (int64_t t = 0; t < n_tok; ++t) {
             for (int64_t j = 0; j < k; ++j) {
@@ -269,20 +288,37 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         nj.blob = b != nullptr ? b : rb;
                         nj.nt = 0;
                     } else {
-                        jo = (int16_t) (kMaxWindowEntries + n_ssd);
-                        ssd_experts[n_ssd] = (int32_t) e;
-                        ssd_job_of_idx[n_ssd] = (int16_t) n_ssd;
-                        ExpertJobMulti& nj = ssd_jobs[n_ssd++];
+                        int ssd_idx = -1;
+                        if (seen_miss[(size_t) e]) {
+                            for (int si = 0; si < n_ssd; ++si)
+                                if (ssd_experts[si] == (int32_t) e) { ssd_idx = si; break; }
+                        }
+                        const int jid = n_ssd_jobs++;
+                        ssd_next_job[jid] = -1;
+                        if (ssd_idx < 0) {
+                            ssd_idx = n_ssd++;
+                            ssd_experts[ssd_idx] = (int32_t) e;
+                            ssd_job_of_idx[ssd_idx] = (int16_t) jid;
+                        } else {
+                            int tail = ssd_job_of_idx[ssd_idx];
+                            while (ssd_next_job[tail] >= 0) tail = ssd_next_job[tail];
+                            ssd_next_job[tail] = (int16_t) jid;
+                        }
+                        jo = (int16_t) (kMaxWindowEntries + jid);
+                        ExpertJobMulti& nj = ssd_jobs[jid];
                         nj.blob = nullptr;
                         nj.nt = 0;
                     }
-                    ++njobs;
+                    if (!seen_miss[(size_t) e]) {
+                        seen_miss[(size_t) e] = 1;
+                        ++njobs;
+                    }
                 }
                 ExpertJobMulti& jb = jo < kMaxWindowEntries ? ram_jobs[jo] : ssd_jobs[jo - kMaxWindowEntries];
                 jb.act[jb.nt] = &d.act_multi[(size_t) t];
                 jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
                 jb.out[jb.nt] = row;
-                ++jb.nt;
+                if (++jb.nt == MAXT) jo = -1;
                 ++d.multi_entries;
             }
         }
@@ -342,16 +378,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         ++d.missing;
                         return;
                     }
-                    jo = (int16_t) njobs++;
+                    jo = (int16_t) n_cpu_jobs++;
                     ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                     nj.blob = b;
                     nj.nt = 0;
+                    if (!seen_miss[(size_t) e]) {
+                        seen_miss[(size_t) e] = 1;
+                        ++njobs;
+                    }
                 }
                 ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
                 jb.act[jb.nt] = &d.act_multi[(size_t) t];
                 jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
                 jb.out[jb.nt] = row;
-                ++jb.nt;
+                if (++jb.nt == MAXT) jo = -1;
                 ++d.multi_entries;
             }
     }
@@ -364,7 +404,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int done_ssd = 0;
             int32_t ready_idx[16];
             const uint8_t* ready_blob[16];
-            ExpertJobMulti run_buf[16];
+            ExpertJobMulti run_buf[32];
             while (done_ssd < n_ssd) {
                 const int got = d.src->poll_ssd_batch(ssd_batch, true, ready_idx, ready_blob, 16);
                 if (got <= 0) break;
@@ -380,17 +420,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         d.src->release_ssd_batch(ssd_batch);
                         return;
                     }
-                    ExpertJobMulti jb = ssd_jobs[ssd_job_of_idx[idx]];
-                    jb.blob = ready_blob[r];
-                    run_buf[nb++] = jb;
+                    for (int jid = ssd_job_of_idx[idx]; jid >= 0; jid = ssd_next_job[jid]) {
+                        ExpertJobMulti jb = ssd_jobs[jid];
+                        jb.blob = ready_blob[r];
+                        run_buf[nb++] = jb;
+                    }
                 }
                 if (nb > 0) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], run_buf, nb);
                 done_ssd += got;
             }
             d.src->release_ssd_batch(ssd_batch);
         }
-    } else if (njobs > 0) {
-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
+    } else if (n_cpu_jobs > 0) {
+        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), n_cpu_jobs);
     }
     if (d.peer != nullptr && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;

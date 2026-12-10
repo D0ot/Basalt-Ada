@@ -1307,6 +1307,15 @@ bool dense_tc_type_on(int t) noexcept {
 
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
 #if BASALT_CUDA_CC >= 80
+    if (ncols > kMaxCols && ncols <= 2 * kMaxCols && n_in > 0 && n_in % 32 == 0 && x != nullptr && y != nullptr) {
+        const size_t x_col_bytes = (size_t) (n_in / 32) * 36;
+        for (int c0 = 0; c0 < ncols; c0 += kMaxCols) {
+            const int nc = ncols - c0 < kMaxCols ? ncols - c0 : kMaxCols;
+            dense_tc(type, w, static_cast<const uint8_t*>(x) + (size_t) c0 * x_col_bytes,
+                     y + (size_t) c0 * n_out, n_in, n_out, nc, stream);
+        }
+        return;
+    }
     if (!dense_tc_supported(type, n_in, n_out, w) || ncols < 1 || ncols > kMaxCols || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
         ((uintptr_t) x & 3) != 0) {
         basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out, ncols);
@@ -1353,6 +1362,18 @@ bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
 #if BASALT_CUDA_CC >= 80
+    if (ncols > kMaxCols && ncols <= 2 * kMaxCols && n_in > 0 && n_in % 32 == 0 &&
+        x_q8_1 != nullptr && y0 != nullptr && y1 != nullptr) {
+        const size_t x_col_bytes = (size_t) (n_in / 32) * 36;
+        for (int c0 = 0; c0 < ncols; c0 += kMaxCols) {
+            const int nc = ncols - c0 < kMaxCols ? ncols - c0 : kMaxCols;
+            dense_tc_pair(t0, w0, y0 + (size_t) c0 * n_out0, n_out0,
+                          t1, w1, y1 + (size_t) c0 * n_out1, n_out1,
+                          static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+                          n_in, nc, stream);
+        }
+        return;
+    }
     if (!dense_tc_pair_supported(t0, t1, n_in) || ncols < 1 || ncols > kMaxCols || n_out0 < 1 || n_out1 < 1 ||
         ((uintptr_t) w0 & 15) != 0 || ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);

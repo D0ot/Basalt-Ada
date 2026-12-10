@@ -793,6 +793,16 @@ std::atomic<int> g_variant[64];
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
+    if (n_tok > kFusedGrMaxT && n_tok <= 2 * kFusedGrMaxT && a != nullptr && xn_scratch != nullptr) {
+        const auto& geo = basalt::core::active_geometry();
+        const size_t xn_stride = (size_t) geo.hc * (size_t) geo.n_embd;
+        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
+            const int chunk = std::min(kFusedGrMaxT, n_tok - t0);
+            fused_gr_read_multi(a + t0, chunk, xn_scratch + (size_t) t0 * xn_stride, stream,
+                                t0 == 0 ? stamp_buf : nullptr, stamp_i0);
+        }
+        return;
+    }
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments");
         std::exit(1);

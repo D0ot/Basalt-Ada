@@ -105,7 +105,7 @@ int cache_size(Context& context) {
         // window rows, and beside it the streams, the plan and the batch slots' window state, come out of the reserve too,
         // so the free VRAM after loading is the reserve itself
         constexpr int64_t kWindowStateMib = 40;
-        const int win_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+        const int win_t = verify_window_max_t(o, (int) g.n_expert_used);
         if (o.serve)
             context.window_arena_planned =
                 basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr, win_t);

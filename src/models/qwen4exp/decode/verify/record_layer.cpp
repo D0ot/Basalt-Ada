@@ -100,7 +100,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     }
     const size_t xq_row_bytes = (size_t) (N / 32) * 36;
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr, bool xq_ieee = false) {
-        FusedGrArgs fa[kFusedGrMaxT];
+        static_assert(kBatchVerifyMaxT <= 2 * kFusedGrMaxT, "batch verify window fits 2-beat fused_gr_read_multi");
+        FusedGrArgs fa[kBatchVerifyMaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
             a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
@@ -266,7 +267,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc_ffn) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
-            if (router_multi && NE == 512) {
+            if (router_multi && NE == 512 && n <= kVerifyMaxT) {
                 h.w_router = (const uint16_t*) w_router->data;
                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
                 if (glue_on) {   // the ring's block starts with the read and follows its counts
@@ -358,8 +359,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         PdlScope pr(false);   // after the router's kernel: a plain launch
-        if (glue_on) {   // counted when hc_fused_read runs the 512-expert router concurrently; direct after standalone router on NE=256
-            const bool counted_pub = dec_hc_ffn && NE == 512;
+        if (glue_on) {   // counted when hc_fused_read runs the 512-expert router concurrently; direct after standalone router
+            const bool counted_pub = routed;
             glue_ring = ra;
             glue_ring.mode = 2; glue_ring.kinds = true;
             glue_ring.pub_ctr = counted_pub ? (v_.dm_->pub + 4 * r) : nullptr;

@@ -56,11 +56,11 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
     for (int i = 0; i < segf_cap_; ++i) { h_segf_[i] = basalt::kernels::SegRow{}; h_segf_[i].j = 1; }
     using namespace basalt::kernels;
-    if (!mapped((size_t) (basalt::kernels::kQsaSegMaxRows + 8) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
+    if (!mapped((size_t) (2 * basalt::kernels::kQsaSegMaxRows) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
         err = "verify: the batch QSA table staging failed";
         return false;
     }
-    std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + 8, QsaSeg{});
+    std::fill_n(h_qseg_, 2 * basalt::kernels::kQsaSegMaxRows, QsaSeg{});
     // the QSA chain's segment kernels run unrotated INT8 K/V (resident or streamed), resident FP16, or resident
     // unrotated NVFP4; every slot in a batch must share one K/V format
     if (!(qsa_dec_fused_supported(s))) {
@@ -102,7 +102,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     const uint64_t b = (a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4 + 255) & ~255ull;
     const uint64_t b1 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
     const uint64_t b2 = (b1 + (uint64_t) segf_cap_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
-    const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + 8) * sizeof(QsaSeg) + 255) & ~255ull;
+    const uint64_t b3 = (b2 + (uint64_t) (2 * basalt::kernels::kQsaSegMaxRows) * sizeof(QsaSeg) + 255) & ~255ull;
     const uint64_t HSb = (uint64_t) NG_HIST * (uint64_t) ple_hc_dim() * sizeof(float);
     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
     const uint64_t b5 = (b4 + (uint64_t) max_t_ * HSb + 255) & ~255ull;
@@ -197,7 +197,8 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
     if (!bind_session(s, err)) return false;
     refresh_ar();
     bool ok = capture_commit(err);
-    for (int T = 1; ok && T <= max_t_; ++T) ok = capture(T, err);
+    const int solo_max = std::min(max_t_, basalt::kernels::kVerifyMaxT);
+    for (int T = 1; ok && T <= solo_max; ++T) ok = capture(T, err);
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;
@@ -205,11 +206,23 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
 
 bool Verifier::warm_graphs(std::string& err) {
     refresh_ar();
-    for (int T = 1; T <= max_t_; ++T)
+    const int solo_max = std::min(max_t_, basalt::kernels::kVerifyMaxT);
+    for (int T = 1; T <= solo_max; ++T)
         if (!capture(T, err)) return false;
     if (slots_.empty()) return true;
-    for (int R = 1; R <= max_t_; ++R)
-        if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    const char* warm_all_env = std::getenv("BASALT_WARM_ALL_BATCH_GRAPHS");
+    const bool warm_all = max_t_ <= basalt::kernels::kVerifyMaxT ||
+                          (warm_all_env != nullptr && warm_all_env[0] != '\0' && warm_all_env[0] != '0');
+    if (warm_all) {
+        for (int R = 1; R <= max_t_; ++R)
+            if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    } else {
+        const int warm_r[] = {1, 2, 4, 8, 12, max_t_};
+        for (int R : warm_r) {
+            if (R < 1 || R > max_t_) continue;
+            if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+        }
+    }
     return true;
 }
 

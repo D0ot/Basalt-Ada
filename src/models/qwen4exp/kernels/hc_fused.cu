@@ -1704,6 +1704,30 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         std::exit(1);
     }
     const DevInfo& d = dev_info();
+    if (d.ok && a.T > MAXT && a.T <= 2 * MAXT && a.w_router == nullptr && a.pub_ctr == nullptr &&
+        a.w_gate_sh == nullptr && a.xq_sh == nullptr) {
+        const size_t xq_row_bytes = (size_t) (N / 32) * 36;
+        for (int t0 = 0; t0 < a.T; t0 += MAXT) {
+            HcFusedArgs sub = a;
+            sub.T = std::min(MAXT, a.T - t0);
+            sub.R = a.R + (size_t) t0 * HC * N;
+            sub.R_out = a.R_out + (size_t) t0 * HC * N;
+            if (a.bo_prev != nullptr) sub.bo_prev = a.bo_prev + (size_t) t0 * N;
+            if (a.inj_prev != nullptr) sub.inj_prev = a.inj_prev + (size_t) t0 * HC;
+            if (a.lo != nullptr) sub.lo = a.lo + (size_t) t0 * LR;
+            if (a.rs != nullptr) sub.rs = a.rs + (size_t) t0 * HC;
+            if (a.inject_out != nullptr) sub.inject_out = a.inject_out + (size_t) t0 * HC;
+            if (a.mixed != nullptr) sub.mixed = a.mixed + (size_t) t0 * N;
+            if (a.xn != nullptr) sub.xn = a.xn + (size_t) t0 * HC * N;
+            if (a.xq != nullptr) sub.xq = static_cast<uint8_t*>(a.xq) + (size_t) t0 * xq_row_bytes;
+            if (t0 + sub.T < a.T) {
+                sub.next_early = false;
+                for (int r = 0; r < 4; ++r) { sub.pf[r] = nullptr; sub.pf_bytes[r] = 0; }
+            }
+            HC_FUSED_READ(sub, stream);
+        }
+        return;
+    }
     if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
         (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||

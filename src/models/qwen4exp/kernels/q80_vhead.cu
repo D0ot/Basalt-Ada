@@ -819,6 +819,15 @@ void q80p_unpack(void* rows, int64_t n, void* stream, int n_in) {
 }
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (ncols > 8 && ncols <= 16 && (n_in == 2048 || n_in == 2560) && x_q8_1 != nullptr && y != nullptr) {
+        const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            dispatch(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+                     y + (size_t) c0 * n_out, n_in, n_out, nc, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+        }
+        return;
+    }
     dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
 }
 
@@ -879,7 +888,18 @@ void q80p_vhead(const void* weights, const void* x_q8_1, float* y, int n_in, int
         basalt::log::error("basalt", "q80p_vhead: no list length");
         std::exit(1);
     }
-    dispatch(weights, x_q8_1, y, n_in, n_out, ncols, k, scratch, stream, "q80p_vhead", n_screen < 0 ? n_out : n_screen,
+    const int n_scr = n_screen < 0 ? n_out : n_screen;
+    if (ncols > 8 && ncols <= 16 && link_pub == nullptr && link_sub == nullptr &&
+        (n_in == 2048 || n_in == 2560) && x_q8_1 != nullptr && y != nullptr) {
+        const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            dispatch(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+                     y + (size_t) c0 * n_out, n_in, n_out, nc, k, scratch, stream, "q80p_vhead", n_scr);
+        }
+        return;
+    }
+    dispatch(weights, x_q8_1, y, n_in, n_out, ncols, k, scratch, stream, "q80p_vhead", n_scr,
              link_pub, link_sub);
 }
 

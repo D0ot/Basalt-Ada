@@ -20,8 +20,10 @@
 
 namespace basalt::kernels {
 
-inline constexpr int kVerifyMaxT = 8;   // Flash-Next's verify window (at most kDecMaxT)
+inline constexpr int kVerifyMaxT = 8;        // single-stream verify window (at most kDecMaxT)
+inline constexpr int kBatchVerifyMaxT = 16;  // segmented batch verify window (up to 2 x 8-token DFlash2 slots)
 static_assert(kVerifyMaxT <= kDecMaxT, "the verify window fits the GDN window kernels");
+static_assert(kBatchVerifyMaxT <= kDecMaxT, "the segmented batch verify window fits the GDN window kernels");
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.

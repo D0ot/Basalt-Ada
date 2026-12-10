@@ -371,8 +371,9 @@ void launch_nc(const void* w, const void* x, float* y, int n_in, int n_out, cuda
 }  // namespace
 
 bool q5k_head_supported(int n_in, int ncols) {
-    return n_in > 0 && n_in % QK == 0 && n_in / QK <= 64 && ncols >= 1 && ncols <= 8 &&
-           (size_t) ncols * (n_in / Q8K) * XS * sizeof(int4) <= 96 * 1024;
+    const int chunk = ncols < 8 ? ncols : 8;
+    return n_in > 0 && n_in % QK == 0 && n_in / QK <= 64 && ncols >= 1 && ncols <= 16 &&
+           (size_t) chunk * (n_in / Q8K) * XS * sizeof(int4) <= 96 * 1024;
 }
 
 size_t q5k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
@@ -420,6 +421,15 @@ void q5k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
     if (!q5k_head_supported(n_in, ncols) || n_out <= 0 || !weights || !x_q8_1 || !y) {
         basalt::log::error("basalt", "q5k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
+    }
+    if (ncols > 8) {
+        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            q5k_head_mmvq(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+                          y + (size_t) c0 * n_out, n_in, n_out, nc, stream);
+        }
+        return;
     }
     const auto s = (cudaStream_t) stream;
     switch (ncols) {

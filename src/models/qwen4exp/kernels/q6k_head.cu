@@ -882,7 +882,7 @@ void launch_vhead_bpr(const void* proxy, const void* weights, const void* x_q8_1
 
 }  // namespace
 
-bool q6k_head_supported(int n_in, int ncols) { return (n_in == 2048 || n_in == 2560) && ncols >= 1 && ncols <= 8; }
+bool q6k_head_supported(int n_in, int ncols) { return (n_in == 2048 || n_in == 2560) && ncols >= 1 && ncols <= 16; }
 
 size_t q6k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
 
@@ -905,6 +905,16 @@ bool q6k_head_mmvq_rows_multi(const void* weights, const int32_t* rows, const vo
                               int n_rows, int ncols, void* stream) {
     if (!q6k_head_supported(n_in, ncols) || n_rows <= 0 || !weights || !rows || !x_q8_1 || !y || !stream)
         return false;
+    if (ncols > 8) {
+        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            if (!q6k_head_mmvq_rows_multi(weights, rows, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+                                          y + (size_t) c0 * n_rows, n_in, n_rows, nc, stream))
+                return false;
+        }
+        return true;
+    }
     const auto s = (cudaStream_t) stream;
     if (n_in == 2048) launch_rows_mapped_bpr<8>(weights, rows, x_q8_1, y, n_rows, ncols, s);
     else launch_rows_mapped_bpr<10>(weights, rows, x_q8_1, y, n_rows, ncols, s);
@@ -920,6 +930,15 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
     if (!q6k_head_supported(n_in, ncols) || n_out <= 0 || !weights || !x_q8_1 || !y) {
         basalt::log::error("basalt", "q6k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
+    }
+    if (ncols > 8) {
+        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            q6k_head_mmvq(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+                          y + (size_t) c0 * n_out, n_in, n_out, nc, stream);
+        }
+        return;
     }
     const auto s = (cudaStream_t) stream;
     if (n_in == 2048) launch_mmvq_bpr<8>(weights, x_q8_1, y, n_out, ncols, s);
@@ -1018,14 +1037,24 @@ void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream,
 size_t q6k_vhead_scratch_bytes() { return sizeof(VScratch); }
 
 bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
-    return (n_in == 2048 || n_in == 2560) && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 && ncols <= 8;
+    return (n_in == 2048 || n_in == 2560) && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 && ncols <= 16;
 }
 
 void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                void* scratch, void* stream, const int* col_from) {
-    if (!q6k_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
+    if (!q6k_vhead_supported(n_in, n_out, ncols) || (ncols > 8 && col_from != nullptr) ||
+        !proxy || !weights || !x_q8_1 || !y || !scratch) {
         basalt::log::error("basalt", "q6k_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
         std::exit(1);
+    }
+    if (ncols > 8) {
+        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            q6k_vhead(proxy, weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+                      y + (size_t) c0 * n_out, n_in, n_out, nc, scratch, stream, nullptr);
+        }
+        return;
     }
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;

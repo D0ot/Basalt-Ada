@@ -33,7 +33,7 @@ bool Verifier::WindowRecorder::head() {
                                  v_.xq_ != nullptr && v_.head_ != nullptr && v_.head_->loaded();
         const size_t xq_row_bytes = (size_t) (N / 32) * 36;
         if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[kBatchVerifyMaxT];
             for (int t = 0; t < T; ++t) {
                 FusedGrArgs& a = fa[t];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
