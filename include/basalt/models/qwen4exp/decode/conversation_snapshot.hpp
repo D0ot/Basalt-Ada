@@ -26,6 +26,8 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& state
                               int64_t upto, bool include_index, std::string& error);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
+bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                                    int64_t full_upto, int64_t upto, bool include_index, std::string& error);
 // The K/V up to `upto` of `from` into `to` (the same layout) without a host copy: what a save of `from` and a
 // restore of it into `to` leave there.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto,
@@ -109,5 +111,10 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
+/// Restores only the K/V prefix `[0, upto)` of a validated donor snapshot (without copying `image.live` running state,
+/// which the caller mounts from a borrowed checkpoint at `upto`). Requires `0 <= upto <= image.live.ids.size()`.
+ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, SessionState& session,
+                                                          const ModelGeometry& g, const QsaState* draft, int64_t upto,
+                                                          std::string& error);
 
 } // namespace basalt::core

@@ -239,18 +239,28 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
 }
 }  // namespace
 
-bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                             int64_t upto, bool index, std::string& error) {
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                    int64_t full_upto, int64_t upto, bool index, std::string& error) {
+    if (upto < 0 || upto > full_upto) {
+        error = "conversation snapshot: invalid K/V prefix extent";
+        return false;
+    }
+    if (!conversation_kv_validate(image, st, g, full_upto, index, error)) return false;
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<const ConversationBuffer*, 5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
-        if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+        if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return settle_resident(st, g, upto, error);
+}
+
+bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                             int64_t upto, bool index, std::string& error) {
+    return conversation_kv_restore_prefix(image, st, g, upto, upto, index, error);
 }
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, bool index,

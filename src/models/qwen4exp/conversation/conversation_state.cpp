@@ -380,16 +380,30 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
 }
 
-ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
-                                                   const ModelGeometry& g, const QsaState* draft, std::string& error) {
+ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, SessionState& ss,
+                                                          const ModelGeometry& g, const QsaState* draft, int64_t upto,
+                                                          std::string& error) {
+    const int64_t full = (int64_t) image.live.ids.size();
+    if (upto < 0 || upto > full) {
+        error = "conversation snapshot: invalid prefix restore extent";
+        return ConversationRestore::invalid;
+    }
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
-    const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < owned_qsa(ss); ++j)
-        if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
+        if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, full, upto, true, error))
             return ConversationRestore::transfer_failed;
-    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
-        !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+    if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, full, upto, false, error))
+        return ConversationRestore::transfer_failed;
+    return ConversationRestore::restored;
+}
+
+ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
+                                                   const ModelGeometry& g, const QsaState* draft, std::string& error) {
+    const int64_t upto = (int64_t) image.live.ids.size();
+    const ConversationRestore r = conversation_snapshot_restore_prefix(image, ss, g, draft, upto, error);
+    if (r != ConversationRestore::restored) return r;
+    if (!conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }
 

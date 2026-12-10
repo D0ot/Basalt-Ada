@@ -215,10 +215,43 @@ Flow Request::restore() {
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     incoming_lent = false;
+    incoming_pin = 0;
+    auto drain_spilled = [&] {
+        for (auto& sc : runtime_.conversations->take_spilled())
+            if (!runtime_.disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec))
+                runtime_.disk.put(std::move(sc), runtime_.kDiskQueueCap);
+    };
+    auto return_taken_incoming = [&] {
+        if (!incoming || from_disk) return;
+        if (incoming->from_slot) {
+            runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+        } else {
+            (void) runtime_.conversations->put(std::move(*incoming));
+        }
+        drain_spilled();
+        incoming.reset();
+    };
+    bool incoming_return_armed = false;
+    struct RestoreGuard {
+        Request& req;
+        bool& armed;
+        decltype(return_taken_incoming)& put_back;
+        ~RestoreGuard() {
+            if (req.incoming_pin && req.runtime_.conversations) req.runtime_.conversations->unpin(req.incoming_pin);
+            req.incoming_pin = 0;
+            if (armed) put_back();
+        }
+    } restore_guard{*this, incoming_return_armed, return_taken_incoming};
+
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
-        runtime_.conversations->note_hit(parked.index);
-        incoming.emplace(runtime_.conversations->take(parked.index));
+        if (incoming_lent) {
+            incoming_pin = runtime_.conversations->pin(parked.index);
+        } else {
+            runtime_.conversations->note_hit(parked.index);
+            incoming.emplace(runtime_.conversations->take(parked.index));
+            incoming_return_armed = true;
+        }
     }
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
@@ -226,7 +259,13 @@ Flow Request::restore() {
     // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
     if (!runtime_.batch_on() && basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok) {
         runtime_.shed_if_low();
-        if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
+        if (incoming_lent && !lent_donor()) {
+            incoming_lent = false;
+            incoming_pin = 0;
+            in_tokens = 0;
+            in_live = false;
+        }
+        if (!basalt::platform::ram_continues_live(from_live && !incoming && !lent_donor() && !from_disk && slot_source < 0,
                                                    n - resume)) {
             uint64_t avail = 0, floor = 0;
             (void) basalt::platform::ram_guard_level(&avail, &floor);
@@ -247,8 +286,8 @@ Flow Request::restore() {
             // would continue goes back to the cache, the live one stays as it is (a batch slot's request ends
             // in its prompt read, which hands the slot back)
             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
-                if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
-                else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
+                return_taken_incoming();
+                incoming_return_armed = false;
                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
                                   waited() / 1000.0);
                 basalt::log::info("basalt serve", "prompt %lld tokens = 0 reused + 0 of %lld read in 0 ms "
@@ -307,30 +346,39 @@ Flow Request::restore() {
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming_lent = runtime_.conversations->shares_start_only(again);
-                runtime_.conversations->note_hit(again.index);
-                incoming.emplace(runtime_.conversations->take(again.index));
+                if (incoming_lent) {
+                    incoming_pin = runtime_.conversations->pin(again.index);
+                } else {
+                    runtime_.conversations->note_hit(again.index);
+                    incoming.emplace(runtime_.conversations->take(again.index));
+                    incoming_return_armed = true;
+                }
                 in_tokens = again.tokens;
                 in_live = again.live;
             }
         }
     }
-    if (incoming) slot_source = -1;
+    if (incoming || lent_donor()) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
-    if (own_partial && from_live && !incoming && slot_source < 0) {
+    if (own_partial && from_live && !incoming && !lent_donor() && slot_source < 0) {
         resumed_from0 = own_partial_from0;
         resumed_chunk = own_partial_chunk;
     }
     // Reject the entire image before parking/overwriting the outgoing
     // state. Invalid entries can safely fall back to its existing prefix.
     validate_incoming();
+    if (!incoming) incoming_return_armed = false;
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
-    if ((!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+    const bool has_incoming = incoming || lent_donor() != nullptr;
+    if ((!from_live || has_incoming || slot_source >= 0) &&
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, (has_incoming || slot_source >= 0) ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    drain_spilled();
+    incoming_return_armed = false;
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
         if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
@@ -373,22 +421,48 @@ Flow Request::restore() {
     }
     runtime_.park_keep = -1;
     restore_t0 = Clock::now();
-    if (incoming) {
+    if (incoming || lent_donor()) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
-    if (incoming && incoming_lent) {
-        // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
-        // where it leaves, and the conversation goes back to the cache as it was, for its own next turn
-        runtime_.live = incoming->live.ids;
-        runtime_.live_imgs = incoming->live.imgs;
-        runtime_.checks.clear();
-        for (const ConvCheckpoint& c : incoming->checkpoints)
-            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
-        runtime_.cvec_cached = incoming->cvec;
-        resume = in_tokens;
-        from_live = in_live;
-        if (incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
-        else (void) runtime_.conversations->put(std::move(*incoming));
+    bool restored_any = false;
+    if (const auto* donor = lent_donor()) {
+        // Another conversation sharing this prompt's start stays parked in place for its own next turn: clone only
+        // its checkpoints up to `in_tokens` (with stage parts reassembled on layer splits) after restoring its KV prefix.
+        if (basalt::core::conversation_lent_checkpoints(*donor, in_tokens, lent_stage_count(), runtime_.checks)) {
+            const int32_t* donor_ids = (int64_t) donor->live.ids.size() >= in_tokens ? donor->live.ids.data() : nullptr;
+            if (!donor_ids) {
+                for (const auto& c : runtime_.checks) {
+                    if ((int64_t) c.ids.size() >= in_tokens) { donor_ids = c.ids.data(); break; }
+                }
+            }
+            if (!donor_ids) {
+                runtime_.live.clear();
+                runtime_.live_imgs.clear();
+                runtime_.checks.clear();
+                resume = 0;
+                from_live = false;
+                runtime_.conversations->unpin(incoming_pin);
+                incoming_pin = 0;
+            } else {
+                runtime_.live.assign(donor_ids, donor_ids + in_tokens);
+            runtime_.live_imgs.clear();
+            for (const auto& img : donor->live.imgs)
+                if (img.start < in_tokens) runtime_.live_imgs.push_back(img);
+            runtime_.cvec_cached = donor->cvec;
+            resume = in_tokens;
+            from_live = false;
+                runtime_.conversations->limit_reuse(0);
+                restored_any = true;
+            }
+        } else {
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+        }
+        runtime_.conversations->unpin(incoming_pin);
+        incoming_pin = 0;
     } else if (incoming) {
         runtime_.live = std::move(incoming->live.ids);
         runtime_.live_imgs = std::move(incoming->live.imgs);
@@ -397,9 +471,10 @@ Flow Request::restore() {
         resume = in_tokens;
         from_live = in_live;
         retain_image();
-    }
-    if (incoming) {
         incoming.reset();   // its running state and checkpoints are in the session now
+        restored_any = true;
+    }
+    if (restored_any) {
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
                      (long long) resume, from_live ? "live" : "checkpoint", restore_ms,

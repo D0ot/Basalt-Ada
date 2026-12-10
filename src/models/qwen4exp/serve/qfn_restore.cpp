@@ -69,34 +69,43 @@ Flow QfnRequest::slot_bind() {
 void QfnRequest::validate_incoming() {
     // Reject the entire image before parking/overwriting the outgoing
     // state. Invalid entries can safely fall back to its existing prefix.
-    if (incoming && incoming->stage_images.size() != runtime_.stages.size()) {
-        basalt::log::info("basalt serve", "conversation cache: discard snapshot (stage count)");
+    auto drop = [&] {
         incoming.reset();
+        if (incoming_pin) { runtime_.conversations->unpin(incoming_pin); incoming_pin = 0; }
+        incoming_lent = false;
+    };
+    const auto* src = incoming ? &*incoming : lent_donor();
+    if (src && src->stage_images.size() != runtime_.stages.size()) {
+        basalt::log::info("basalt serve", "conversation cache: discard snapshot (stage count)");
+        drop();
+        src = nullptr;
     }
-    if (incoming) for (size_t i = 0; i < runtime_.stages.size(); ++i) {
+    if (src) for (size_t i = 0; i < runtime_.stages.size(); ++i) {
         const basalt::core::OnDevice on(runtime_.stages[i]->dev);
-        if (!basalt::core::conversation_snapshot_validate(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
+        if (!basalt::core::conversation_snapshot_validate(src->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
                 nullptr, runtime_.err)) {
             basalt::log::warn("basalt serve", "conversation cache: discard invalid stage snapshot (%s)",
                          runtime_.err.c_str());
-            incoming.reset();
+            drop();
+            src = nullptr;
             runtime_.err.clear();
             break;
         }
     }
-    if (incoming && !basalt::core::conversation_snapshot_validate(*incoming, *runtime_.rsp, runtime_.g,
+    if (src && !basalt::core::conversation_snapshot_validate(*src, *runtime_.rsp, runtime_.g,
             runtime_.mtp_kv, runtime_.err)) {
         basalt::log::warn("basalt serve", "conversation cache: discard invalid snapshot (%s)", runtime_.err.c_str());
-        incoming.reset();
+        drop();
         runtime_.err.clear();
     }
 }
 
 Flow QfnRequest::make_room() {
     // the elastic KV: every cell this request writes is backed before anything (a restore, a slot's copy, the
-    // read) writes it
-    // (a restore writes the snapshot's whole live K/V, which can be longer than this prompt)
-    kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
+    // read) writes it. A full restore writes the snapshot's whole live K/V; a shared-prefix borrow restores only
+    // `[0, in_tokens)`, never demanding the donor's longer tail VRAM.
+    const int64_t incoming_need = incoming ? (int64_t) incoming->live.ids.size() : (lent_donor() ? in_tokens : 0);
+    kv_need = std::max<int64_t>(n, incoming_need);
     runtime_.park_keep = slot_source;   // the conversation this request continues stays where it is
     keep_routed.emplace(runtime_.kv_keep_routed);
     runtime_.kv_keep_routed = runtime_.batch_on();
@@ -154,6 +163,10 @@ Flow QfnRequest::make_room() {
 }
 
 Flow QfnRequest::restore_image() {
+        const auto* src = incoming ? &*incoming : lent_donor();
+        if (!src) return Flow::proceed;
+        const bool lent = !incoming;
+        const int64_t upto = lent ? in_tokens : (int64_t) src->live.ids.size();
         if (runtime_.dflash2_on) runtime_.dflash2.invalidate();
         // the draft layer's K/V goes to the main sequence, which then holds it as written
         if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) {
@@ -161,15 +174,20 @@ Flow QfnRequest::restore_image() {
             return Flow::error;
         }
         // a snapshot that cannot be restored is dropped and the prompt read from the start
-        bool restored = basalt::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
-                runtime_.g, runtime_.mtp_kv, runtime_.err) == basalt::core::ConversationRestore::restored;
-        if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, (int64_t) incoming->live.ids.size());
+        bool restored = (lent ? basalt::core::conversation_snapshot_restore_prefix(*src, *runtime_.rsp, runtime_.g,
+                                    runtime_.mtp_kv, upto, runtime_.err)
+                              : basalt::core::conversation_snapshot_restore(*src, *runtime_.rsp, runtime_.g,
+                                    runtime_.mtp_kv, runtime_.err)) == basalt::core::ConversationRestore::restored;
+        if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, upto);
         int failed_stage = -1;
         for (size_t i = 0; restored && i < runtime_.stages.size(); ++i) {   // the later stages' parts
             const basalt::core::OnDevice on(runtime_.stages[i]->dev);
-            if (basalt::core::conversation_snapshot_restore(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
-                    nullptr, runtime_.err) !=
-                basalt::core::ConversationRestore::restored) {
+            const auto sr = lent
+                ? basalt::core::conversation_snapshot_restore_prefix(src->stage_images[i], runtime_.stages[i]->ss,
+                      runtime_.g, nullptr, upto, runtime_.err)
+                : basalt::core::conversation_snapshot_restore(src->stage_images[i], runtime_.stages[i]->ss,
+                      runtime_.g, nullptr, runtime_.err);
+            if (sr != basalt::core::ConversationRestore::restored) {
                 restored = false;
                 failed_stage = runtime_.stages[i]->dev;
                 break;
@@ -191,6 +209,8 @@ Flow QfnRequest::restore_image() {
             }
             runtime_.err.clear();
             incoming.reset();
+            if (incoming_pin) { runtime_.conversations->unpin(incoming_pin); incoming_pin = 0; }
+            incoming_lent = false;
             runtime_.live.clear();
             runtime_.live_imgs.clear();
             runtime_.checks.clear();

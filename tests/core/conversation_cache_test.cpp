@@ -611,5 +611,142 @@ int main() {
               "slot value: the dense old slot survived");
         check(cache.best(std::vector<int32_t>{17, 18, 19, 20}, {}, true).tokens == 0, "slot value: the sparse slot left");
     }
+    {
+        // Monotonic nanosecond clock + checkpoint-only value eviction score (empty live.ids, non-empty checkpoints).
+        const uint64_t t0 = conversation_monotonic_ns();
+        const uint64_t t1 = conversation_monotonic_ns();
+        check(t0 > 0 && t1 >= t0, "monotonic ns clock is positive and non-decreasing");
+
+        const size_t one = 1u << 20;
+        ConversationCache cache(40 * one, 4, true);
+        SavedConversation ck_dense;
+        ck_dense.cvec = true;
+        ck_dense.live.state_a.resize(one, 7);
+        ConversationCheckpoint deep_cp;
+        deep_cp.ids.assign(64, 3);
+        ck_dense.checkpoints.push_back(std::move(deep_cp));   // live.ids empty, checkpoint has 64 tokens!
+
+        SavedConversation live_sparse;
+        live_sparse.cvec = true;
+        live_sparse.live.ids = {9, 10};
+        live_sparse.live.state_a.resize(25 * one, 7);
+
+        check(cache.put(std::move(ck_dense)) && cache.put(std::move(live_sparse)),
+              "ckpt-only value: park checkpoint-only dense and live sparse");
+        check(cache.make_room(20 * one), "ckpt-only value: room made");
+        std::vector<int32_t> probe(65, 3);
+        probe[64] = 99;
+        check(cache.size() == 1 && cache.best(probe, {}, true).tokens == 64,
+              "ckpt-only value: checkpoint-only entry scored by max checkpoint tokens and survived");
+    }
+    {
+        // Unified put() + put_slot() budget & slot accounting: up to `keep` active batch-slot parks stay exempt,
+        // while extra retained slot parks (`slots_ > keep`) share `(budget_, slots_)` with `put()` in both orders.
+        const size_t one = 1u << 20;
+        auto made = [&](int32_t tag, size_t state_bytes) {
+            SavedConversation s;
+            s.live.ids = {tag, tag + 1, tag + 2};
+            s.live.state_a.resize(state_bytes, 7);
+            s.cvec = true;
+            return s;
+        };
+        ConversationCache cache(31 * one, 3, false);
+        check(cache.put(made(10, 10 * one)) && cache.put(made(20, 10 * one)) && cache.put(made(30, 10 * one)),
+              "unified: fill 3 budgeted slots (~30 MiB)");
+        // 1st put_slot with keep=1 is the 1 exempt active batch slot: all 3 budgeted parks stay.
+        cache.put_slot(made(100, 10 * one), 1);
+        check(cache.size() == 4 && cache.slot_size() == 1, "unified: 1 active slot sits beside 3 budgeted parks");
+        // 2nd put_slot with keep=1 demotes 1st slot into the shared 3-slot / 30 MiB pool, evicting oldest budgeted park!
+        cache.put_slot(made(200, 10 * one), 1);
+        check(cache.size() <= 4 && cache.bytes() - 10 * one <= 31 * one,
+              "unified: put_slot beyond keep never doubles RAM or slots past budget + keep");
+        check(cache.best(std::vector<int32_t>{10, 11, 12, 13}, {}, true).tokens == 0,
+              "unified: oldest non-exempt park evicted when excess slot park entered budget");
+
+        // Reverse order: fill via put_slot(keep=1) up to slots_=3, then put() must evict excess slot parks to fit budget.
+        ConversationCache rev(26 * one, 3, false);
+        rev.put_slot(made(1, 10 * one), 1);
+        rev.put_slot(made(4, 10 * one), 1);
+        rev.put_slot(made(7, 10 * one), 1);   // 1 exempt (10M) + 2 excess (20M <= 25M)
+        check(rev.size() == 3, "unified reverse: 1 exempt + 2 excess slot parks fit 25 MiB budget");
+        check(rev.put(made(50, 15 * one)), "unified reverse: budgeted put evicts excess slot park to stay <= 25 MiB");
+        check(rev.size() == 3 && rev.best(std::vector<int32_t>{7, 8, 9, 10}, {}, true).tokens == 3 &&
+              rev.best(std::vector<int32_t>{50, 51, 52, 53}, {}, true).tokens == 3 &&
+              rev.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true).tokens == 0,
+              "unified reverse: newest active slot and incoming put survive while oldest excess slot park leaves");
+
+        // Multi-slot value-eviction protection: with keep=2 (parallel=2), slots_=3, value_eviction=true,
+        // an active partner slot with a short prompt (low tokens/MiB score) must NOT be evicted by put_slot's
+        // pre-trim when a 4th slot park arrives — older non-protected slot parks must leave instead.
+        ConversationCache par(60 * one, 3, true);
+        auto made_n = [&](int32_t tag, size_t n_tok, size_t state_bytes) {
+            SavedConversation s;
+            s.live.ids.resize(n_tok);
+            for (size_t k = 0; k < n_tok; ++k) s.live.ids[k] = tag + (int32_t) k;
+            s.live.state_a.resize(state_bytes, 7);
+            s.cvec = true;
+            return s;
+        };
+        par.put_slot(made_n(1000, 64, one), 2);       // old high-score slot park
+        par.put_slot(made_n(2000, 32, one), 2);       // old mid-score slot park
+        par.put_slot(made_n(3000, 2, 15 * one), 2);   // newest partner slot (protected keep-1 = 1), very low score!
+        par.put_slot(made_n(4000, 16, one), 2);       // incoming active slot -> must evict 2000, NOT protected 3000!
+        check(par.best(std::vector<int32_t>{3000, 3001, 9999}, {}, true).tokens == 2,
+              "parallel keep=2 value_evict: newest keep-1 active partner slot protected despite low tokens/MiB score");
+        auto probe_n = [](int32_t tag, size_t n_tok) {
+            std::vector<int32_t> v(n_tok + 1);
+            for (size_t k = 0; k < n_tok; ++k) v[k] = tag + (int32_t) k;
+            v[n_tok] = 99999;
+            return v;
+        };
+        check(par.best(probe_n(1000, 64), {}, true).tokens == 64 &&
+              par.best(probe_n(2000, 32), {}, true).tokens == 0,
+              "parallel keep=2 value_evict: lowest-scoring unprotected older slot park evicted instead");
+    }
+    {
+        // In-place pinned prefix borrow (`pin` + `lent_checkpoints`): preserves donor position, hits, and layer-split
+        // stage_parts without removing donor or letting `make_room` evict the pinned donor.
+        const size_t one = 1u << 20;
+        ConversationCache cache(25 * one, 2, false);
+        SavedConversation donor;
+        donor.cvec = true;
+        donor.live.ids = {1, 2, 3, 4, 10, 11, 12};
+        donor.live.state_a.resize(10 * one, 5);
+        ConversationCheckpoint root_s0, turn_s0, root_s1, turn_s1;
+        root_s0.ids = {1, 2, 3, 4}; root_s0.state_a.assign(64, 11);
+        turn_s0.ids = {1, 2, 3, 4, 10, 11}; turn_s0.state_a.assign(64, 12);
+        root_s1.ids = {1, 2, 3, 4}; root_s1.state_a.assign(64, 21);
+        turn_s1.ids = {1, 2, 3, 4, 10, 11}; turn_s1.state_a.assign(64, 22);
+        donor.checkpoints = {root_s0, turn_s0};
+        SavedConversation stage1;
+        stage1.checkpoints = {root_s1, turn_s1};
+        donor.stage_images.push_back(std::move(stage1));
+        check(cache.put(std::move(donor)), "lent: park split donor");
+
+        SavedConversation other;
+        other.cvec = true;
+        other.live.ids = {90, 91, 92};
+        other.live.state_a.resize(10 * one, 6);
+        check(cache.put(std::move(other)), "lent: park second entry");
+
+        const auto m = cache.best(std::vector<int32_t>{1, 2, 3, 4, 55, 56}, {}, true);
+        check(m.index == 0 && m.tokens == 4 && cache.shares_start_only(m), "lent: matches donor root at index 0");
+        const uint64_t pid = cache.pin(m.index);
+        check(pid != 0 && cache.find_pinned(pid) != nullptr, "lent: donor pinned in place");
+        // Outgoing park during borrow: make_room must evict `other` (index 1), NOT the pinned donor at index 0!
+        check(cache.make_room(10 * one, 0), "lent: make_room succeeds while donor is pinned");
+        check(cache.find_pinned(pid) != nullptr && cache.find_pinned(pid)->hits == 0,
+              "lent: pinned donor survives eviction with zero hit inflation");
+        std::vector<ConversationCheckpoint> borrowed;
+        check(cache.lent_checkpoints(pid, 4, 1, borrowed) && borrowed.size() == 1 &&
+              borrowed[0].ids == std::vector<int32_t>({1, 2, 3, 4}) &&
+              borrowed[0].stage_parts.size() == 1 &&
+              borrowed[0].stage_parts[0].state_a == CheckpointBytes(64, 21),
+              "lent: clones only checkpoints <= upto and reassembles layer-split stage_parts");
+        check(!cache.lent_checkpoints(pid, 4, 2, borrowed), "lent: rejects stage count mismatch");
+        cache.unpin(pid);
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 99}, {}, true).tokens == 6,
+              "lent: donor still resumes from its own deeper turn checkpoint afterwards");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

@@ -28,9 +28,11 @@ struct HostPin {
     void (*unpin)(void* p);
 };
 
-/// Monotonic nanoseconds for the value policy's idle-time weight (SavedConversation's parked_at / last_hit).
+/// Monotonic nanoseconds for the value policy's idle-time weight (SavedConversation's last_hit).
 inline uint64_t conversation_monotonic_ns() {
-    return (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
@@ -336,6 +338,10 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     return true;
 }
 
+struct SavedConversation;
+inline bool conversation_lent_checkpoints(const SavedConversation& src, int64_t upto, size_t n_stages,
+                                          std::vector<ConversationCheckpoint>& out);
+
 struct SavedConversation {
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
@@ -348,8 +354,9 @@ struct SavedConversation {
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
     bool from_slot = false;
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
-    // monotonic nanoseconds it parked and was last taken (0: never stamped)
-    uint64_t hits = 0, parked_at = 0, last_hit = 0;
+    // monotonic nanoseconds it was last parked or taken (0: never stamped). `cache_id` identifies an entry in place
+    // while a shared-prefix request borrows its checkpoints across outgoing parking.
+    uint64_t hits = 0, last_hit = 0, cache_id = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
@@ -362,6 +369,37 @@ struct SavedConversation {
         return n;
     }
 };
+
+/// Clones checkpoints up to `upto` tokens from a parked conversation without mutating or removing it.
+/// With a layer split (`n_stages > 0`), reassembles each cloned checkpoint's `stage_parts` from `src.stage_images`.
+inline bool conversation_lent_checkpoints(const SavedConversation& src, int64_t upto, size_t n_stages,
+                                          std::vector<ConversationCheckpoint>& out) {
+    out.clear();
+    if (n_stages == 0) {
+        if (!src.stage_images.empty()) return false;
+        for (const auto& c : src.checkpoints)
+            if ((int64_t) c.ids.size() <= upto) out.push_back(c);
+        return true;
+    }
+    if (src.stage_images.size() != n_stages) return false;
+    for (const auto& si : src.stage_images)
+        if (si.checkpoints.size() != src.checkpoints.size()) return false;
+    for (size_t j = 0; j < src.checkpoints.size(); ++j) {
+        if ((int64_t) src.checkpoints[j].ids.size() > upto) continue;
+        for (size_t k = 0; k < n_stages; ++k) {
+            if (src.stage_images[k].checkpoints[j].ids != src.checkpoints[j].ids) {
+                out.clear();
+                return false;
+            }
+        }
+        ConversationCheckpoint cp = src.checkpoints[j];
+        cp.stage_parts.clear();
+        cp.stage_parts.reserve(n_stages);
+        for (size_t k = 0; k < n_stages; ++k) cp.stage_parts.push_back(src.stage_images[k].checkpoints[j]);
+        out.push_back(std::move(cp));
+    }
+    return true;
+}
 
 /// Element-by-element token equality, any token width.  Every caller only asks "equal or not", so this is the shape
 /// the bulk path below has to agree with.
@@ -376,7 +414,7 @@ bool conversation_ids_equal_linear(const int32_t* ids, size_t n, const Token* pr
 /// so that case compares in bulk (`memcmp` over the slice); any other token width falls back to the element-wise loop.
 template<class Token>
 bool conversation_ids_equal(const int32_t* ids, size_t n, const Token* prompt) {
-    if constexpr (std::is_same_v<Token, int32_t>) return std::memcmp(ids, prompt, n * sizeof(int32_t)) == 0;
+    if constexpr (std::is_same_v<Token, int32_t>) return n == 0 || std::memcmp(ids, prompt, n * sizeof(int32_t)) == 0;
     else return conversation_ids_equal_linear(ids, n, prompt);
 }
 
@@ -430,7 +468,8 @@ public:
         reuse_owner_ = owner;
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
-        if (enabled() && candidate.bytes() <= budget_ - (bytes_ - slot_bytes_)) reuse_ = std::move(candidate);
+        const size_t non_exempt = bytes_ - exempt_bytes();
+        if (enabled() && non_exempt <= budget_ && candidate.bytes() <= budget_ - non_exempt) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
@@ -449,7 +488,7 @@ public:
     size_t retained_bytes() const { return reuse_.bytes(); }
     bool can_fit(size_t incoming, size_t held = 0) const {
         return enabled() && held <= budget_ && incoming <= budget_ - held &&
-               entries_.size() - slot_count_ < slots_ && budgeted_bytes() <= budget_ - held - incoming;
+               budgeted_slots() < slots_ && budgeted_bytes() <= budget_ - held - incoming;
     }
 
     template<class Token>
@@ -481,8 +520,31 @@ public:
         return false;
     }
 
+    /// Pins an entry in place while another conversation borrows its prefix checkpoints across `park_current`.
+    /// A pinned entry stays at its deque position, keeps its `hits` untouched, and is skipped by eviction/supersede.
+    uint64_t pin(size_t index) {
+        if (index >= entries_.size()) return 0;
+        if (entries_[index].cache_id == 0) entries_[index].cache_id = ++next_id_;
+        pinned_id_ = entries_[index].cache_id;
+        return pinned_id_;
+    }
+    void unpin(uint64_t id) noexcept {
+        if (id != 0 && pinned_id_ == id) pinned_id_ = 0;
+    }
+    const SavedConversation* find_pinned(uint64_t id) const {
+        if (id == 0) return nullptr;
+        for (const auto& e : entries_)
+            if (e.cache_id == id) return &e;
+        return nullptr;
+    }
+    bool lent_checkpoints(uint64_t id, int64_t upto, size_t n_stages, std::vector<ConversationCheckpoint>& out) const {
+        const SavedConversation* src = find_pinned(id);
+        return src != nullptr && conversation_lent_checkpoints(*src, upto, n_stages, out);
+    }
+
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
+        if (pinned_id_ != 0 && out.cache_id == pinned_id_) pinned_id_ = 0;
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         forget(out);
         return out;
@@ -490,31 +552,43 @@ public:
 
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
-    // The idle slots' conversations are outside the budget: they stay.
+    // Up to `slot_keep_` active idle-slot parks sit outside the budget; any extra retained slot parks share `budget_`
+    // and `slots_` with budgeted `put()` entries.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         if (budgeted_bytes() > budget_ - held - incoming) reuse_ = {};
-        while (entries_.size() - slot_count_ >= slots_ || bytes_ - slot_bytes_ > budget_ - held - incoming)
-            if (!evict_oldest(false)) break;
-        return true;
+        while (budgeted_slots() >= slots_ || bytes_ - exempt_bytes() > budget_ - held - incoming)
+            if (!evict_non_exempt(slot_keep_)) break;
+        return budgeted_slots() < slots_ && bytes_ - exempt_bytes() <= budget_ - held - incoming;
     }
 
     /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots regardless of the byte budget (the caller
     /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
-    /// distinct conversations within `budget_` so serial multi-session workflows keep waiting conversations parked.
+    /// distinct conversations sharing `(budget_, slots_)` with `put()` beyond the `keep` active batch slots.
     void put_slot(SavedConversation&& image, size_t keep) {
+        slot_keep_ = keep;
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
+        const size_t protect = keep > 0 ? keep - 1 : 0;
         const size_t n = image.bytes();
-        while (slot_count_ > 0 &&
-               (slot_count_ >= limit || (enabled() && slot_count_ >= keep && slot_bytes_ + n > budget_)) &&
-               evict_oldest(true)) {}
+        while (slot_count_ > 0 && slot_count_ >= limit && evict_oldest(true, protect, enabled())) {}
         if (limit == 0) {
             if (spill_) spilled_.push_back(std::move(image));
             return;
         }
+        if (enabled() && keep > 0) {
+            // Incoming `image` occupies one of the `keep` exempt active-slot seats; up to `keep - 1` newest existing
+            // slot entries stay exempt beside it, and every other entry must fit within `(budget_, slots_)`.
+            const size_t protect = keep - 1;
+            if ((bytes_ - newest_slot_bytes(protect)) + reuse_.bytes() > budget_) reuse_ = {};
+            while (entries_.size() - std::min(slot_count_, protect) > slots_ ||
+                   bytes_ - newest_slot_bytes(protect) > budget_) {
+                if (!evict_non_exempt(protect)) break;
+            }
+        }
+        if (image.cache_id == 0) image.cache_id = ++next_id_;
         image.from_slot = true;
-        image.parked_at = image.last_hit = conversation_monotonic_ns();
+        image.last_hit = conversation_monotonic_ns();
         entries_.push_back(std::move(image));
         bytes_ += n;
         slot_bytes_ += n;
@@ -543,6 +617,7 @@ public:
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
+            if (pinned_id_ != 0 && e.cache_id == pinned_id_) { ++i; continue; }
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -570,6 +645,8 @@ public:
         bytes_ = 0;
         slot_bytes_ = 0;
         slot_count_ = 0;
+        slot_keep_ = 0;
+        pinned_id_ = 0;
         reuse_ = {};
         reuse_owner_ = nullptr;
         return freed;
@@ -580,38 +657,88 @@ public:
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
+        if (image.cache_id == 0) image.cache_id = ++next_id_;
         image.from_slot = false;
-        image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
+        image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
         entries_.push_back(std::move(image));
         bytes_ += n;
         return true;
     }
 
 private:
-    size_t budgeted_bytes() const { return bytes_ - slot_bytes_ + reuse_.bytes(); }
+    size_t exempt_slots() const { return std::min(slot_count_, slot_keep_); }
+    size_t newest_slot_bytes(size_t count) const {
+        if (count == 0 || slot_count_ == 0) return 0;
+        if (slot_count_ <= count) return slot_bytes_;
+        size_t rem = count, sum = 0;
+        for (size_t i = entries_.size(); i-- > 0 && rem > 0;) {
+            if (!entries_[i].from_slot) continue;
+            sum += entries_[i].bytes();
+            --rem;
+        }
+        return sum;
+    }
+    size_t exempt_bytes() const { return newest_slot_bytes(slot_keep_); }
+    size_t budgeted_slots() const { return entries_.size() - exempt_slots(); }
+    size_t budgeted_bytes() const { return (bytes_ - exempt_bytes()) + reuse_.bytes(); }
     // the bookkeeping of an entry that has left `entries_`
     void forget(const SavedConversation& e) {
         const size_t n = e.bytes();
         bytes_ -= n;
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }
-    // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
-    // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
-    // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
-    // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
-    // that kind.
-    bool evict_oldest(bool from_slot) {
+    bool is_protected_slot(size_t idx, size_t protect_newest_slots) const {
+        if (!entries_[idx].from_slot || protect_newest_slots == 0) return false;
+        if (slot_count_ <= protect_newest_slots) return true;
+        size_t newer = 0;
+        for (size_t j = entries_.size(); --j > idx;)
+            if (entries_[j].from_slot && ++newer >= protect_newest_slots) return false;
+        return true;
+    }
+    // Evicts from the unified non-exempt pool (budgeted `put()` entries plus any `from_slot` entries beyond the
+    // `protect_newest_slots` active batch slots), skipping any pinned donor entry.
+    bool evict_non_exempt(size_t protect_newest_slots) {
         size_t pick = entries_.size();
         double best = 0;
         if (value_eviction_) {
             for (size_t i = 0; i < entries_.size(); ++i) {
+                if (pinned_id_ != 0 && entries_[i].cache_id == pinned_id_) continue;
+                if (is_protected_slot(i, protect_newest_slots)) continue;
+                const double score = eviction_score(entries_[i]);
+                if (pick == entries_.size() || score < best) { pick = i; best = score; }
+            }
+        } else {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (pinned_id_ != 0 && entries_[i].cache_id == pinned_id_) continue;
+                if (is_protected_slot(i, protect_newest_slots)) continue;
+                pick = i;
+                break;
+            }
+        }
+        if (pick == entries_.size()) return false;
+        SavedConversation gone = std::move(entries_[pick]);
+        entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
+        forget(gone);
+        if (spill_) spilled_.push_back(std::move(gone));
+        ++evictions_;
+        return true;
+    }
+    bool evict_oldest(bool from_slot, size_t protect_newest_slots = 0, bool use_value = true) {
+        size_t pick = entries_.size();
+        double best = 0;
+        if (value_eviction_ && use_value) {
+            for (size_t i = 0; i < entries_.size(); ++i) {
                 if (entries_[i].from_slot != from_slot) continue;
+                if (pinned_id_ != 0 && entries_[i].cache_id == pinned_id_) continue;
+                if (from_slot && is_protected_slot(i, protect_newest_slots)) continue;
                 const double score = eviction_score(entries_[i]);
                 if (pick == entries_.size() || score < best) { pick = i; best = score; }
             }
         } else {
             for (size_t i = 0; i < entries_.size(); ++i) {
                 if (entries_[i].from_slot != from_slot) continue;
+                if (pinned_id_ != 0 && entries_[i].cache_id == pinned_id_) continue;
+                if (from_slot && is_protected_slot(i, protect_newest_slots)) continue;
                 pick = i;
                 break;
             }
@@ -629,10 +756,13 @@ private:
         const double hours = (double) (conversation_monotonic_ns() - e.last_hit) / 3600e9;
         const double weight = (double) (1 + e.hits) / (1.0 + hours);
         const double mib = (double) e.bytes() / (1024.0 * 1024.0);
-        return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
+        size_t tokens = e.live.ids.size();
+        for (const auto& c : e.checkpoints) tokens = std::max(tokens, c.ids.size());
+        return mib > 0 ? weight * (double) tokens / mib : 0;
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
-    size_t slot_bytes_ = 0, slot_count_ = 0;
+    size_t slot_bytes_ = 0, slot_count_ = 0, slot_keep_ = 0;
+    uint64_t next_id_ = 0, pinned_id_ = 0;
     bool value_eviction_ = false;
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;

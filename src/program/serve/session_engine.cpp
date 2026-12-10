@@ -913,7 +913,8 @@ private:
     Flow admit_room() override;
     Flow decode() override { return decode_loop(*this); }
     Flow make_room() override {
-        const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
+        const int64_t incoming_need = incoming ? (int64_t) incoming->live.ids.size() : (lent_donor() ? in_tokens : 0);
+        const int64_t kv_need = std::max<int64_t>(n, incoming_need);
         runtime_.park_keep = slot_source;
         rt_.park_idle_for(rt_.active_slot(), kv_need);
         return Flow::proceed;
@@ -949,17 +950,28 @@ private:
         sl.sfx->append(x);
     }
     Flow restore_image() override {
-        const int64_t positions = (int64_t) incoming->live.ids.size();
+        const auto* src = incoming ? &*incoming : lent_donor();
+        if (!src) return Flow::proceed;
+        const bool lent = !incoming;
+        const int64_t positions = lent ? in_tokens : (int64_t) src->live.ids.size();
+        const int32_t* hist_ids = (int64_t) src->live.ids.size() >= positions ? src->live.ids.data() : nullptr;
+        if (!hist_ids && lent) {
+            for (const ConvCheckpoint& c : src->checkpoints) {
+                if ((int64_t) c.ids.size() >= positions) { hist_ids = c.ids.data(); break; }
+            }
+        }
         // a conversation stored by a build whose running state had another layout is read again, not mounted
-        bool sized = incoming->live.state_a.size() == rt_.session().running_bytes();
-        for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && c.state_a.size() == rt_.session().running_bytes();
-        basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
+        bool sized = hist_ids != nullptr && src->live.state_a.size() == rt_.session().running_bytes();
+        for (const ConvCheckpoint& c : src->checkpoints) sized = sized && c.state_a.size() == rt_.session().running_bytes();
+        basalt::model::Result r = sized ? rt_.session().restore_cells(src->kv, positions)
                                         : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
-        if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
-        if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
+        if (r.ok() && !lent) r = rt_.restore_running_from(src->live.state_a, positions);
+        if (r.ok()) r = rt_.session().set_history(hist_ids, positions);
         if (!r.ok()) {
             basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
             incoming.reset();
+            if (incoming_pin) { runtime_.conversations->unpin(incoming_pin); incoming_pin = 0; }
+            incoming_lent = false;
             runtime_.live.clear();
             runtime_.live_imgs.clear();
             runtime_.checks.clear();

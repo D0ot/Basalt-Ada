@@ -279,6 +279,7 @@ private:
     Flow make_room() override;
     Flow restore_image() override;
     void adopt_checkpoints() override;
+    size_t lent_stage_count() const override { return runtime_.stages.size(); }
     void retain_image() override;
     bool session_reset() override;
     void draft_begin() override;

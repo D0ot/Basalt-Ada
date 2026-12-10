@@ -519,9 +519,14 @@ int QfnRuntime::init_conversations() {
     // (one view per slot, each at a fixed address: the verifier keeps solo window graphs per view)
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     rsp = &ss;
+    const bool value_evict = o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value;
     conversations.emplace(
         o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
-        (size_t) o.conversation_cache_slots);
+        (size_t) o.conversation_cache_slots,
+        value_evict);
+    if (o.prompt_cache > 0 && o.conversation_cache_mib > 0 && value_evict)
+        basalt::log::info("basalt serve",
+                          "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
 
     disk_floor = 0;                              // the RAM a capture or a read leaves free (set below)
 

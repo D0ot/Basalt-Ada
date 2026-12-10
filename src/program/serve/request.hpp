@@ -78,7 +78,11 @@ protected:
     int own_slot{};
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
-    bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
+    bool incoming_lent{};   ///< prefix borrow from a donor conversation pinned in place in `runtime_.conversations`
+    uint64_t incoming_pin{};
+    const basalt::core::SavedConversation* lent_donor() const {
+        return incoming_pin && runtime_.conversations ? runtime_.conversations->find_pinned(incoming_pin) : nullptr;
+    }
     int64_t in_tokens{};
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
@@ -185,6 +189,7 @@ protected:
     virtual Flow make_room() { return Flow::proceed; }
     virtual Flow restore_image() { return Flow::proceed; }
     virtual void adopt_checkpoints() {}
+    virtual size_t lent_stage_count() const { return 0; }
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }
     virtual void draft_begin() {}
