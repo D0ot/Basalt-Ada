@@ -1412,7 +1412,7 @@ basalt_gpu_test(NAME qsa_mid_parity COMMAND qsa_mid_parity)
 set_tests_properties(qsa_mid_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 add_executable(gr_parity tests/models/qwen4exp/kernels/gr_parity.cpp)
 target_include_directories(gr_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
 basalt_gpu_test(NAME gr_parity COMMAND gr_parity --selftest)
 
 add_executable(gdn_parity tests/models/qwen4exp/kernels/gdn_parity.cpp)

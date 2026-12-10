@@ -121,6 +121,81 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
             if (k < n_tok) y[(size_t) k * ldy + blockIdx.x] = acc[k];
 }
 
+// Multi-output-row variant for 9..16 activation rows: shares each activation load across NR output rows in registers
+// (cutting x L1/L2 read traffic by NRx on wide 16-row windows where 16*n_in floats exceed SM L1 capacity) while keeping
+// the exact BLOCK_SIZE pair stride, ordered FMAs, and warp/block reduction tree (bitwise identical to single-row).
+template <int BLOCK_SIZE, int NR, int NT>
+__global__ void __launch_bounds__(BLOCK_SIZE, 2) bf16_f32_mmvf_multi_nr_kernel(
+    const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok) {
+    pdl_wait();
+    const int t = threadIdx.x;
+    const int r0 = (int) blockIdx.x * NR;
+    constexpr int NW = BLOCK_SIZE / 32;
+    __shared__ float partials[NR][NT][NW > 1 ? NW : 1];
+    const uint32_t* w2[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const int row = r0 + r < n_out ? r0 + r : n_out - 1;
+        w2[r] = reinterpret_cast<const uint32_t*>(w + (size_t) row * n_in);
+    }
+    float acc[NR][NT];
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+        float bw0[NR], bw1[NR];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint32_t weight = __ldg(w2[r] + pair);
+            bw0[r] = f32_from_bf16((uint16_t) weight);
+            bw1[r] = f32_from_bf16((uint16_t) (weight >> 16));
+        }
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (k < n_tok) {
+                const float2 input = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+#pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    acc[r][k] = __fmaf_rn(bw0[r], input.x, acc[r][k]);
+                    acc[r][k] = __fmaf_rn(bw1[r], input.y, acc[r][k]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
+    if constexpr (NW > 1) {
+        if ((t & 31) == 0)
+#pragma unroll
+            for (int r = 0; r < NR; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) partials[r][k][t >> 5] = acc[r][k];
+        __syncthreads();
+        if (t < 32) {
+#pragma unroll
+            for (int r = 0; r < NR; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    float v = (t < NW) ? partials[r][k][t] : 0.0f;
+                    v = mmvf_warp_sum(v);
+                    if (t == 0 && r0 + r < n_out && k < n_tok) y[(size_t) k * ldy + r0 + r] = v;
+                }
+        }
+    } else {
+        if (t == 0)
+#pragma unroll
+            for (int r = 0; r < NR; ++r)
+                if (r0 + r < n_out)
+#pragma unroll
+                    for (int k = 0; k < NT; ++k)
+                        if (k < n_tok) y[(size_t) k * ldy + r0 + r] = acc[r][k];
+    }
+}
+
 int mmvf_block_size(int64_t n_in) {
     int best = 32;
     int64_t best_iterations = (n_in + 63) / 64;
@@ -148,10 +223,12 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
                                ldy, (int) n_in, n_tok); \
     else if (n_tok <= 8) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, \
                                     (int) n_in, n_tok); \
-    else if (n_tok <= 12) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 12>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, \
-                                     (int) n_in, n_tok); \
-    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, \
-                    (int) n_in, n_tok); \
+    else if (n_tok <= 12) launch_pdl(bf16_f32_mmvf_multi_nr_kernel<N, 2, 12>, dim3((unsigned) ((n_out + 1) / 2)), dim3(N), 0, st, x, ldx, w, y, ldy, \
+                                     (int) n_in, (int) n_out, n_tok); \
+    else if (n_out >= 184) launch_pdl(bf16_f32_mmvf_multi_nr_kernel<N, 4, 16>, dim3((unsigned) ((n_out + 3) / 4)), dim3(N), 0, st, x, ldx, w, y, ldy, \
+                                      (int) n_in, (int) n_out, n_tok); \
+    else launch_pdl(bf16_f32_mmvf_multi_nr_kernel<N, 2, 16>, dim3((unsigned) ((n_out + 1) / 2)), dim3(N), 0, st, x, ldx, w, y, ldy, \
+                    (int) n_in, (int) n_out, n_tok); \
     break
     switch (mmvf_block_size(n_in)) {
         MMVF_M(32); MMVF_M(64); MMVF_M(96); MMVF_M(128);

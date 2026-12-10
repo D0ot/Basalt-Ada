@@ -28,8 +28,8 @@ int main() {
     int bad = 0;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (int n_out : {E, 1}) {
-        for (int T : {2, 3, 4, 6}) {
+    for (int n_out : {E, 512, 129, 1}) {
+        for (int T : {2, 3, 4, 6, 8, 9, 12, 13, 16}) {
             std::vector<uint16_t> w((size_t) n_out * N);
             std::vector<float> x((size_t) T * N);
             for (auto& v : w) v = bf16(nd(rng) * 0.05f);
