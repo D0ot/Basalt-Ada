@@ -155,10 +155,11 @@ struct QfnRuntime::LoanEvents {
 };
 
 bool QfnRuntime::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
-    // Only the single-slot doorbell path is known to send a temporarily missing expert to the CPU.
+    // Only an idle single-request doorbell run (including SGEN/GEN on an idle --batch >= 2 server) sends
+    // temporarily missing experts to the CPU without contending with concurrent batch slots.
     LoanReturn& job = loan_return_;
     if (!loan_return_ready_ || !loan_part_complete_ || o.adapt_swaps == 0 ||
-        o.batch > 1 || batch_on() || o.no_pool || o.diag_fixed_experts ||
+        batch_on() || o.no_pool || o.diag_fixed_experts ||
         pipe_on || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
         d_res == nullptr || p.cache != &xcache || p.lent.empty() ||
         srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
@@ -315,7 +316,8 @@ bool QfnRequest::refill(std::string& e) {
 
 bool QfnRequest::refill_or_async(const std::vector<uint32_t>& hist, std::string& e) {
     const bool allow_async = !ov_copied && !cancelled && ppl == nullptr && !runtime_.logit_hash &&
-                             runtime_.pf_parts.size() == 1;
+                             runtime_.pf_parts.size() == 1 && runtime_.admit_slot < 0 &&
+                             (!in_slot || solo_req);
     if (!(allow_async && runtime_.begin_loan_return(runtime_.pf_parts[0], hist)) && !refill(e)) return false;
     runtime_.loan_part_complete_ = false;
     return true;

@@ -84,6 +84,7 @@ void QfnRequest::decode_state_begin() {
     if (runtime_.pipe_on) runtime_.mtp.set_max_drafts((pair_req ? basalt::core::kMtpChainMax : runtime_.S_mtp) - 1);
     pair_runs = 0;
     pair_holds = 0;
+    df_window_committed_ = false;
     df_drafts_avail_ = runtime_.dflash2_on ? std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()) : 0;
 }
 
@@ -317,6 +318,7 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         if (first_window && e0 > 0 && ppl == nullptr && !runtime_.logit_hash && req_temperature <= 0.0f)
             cv->set_head_from(e0);
         df_early_ = false;
+        df_window_committed_ = false;
         df_early_err_.clear();
         if (runtime_.dflash2_on && runtime_.S_mtp > 1 && !held.on && !try_pair && ppl == nullptr &&
             cv->df_taps_event() != nullptr && T <= runtime_.dflash2.max_verify_S()) {
@@ -504,6 +506,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             runtime_.dflash2.note_tokens(outv.data() + e0, a + 1 - e0);
             const bool committed = df_early_ ? true
                 : runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err);
+            if (committed) df_window_committed_ = true;
             df_early_ = false;
             const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
             int n_req = max_df;

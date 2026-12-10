@@ -1527,7 +1527,19 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
                     last_i = i;
                     if (thr < cum) { pick_id = irow[i]; last_i = -2; break; }
                 }
-                if (last_i >= 0) pick_id = irow[last_i];
+                if (last_i >= 0) {
+                    pick_id = irow[last_i];
+                } else if (last_i == -1) {
+                    // 1-ULP rounding pushed lo_c into trailing rv==0 items (at most qn <= kWideMaxQ items can have
+                    // p_i <= q_i): clamp backward to the last positive-residual token, matching narrow drawn_pick().
+                    for (int i = ilo - 1; i >= 0; --i) {
+                        const double pi_v = er[i] / r.total2;
+                        double qi_v = 0.0;
+                        for (int j = 0; j < qn; ++j)
+                            if (r.qpos_arr[j] == i) { qi_v = (double) qp[j]; break; }
+                        if (pi_v > qi_v) { pick_id = irow[i]; break; }
+                    }
+                }
             }
         }
     }

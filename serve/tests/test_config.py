@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import (  # noqa: E402
     CONFIG_VERSION,
+    ENGINE_CONFIG_PATHS,
     ENGINE_VALUE_FORMS,
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
@@ -615,7 +616,8 @@ class EveryOption(unittest.TestCase):
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
             self.assertEqual(cli_words[:1], [flag], flag)
             self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
-            self.assertEqual(file_words, [flag, "5"] if takes_value else [flag], flag)
+            want_file = str(Path(TMP.name) / "5") if flag[2:] in ENGINE_CONFIG_PATHS else "5"
+            self.assertEqual(file_words, [flag, want_file] if takes_value else [flag], flag)
             check_engine_flags(cli_words, known, "cli")
             check_engine_flags(file_words, known, "config")
 

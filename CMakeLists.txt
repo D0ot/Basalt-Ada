@@ -1512,7 +1512,11 @@ basalt_gpu_test(NAME qsa_parity COMMAND qsa_parity --selftest)
 # kernel's reach, with tied and with equal scores (synthetic, no model)
 add_executable(dual_dflash2_plan_test tests/models/qwen4exp/dual_dflash2_plan_test.cpp src/spec/draft_policy.cpp)
 target_include_directories(dual_dflash2_plan_test PRIVATE include src)
-add_test(NAME dual_dflash2_plan_test COMMAND dual_dflash2_plan_test)
+basalt_cpu_test(NAME dual_dflash2_plan_test COMMAND dual_dflash2_plan_test)
+
+add_executable(v20_fix1_host_test tests/models/qwen4exp/v20_fix1_host_test.cpp src/spec/draft_policy.cpp)
+target_include_directories(v20_fix1_host_test PRIVATE include src)
+basalt_cpu_test(NAME v20_fix1_host_test COMMAND v20_fix1_host_test)
 
 add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity.cpp)
 target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})

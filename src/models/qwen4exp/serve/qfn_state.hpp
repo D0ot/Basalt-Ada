@@ -199,6 +199,8 @@ private:
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_;
     std::optional<basalt::spec::DraftPolicy> dpolicy_;
+    float policy_temp_ = -1.0f;
+    double policy_off_card_ = -1.0;
     float eff_th_ = -1.0f;
     double acc_ = 0.6;
     int64_t since_draft_ = 0;

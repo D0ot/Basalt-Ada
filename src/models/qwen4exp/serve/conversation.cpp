@@ -267,6 +267,11 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
 // when the solo session holds no conversation of its own there.  At most `limit` images; returns those queued.
 size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
+    {
+        std::string we;
+        (void) ver.wait_commit(we);
+        (void) finish_loan_return(true, we);
+    }
     size_t written = 0;
     const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
     if (at_exit)
@@ -310,11 +315,11 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     const bool slot0_cached = slot0_is_solo && !bs.empty() && bs[0].cached;
     const bool solo_holds = live_ok && !live.empty() && !slot0_cached;
     if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached);
-    if (solo_holds && !at_exit && batch_spec) return written;   // the main store holds its draft K/V
+    if (solo_holds && !at_exit && batch_spec && mtp_on) return written;   // the MTP main store holds its draft K/V
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
         if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
-        if (batch_spec && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
+        if (batch_spec && mtp_on && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
             se.clear();
             continue;
         }

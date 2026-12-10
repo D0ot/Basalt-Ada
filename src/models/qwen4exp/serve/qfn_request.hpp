@@ -90,7 +90,10 @@ public:
     bool commit(int keep, std::string& e, int phase) {
         if (phase == 2) {
             last_keep_ = keep;
-            if (df_early_) runtime_.dflash2.finish_early_commit(keep, p);
+            if (df_early_) {
+                runtime_.dflash2.finish_early_commit(keep, p);
+                df_window_committed_ = true;
+            }
         }
         if (phase == 1 && commit1_launched_) return true;
         const bool ok = cv->commit(keep, e, phase);
@@ -145,6 +148,7 @@ private:
     bool draft_failed{};
     bool commit1_launched_{};
     bool df_early_{};
+    bool df_window_committed_{};
     std::string df_early_err_{};
     int last_keep_{1};
     int df_drafts_avail_{};

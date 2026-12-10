@@ -1356,11 +1356,12 @@ int dense_tc_tile_max_smem() noexcept {
 #if BASALT_CUDA_CC >= 90
         return 99 * 1024;
 #else
-        // On sm_80/sm_89 (46 SMs, 100 KiB/SM, no TMA): 3-stage chunked launch_s uses ~12-15 KiB smem per CTA
-        // (4-6 CTAs/SM + >=64 KiB L1 left for 16-col q8_1 activations), beating whole-tile cp.async across all
-        // T=1..16 (e.g. Q4_K 2048x8192: 35.8->33.1 us at T=8, 50.1->40.4 us at T=16) while preserving bitwise
-        // column invariance across T=1..16. Override via BASALT_DTC_TILE=a|1 for A/B checks.
-        return 0;
+        // On <96-SM sm_80/sm_89 cards (e.g. 46-SM RTX 4070, 100 KiB/SM, no TMA): 3-stage chunked launch_s uses
+        // ~12-15 KiB smem per CTA (4-6 CTAs/SM + >=64 KiB L1 left for 16-col q8_1 activations), beating whole-tile
+        // cp.async across all T=1..16 (Q4_K 2048x8192: 35.8->33.1 us at T=8, 50.1->40.4 us at T=16). On >=96-SM
+        // Ampere/Ada cards (e.g. 128-SM RTX 4090 / 108-SM A100), >=192 co-resident <=48 KiB tiles cover narrow-n_out
+        // projections in a single wave with register-cached activations while preserving bitwise T=1..16 invariance.
+        return sm_count() >= 96 ? 48 * 1024 : 0;
 #endif
     }();
     return cap;

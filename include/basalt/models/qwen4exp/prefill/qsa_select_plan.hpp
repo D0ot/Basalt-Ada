@@ -1,0 +1,85 @@
+// include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp - pure host planning for QSA prefill block scoring
+// and partitioned radix Top-K selection (reach-sized row stride, L2-resident query window, and deep-context FP32
+// 3xTF32 scorer selection). Header-only and CUDA-free so host unit tests exercise the exact production rules.
+#pragma once
+
+#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+namespace basalt::prefill {
+
+/// Deep-context FP32 prefill precision policy for `--qsa-idx fp32` (`!idx_fp8`):
+///   - `BASALT_QSA_PREFILL_FP32` unset / `"auto"` -> switch `!idx_fp8` from 7-bit BF16 MMA to 3xTF32 (~20-bit) once
+///     `tp_nbid >= kAutoFp32Blocks` (4,096 blocks = 262,144 tokens, preserving full 2,535 tok/s BF16 throughput across
+///     standard <=256K contexts while protecting long-tail Top-K recall on 512K-1M `--qsa-idx fp32` presets and matching
+///     decode's exact FP32 indexer scoring).
+///   - `"1"` / `"on"` / `"fp32"` / `"tf32x3"` -> always use 3xTF32 (`threshold = 0`).
+///   - `"0"` / `"off"` / `"bf16"` -> keep single-pass BF16 MMA at all depths (`threshold = INT64_MAX`).
+///   - positive integer `<blocks>` -> custom block threshold (1 block = 64 tokens).
+inline constexpr int64_t kAutoFp32Blocks = 4096;
+
+inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_select_3x = false) noexcept {
+    if (exp_select_3x) return 0;
+    if (env_val == nullptr || *env_val == '\0' || std::strcmp(env_val, "auto") == 0) return kAutoFp32Blocks;
+    if (std::strcmp(env_val, "1") == 0 || std::strcmp(env_val, "on") == 0 ||
+        std::strcmp(env_val, "true") == 0 || std::strcmp(env_val, "fp32") == 0 ||
+        std::strcmp(env_val, "tf32x3") == 0) {
+        return 0;
+    }
+    if (std::strcmp(env_val, "0") == 0 || std::strcmp(env_val, "off") == 0 ||
+        std::strcmp(env_val, "false") == 0 || std::strcmp(env_val, "bf16") == 0) {
+        return INT64_MAX;
+    }
+    char* end = nullptr;
+    const long long blocks = std::strtoll(env_val, &end, 10);
+    if (end != env_val && *end == '\0' && blocks > 0) return (int64_t) blocks;
+    return kAutoFp32Blocks;
+}
+
+struct QsaPrefillSelectPlan {
+    int64_t sel_win = 256;
+    int64_t sel_stride = 64;
+    bool force_3x = false;   ///< skip BF16 and two-pass approximations in favor of 3xTF32 (`qsa_block_scores_tc`)
+};
+
+inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t max_blocks, int64_t tp_nbid,
+                                                    uint64_t tp_bytes, bool idx_fp8, bool bf16_ready,
+                                                    int64_t fp32_threshold_blocks) noexcept {
+    namespace tp = basalt::kernels::two_pass;
+    QsaPrefillSelectPlan p;
+    p.sel_win = std::max<int64_t>(1, sel_batch);
+    p.sel_stride = std::max<int64_t>(64, max_blocks);
+    p.force_3x = (fp32_threshold_blocks <= 0) || (!idx_fp8 && tp_nbid >= fp32_threshold_blocks);
+
+    if (max_blocks <= 0 || sel_batch <= 0) return p;
+
+    const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
+    p.sel_stride = cols;
+
+    // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select.
+    constexpr int64_t kWindowScoreBytes = 24ll << 20;
+    const int64_t rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
+    if (rows <= sel_batch) return p;
+
+    int64_t target_win = std::min<int64_t>(rows, 4096);
+    const bool may_use_two_pass = !p.force_3x && (idx_fp8 || !bf16_ready) && (tp_nbid + 1 >= tp::kMinBlocks);
+    if (may_use_two_pass) {
+        while (target_win > sel_batch && tp::layout(target_win, cols).total > tp_bytes) {
+            target_win -= 256;
+        }
+    }
+    if (target_win > sel_batch) p.sel_win = target_win;
+    return p;
+}
+
+/// Partitioned radix Top-K (`qsa_block_topk_part`) uses `m.attn` for multi-partition candidate lists, which is safe
+/// whenever `two_pass` did not claim `m.attn` for key norms (`!tp_ok`) — covering BF16 MMA, 3xTF32, and FP8 `< 1M`.
+inline constexpr bool qsa_can_use_topk_part(bool tp_ok) noexcept {
+    return !tp_ok;
+}
+
+}  // namespace basalt::prefill

@@ -41,6 +41,24 @@ class Trim(Slots):
         self.assertEqual(self.trims, 0)
         ts[0].join(15)
 
+    def test_draining_slot_busy_is_refused_with_409(self):
+        self.engine.slot_busy = [False, True]
+        try:
+            status, body = self.trim()
+            self.assertEqual((status, body["status"]), (409, "busy"))
+            self.assertEqual(self.trims, 0)
+        finally:
+            self.engine.slot_busy = [False, False]
+
+    def test_engine_batch_decoding_race_returns_409_not_400(self):
+        def race_trim():
+            self.trims += 1
+            raise ValueError("TRIM: not while batch slots are decoding")
+        self.engine.trim = race_trim
+        status, body = self.trim()
+        self.assertEqual((status, body["status"]), (409, "busy"))
+        self.assertEqual(self.trims, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

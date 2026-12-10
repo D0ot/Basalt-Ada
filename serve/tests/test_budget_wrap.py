@@ -77,6 +77,7 @@ class BudgetWrap(unittest.TestCase):
         tok = ByteTokenizer()
         self.engine = engine(tok)
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.svc.thinking_loop_tokens = 0   # THOUGHT repeats a 30-byte phrase; test budget wrap, not the loop guard
         self.httpd = serve(self.svc, port=0)
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
@@ -174,6 +175,18 @@ class BudgetWrap(unittest.TestCase):
         code, b = self.chat()
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["content"], WindowEngine.ANSWER)
+
+    def test_a_thinking_loop_stops_soon_and_keeps_the_window(self):
+        self.start(WindowEngine)
+        self.svc.thinking_loop_tokens = 256
+        self.engine.THOUGHT = WindowEngine.THOUGHT * 5
+        code, b = self.chat()
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        kept = len(msg["reasoning_content"]) - 1
+        self.assertTrue(256 <= kept <= 256 + WRAP_SOFT_MAX, kept)
+        self.assertEqual(msg["content"], WindowEngine.ANSWER)
+        self.assert_extends()
 
 
 if __name__ == "__main__":

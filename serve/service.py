@@ -468,9 +468,14 @@ class Service:
             return busy
         try:
             with self.status_lock:
-                if self.live_reqs or self.status.get("busy"):
+                if self.live_reqs or self.status.get("busy") or any(getattr(self.engine, "slot_busy", ())):
                     return busy
-            got = self.engine.trim()
+            try:
+                got = self.engine.trim()
+            except ValueError as e:
+                if "while batch slots are decoding" in str(e):
+                    return busy
+                raise
             print(f"[server] trim: {got.get('before_mib')} -> {got.get('after_mib')} MiB free", flush=True)
             return {"status": "ok", **got}
         finally:
@@ -1708,7 +1713,8 @@ class Service:
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
-                        looped = False                  # the wrap is for a repeated token, not the budget
+                        looped = False                  # the wrap is for a repeated token or phrase, not the budget
+                        loop_at = None                  # token count where a thinking loop requested stop_soon
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
@@ -1804,12 +1810,18 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                if (self.thinking_loop_tokens
-                                        and (run_n >= self.thinking_loop_tokens
-                                             or _has_periodic_loop(think_ids, self.thinking_loop_tokens))
-                                        and parser.state == "reasoning" and not parser.buf and not detok.pending()):
-                                    wrap = looped = True
-                                    break
+                                if (self.thinking_loop_tokens and parser.state == "reasoning"
+                                        and not parser.buf and not detok.pending()):
+                                    if loop_at is None and (run_n >= self.thinking_loop_tokens
+                                                            or _has_periodic_loop(think_ids, self.thinking_loop_tokens)):
+                                        if soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
+                                            wrap = looped = True
+                                            break
+                                        soft.set()
+                                        loop_at = n
+                                    elif loop_at is not None and n - loop_at >= WRAP_SOFT_MAX:
+                                        wrap = looped = True
+                                        break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
@@ -1907,7 +1919,10 @@ class Service:
                         if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
                             if parser.state == "reasoning" and not parser.buf and not detok.pending():
                                 wrap = True
-                                asked = not over
+                                if loop_at is not None:
+                                    looped = True
+                                else:
+                                    asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
                         if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
@@ -1943,7 +1958,11 @@ class Service:
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
-                                print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                                if run_n >= self.thinking_loop_tokens:
+                                    print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                                else:
+                                    print(f"[server] thinking entered a periodic loop after {thinking_n} tokens, ending it",
+                                          flush=True)
                             else:
                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         elif resumed:

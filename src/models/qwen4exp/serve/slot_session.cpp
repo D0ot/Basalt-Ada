@@ -51,9 +51,30 @@ void QfnSlotSession::reset() {
     if (rt_.dflash2_on) {
         const double total_e = std::max(1.0, (double) rt_.g.n_layers * (double) rt_.g.n_expert);
         const double off_card = std::clamp(1.0 - (double) rt_.xcache.slots() / total_e, 0.0, 1.0);
-        dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
+        float req_temp = 0.0f;
+        if ((size_t) b_ < rt_.slot_sampling.size()) {
+            const auto& sp = rt_.slot_sampling[(size_t) b_];
+            req_temp = sp.greedy ? 0.0f : std::max(0.0f, sp.temperature);
+        }
+        if (!dpolicy_.has_value() || policy_off_card_ < 0.0 || std::fabs(off_card - policy_off_card_) > 0.15) {
+            if (!dpolicy_.has_value() && rt_.policy.has_value()) {
+                dpolicy_ = rt_.policy;
+                dpolicy_->reset_chances();
+            } else {
+                dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
+            }
+            policy_off_card_ = off_card;
+            policy_temp_ = req_temp;
+        } else {
+            if (policy_temp_ >= 0.0f && std::fabs(req_temp - policy_temp_) > 0.15f) {
+                dpolicy_->reset_chances();
+            }
+            policy_temp_ = req_temp;
+        }
     } else {
         dpolicy_.reset();
+        policy_temp_ = -1.0f;
+        policy_off_card_ = -1.0;
     }
     eff_th_ = -1.0f;
     acc_ = 0.6;
