@@ -207,7 +207,9 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
     if (loan_return_.state.active()) ++loan_return_.windows;
     win_rows = R;
     win_segs = n;
-    bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    const double w_ms = std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    bt_run += w_ms;
+    last_win_ms = w_ms;
     ++bt_windows;
     bt_rows += R;
     return true;
@@ -220,7 +222,9 @@ bool QfnRuntime::commit_settle(std::string& e) {
     const Clock::time_point c0 = Clock::now();
     bool ok = ver.commit_slots_end(e);
     if (ok && dflash2_on) ok = dflash2.sync_commit(ver.stream(), e);
-    bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+    const double c_ms = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+    bt_commit += c_ms;
+    last_commit_ms = c_ms;
     return ok;
 }
 
@@ -243,6 +247,9 @@ int QfnRuntime::init_batch() {
     }
     for (auto& us : slot_ss) us->reset();
     bt_draft = 0;
+    last_win_ms = 0;
+    last_draft_ms = 0;
+    last_commit_ms = 0;
     bt_slotwin = 0;
     bt_dr_off = 0;
     bt_dr_acc = 0;

@@ -48,7 +48,6 @@ float slot_effective_cum_th(float base_th, double slot_acc, int active_count) no
 
 void QfnSlotSession::reset() {
     cum_ = basalt::core::DraftCumAdapt{};
-    has_kept_t_ = false;
     if (rt_.dflash2_on) {
         const double total_e = std::max(1.0, (double) rt_.g.n_layers * (double) rt_.g.n_expert);
         const double off_card = std::clamp(1.0 - (double) rt_.xcache.slots() / total_e, 0.0, 1.0);
@@ -125,7 +124,9 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
     if (n != rt.win_segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
     int nk[basalt::kernels::kBatchVerifyMaxT] = {};
     basalt::core::Dflash2CommitSeg df_segs[basalt::kernels::kBatchVerifyMaxT] = {};
-    const Clock::time_point now_t = Clock::now();
+    const double solo_round_ms = n == 1 && rt.last_win_ms > 0.0
+        ? std::clamp(rt.last_win_ms + rt.last_commit_ms + rt.last_draft_ms, 0.5, 250.0)
+        : 0.0;
     for (int i = 0; i < n; ++i) {
         QfnSlotSession& s = *static_cast<QfnSlotSession*>(sessions[i]);
         if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
@@ -135,14 +136,15 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
             rt.dflash2.note_tokens(rt.win_out + s.r0_, kept[i], s.b_);
             df_segs[i] = {s.b_, s.r0_, kept[i], s.pos0_};
             if (s.dpolicy_.has_value()) {
-                const double slot_ms = s.has_kept_t_
-                    ? std::clamp(std::chrono::duration<double, std::milli>(now_t - s.last_kept_t_).count(), 0.5, 250.0)
-                    : 0.0;
-                if (Tw > 1 && s.own_) s.dpolicy_->observe_window(s.dp_, Tw, a, slot_ms);
-                else if (slot_ms > 0.0) s.dpolicy_->observe_cost(Tw, slot_ms);
+                // Multi-slot windows share time across partners; calibrate only this slot's chance curve (DraftPolicy::observe_chances)
+                // so partner rows and admission pauses never invert per-row cost slopes. Single-slot windows observe clean round ms.
+                if (n == 1) {
+                    if (Tw > 1 && s.own_) s.dpolicy_->observe_window(s.dp_, Tw, a, solo_round_ms);
+                    else if (solo_round_ms > 0.0) s.dpolicy_->observe_cost(Tw, solo_round_ms);
+                } else if (Tw > 1 && s.own_) {
+                    s.dpolicy_->observe_chances(s.dp_, Tw, a);
+                }
             }
-            s.last_kept_t_ = now_t;
-            s.has_kept_t_ = true;
         } else {
             if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
         }
@@ -216,11 +218,11 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
             pos_df[i] = pos[i];
             req_df[i] = (want != nullptr && want[i] > 0) ? std::min(max_dr, want[i]) : max_dr;
             const auto& sp = rt.slot_sampling[(size_t) s.b_];
-            temps_df[i] = sp.greedy ? 0.0f : sp.temperature;
+            temps_df[i] = 0.0f;   // greedy DFlash2 drafts maximize lossless target acceptance and enable CUDA graph capture
             seeds_df[i] = sp.seed;
         }
         if (!rt.dflash2.draft_batch(stores, anchors_df, pos_df, req_df, count,
-                                    out_ids, out_probs, kOutStride, nullptr, err,
+                                    out_ids, out_probs, kOutStride, rt.dflash2.draft_stream(), err,
                                     temps_df, seeds_df))
             return {Status::Error, err};
         for (int i = 0; i < count; ++i) {
@@ -231,7 +233,9 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
             s.n_dr_ = nd;
             s.since_draft_ = 0;
         }
-        rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        const double d_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        rt.bt_draft += d_ms;
+        rt.last_draft_ms = d_ms;
         if (!rt.commit_settle(err)) return {Status::Error, err};
         return {};
     }

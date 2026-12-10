@@ -199,8 +199,6 @@ private:
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_;
     std::optional<basalt::spec::DraftPolicy> dpolicy_;
-    Clock::time_point last_kept_t_{};
-    bool has_kept_t_ = false;
     float eff_th_ = -1.0f;
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
@@ -441,6 +439,9 @@ private:
     bool slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
     bool commit_settle(std::string& e);
     double bt_draft{};
+    double last_win_ms{};
+    double last_draft_ms{};
+    double last_commit_ms{};
     int64_t bt_slotwin{};
     int64_t bt_dr_off{};
     int64_t bt_dr_acc{};

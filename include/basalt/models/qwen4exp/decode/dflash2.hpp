@@ -51,6 +51,8 @@ public:
     int n_stores() const { return n_stores_; }
     int main_store() const { return main_store_; }
     int max_batch_draft() const { return max_batch_draft_; }
+    /// Dedicated non-blocking CUDA stream owned by QfnDflash2 for batch drafting (disjoint from main_stream/Prefill).
+    cudaStream_t draft_stream() const { return draft_stream_; }
 
     /// Copy valid sliding-window KV tail up to `upto` and dynamic draft-vocab context ring between stores.
     bool copy_store(int from_store, int to_store, int64_t upto, std::string& err);
@@ -268,8 +270,9 @@ private:
     bool mask_x_set_ = false;
     float* d_pairs_ = nullptr;
 
-    // Dedicated overlapped commit stream & disjoint scratch (#1490).
+    // Dedicated overlapped commit & batch-draft streams + disjoint scratch (#1490).
     cudaStream_t commit_stream_ = nullptr;
+    cudaStream_t draft_stream_ = nullptr;
     cudaEvent_t commit_start_ev_ = nullptr;
     cudaEvent_t commit_done_ev_ = nullptr;
     std::vector<cudaEvent_t> commit_ev_;

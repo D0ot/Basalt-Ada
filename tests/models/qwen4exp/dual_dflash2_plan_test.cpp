@@ -124,6 +124,17 @@ void test_independent_slot_draft_policies() {
     const int w1 = pol1.window(lo_probs, 7);
     check(w0 >= 7, "high-acceptance slot 0 retains wide DFlash2 window (>= 7)");
     check(w1 < w0, "low-acceptance slot 1 contracts independently without throttling slot 0");
+
+    // Multi-slot shared-window path: observe_chances calibrates acceptance without corrupting cost monotonicity.
+    basalt::spec::DraftPolicy bpol0(/*max_t=*/8, 0.03, /*timed=*/true, /*off_card=*/0.40, /*block_drafter=*/true);
+    basalt::spec::DraftPolicy bpol1(/*max_t=*/8, 0.03, /*timed=*/true, /*off_card=*/0.40, /*block_drafter=*/true);
+    for (int step = 0; step < 24; ++step) {
+        bpol0.observe_chances(hi_probs, 8, /*accepted=*/7);
+        bpol1.observe_chances(lo_probs, 4, /*accepted=*/0);
+    }
+    check(bpol1.cost_ms(8) > bpol1.cost_ms(4), "observe_chances preserves positive marginal row cost");
+    check(bpol0.window(hi_probs, 7) >= 7, "multi-slot high-acceptance slot keeps wide DFlash2 window");
+    check(bpol1.window(lo_probs, 7) <= 3, "multi-slot low-acceptance slot contracts cleanly without over-drafting");
 }
 
 }  // namespace

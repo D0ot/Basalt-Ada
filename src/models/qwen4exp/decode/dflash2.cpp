@@ -81,6 +81,7 @@ void fill_pos3(int32_t* out, int n, int64_t pos0) {
 QfnDflash2::~QfnDflash2() { release(); }
 
 void QfnDflash2::release() {
+    if (draft_stream_) { cudaStreamSynchronize(draft_stream_); cudaStreamDestroy(draft_stream_); draft_stream_ = nullptr; }
     if (commit_stream_) { cudaStreamSynchronize(commit_stream_); cudaStreamDestroy(commit_stream_); commit_stream_ = nullptr; }
     if (commit_start_ev_) { cudaEventDestroy(commit_start_ev_); commit_start_ev_ = nullptr; }
     if (commit_done_ev_) { cudaEventDestroy(commit_done_ev_); commit_done_ev_ = nullptr; }
@@ -767,9 +768,10 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     int least = 0, greatest = 0;
     cudaDeviceGetStreamPriorityRange(&least, &greatest);
     if (cudaStreamCreateWithPriority(&commit_stream_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&draft_stream_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
         cudaEventCreateWithFlags(&commit_start_ev_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&commit_done_ev_, cudaEventDisableTiming) != cudaSuccess) {
-        err = "dflash2: failed to create commit stream/events";
+        err = "dflash2: failed to create commit/draft streams/events";
         return false;
     }
     commit_ev_.assign((size_t) n_layers_, nullptr);
@@ -1485,7 +1487,7 @@ void QfnDflash2::run_draft_part(int store, int k, const NativeEmbed* emb, int b_
     if (graphs_on_ && D1 > 0 && w_idx >= 0 && (head_warm_mask_[(size_t) sidx] & wbit) != 0u &&
         draft_graphs_.size() == (size_t) n_stores_ * per_store) {
         cudaGraphExec_t& g = draft_graphs_[(size_t) sidx * per_store + (size_t) w_idx * stride + (size_t) k];
-        if (!g) {
+        if (!g && !defer_prefill_commit_) {
             cudaGraph_t graph = nullptr;
             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
             if (ok) {
@@ -1502,9 +1504,11 @@ void QfnDflash2::run_draft_part(int store, int k, const NativeEmbed* emb, int b_
                 basalt::log::warn("basalt dflash2", "drafter stage graph failed to capture; falling back to direct launches");
             }
         }
-        if (g && cudaGraphLaunch(g, stream) == cudaSuccess) return;
-        (void) cudaGetLastError();
-        graphs_on_ = false;
+        if (g) {
+            if (cudaGraphLaunch(g, stream) == cudaSuccess) return;
+            (void) cudaGetLastError();
+            graphs_on_ = false;
+        }
     }
     draft_part(sidx, k, emb, b_rows, n_draft, stream, head_ok);
     if (is_head && head_ok && wbit != 0u) head_warm_mask_[(size_t) sidx] |= wbit;
@@ -1552,7 +1556,7 @@ bool QfnDflash2::run_full_draft_greedy(int store, const NativeEmbed* emb, int n_
     if (graphs_on_ && D1 > 0 && n_draft >= 1 && n_draft <= D1 && (head_warm_mask_[(size_t) sidx] & wbit) != 0u) {
         if (full_draft_graphs_.empty()) full_draft_graphs_.assign((size_t) n_stores_ * (size_t) D1, nullptr);
         cudaGraphExec_t& g = full_draft_graphs_[(size_t) sidx * (size_t) D1 + (size_t) (n_draft - 1)];
-        if (!g) {
+        if (!g && !defer_prefill_commit_) {
             cudaGraph_t graph = nullptr;
             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
             if (ok) {
@@ -1569,9 +1573,11 @@ bool QfnDflash2::run_full_draft_greedy(int store, const NativeEmbed* emb, int n_
                 basalt::log::warn("basalt dflash2", "monolithic drafter graph failed to capture; falling back to direct launches");
             }
         }
-        if (g && cudaGraphLaunch(g, stream) == cudaSuccess) return true;
-        (void) cudaGetLastError();
-        graphs_on_ = false;
+        if (g) {
+            if (cudaGraphLaunch(g, stream) == cudaSuccess) return true;
+            (void) cudaGetLastError();
+            graphs_on_ = false;
+        }
     }
     draft_full_greedy(sidx, emb, n_draft, b_rows, stream, head_ok);
     if (head_ok && wbit != 0u) head_warm_mask_[(size_t) sidx] |= wbit;
@@ -1582,6 +1588,11 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
                               float temp, uint64_t seed, int store) {
     if (!loaded_) {
         err = "dflash2: not loaded";
+        return false;
+    }
+    if (stream == nullptr) stream = draft_stream_;
+    if (stream == nullptr) {
+        err = "dflash2: missing non-null CUDA stream";
         return false;
     }
     const NativeEmbed* emb = native_embed();
@@ -1695,6 +1706,7 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
 bool QfnDflash2::draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err) {
     const int n_draft = std::min(block_size_ - 1, max_drafts);
     if (n_draft <= 0) return true;
+    if (stream == nullptr) stream = draft_stream_;
     const cudaError_t e = cudaStreamSynchronize(stream);
     if (e != cudaSuccess) {
         err = std::string("dflash2 draft sync: ") + cudaGetErrorString(e);
@@ -1923,7 +1935,7 @@ bool QfnDflash2::run_batch2_greedy(int s0, int s1, const NativeEmbed* emb, int n
     if (graphs_on_ && pair_idx >= 0 && D1 > 0 && n_draft >= 1 && n_draft <= D1 && (batch2_warm_mask_ & wbit) != 0u) {
         if (batch2_draft_graphs_.empty()) batch2_draft_graphs_.assign((size_t) (2 * D1), nullptr);
         cudaGraphExec_t& g = batch2_draft_graphs_[(size_t) (pair_idx * D1 + (n_draft - 1))];
-        if (!g) {
+        if (!g && !defer_prefill_commit_) {
             cudaGraph_t graph = nullptr;
             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
             if (ok) {
@@ -1940,9 +1952,11 @@ bool QfnDflash2::run_batch2_greedy(int s0, int s1, const NativeEmbed* emb, int n
                 basalt::log::warn("basalt dflash2", "dual-slot drafter graph failed to capture; falling back to direct launches");
             }
         }
-        if (g && cudaGraphLaunch(g, stream) == cudaSuccess) return true;
-        (void) cudaGetLastError();
-        graphs_on_ = false;
+        if (g) {
+            if (cudaGraphLaunch(g, stream) == cudaSuccess) return true;
+            (void) cudaGetLastError();
+            graphs_on_ = false;
+        }
     }
     draft_batch2_body(s0, s1, emb, n_draft, b_rows, greedy_draw, greedy_draw, stream, head_ok);
     if (head_ok && wbit != 0u) batch2_warm_mask_ |= wbit;
@@ -1955,6 +1969,11 @@ bool QfnDflash2::draft_batch_launch(const int* stores, const int32_t* anchors, c
     batch_count_ = 0;
     if (!loaded_) {
         err = "dflash2: not loaded";
+        return false;
+    }
+    if (stream == nullptr) stream = draft_stream_;
+    if (stream == nullptr) {
+        err = "dflash2: missing non-null CUDA stream";
         return false;
     }
     if (count <= 0) return true;
@@ -2054,6 +2073,7 @@ bool QfnDflash2::draft_batch_launch(const int* stores, const int32_t* anchors, c
 bool QfnDflash2::draft_batch_wait(int32_t* out_ids, float* out_probs, int out_stride,
                                   cudaStream_t stream, std::string& err) {
     if (batch_count_ <= 0) return true;
+    if (stream == nullptr) stream = draft_stream_;
     bool any = false;
     for (int i = 0; i < batch_count_; ++i) any = any || batch_n_draft_[i] > 0;
     if (any) {
