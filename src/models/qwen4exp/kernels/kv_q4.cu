@@ -170,6 +170,7 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
 
 // ---- Native NVFP4 (two 16-value micro-blocks per 32-lane warp) ----
 __device__ __forceinline__ void nvfp4_group32(float x, uint8_t& sc_byte, uint8_t& packed_byte) {
+    if ((__float_as_uint(x) & 0x7f800000u) == 0x7f800000u) x = 0.0f;
     float amax = nvfp4_abs_ieee(x);
 #pragma unroll
     for (int o = 8; o > 0; o >>= 1) {   // stays within each 16-lane half (0..15 and 16..31)
@@ -193,11 +194,12 @@ __device__ __forceinline__ void nvfp4_store32(uint8_t* pool, long long row, int 
 __global__ void kv_append_nvfp4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                        const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                        const float* __restrict__ kcur, const float* __restrict__ vcur,
-                                       int kv_heads, int head_dim, int page_size, KvHostPools host) {
+                                       int kv_heads, int head_dim, int page_size, KvHostPools host, float v_enc_mul) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const bool is_v = blockIdx.z == 1;
-    const float x = (is_v ? vcur : kcur)[h * head_dim + b * 32 + t];
+    float x = (is_v ? vcur : kcur)[h * head_dim + b * 32 + t];
+    if (is_v && (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u) x = __fmul_rn(x, v_enc_mul);
     uint8_t sc_byte = 0, packed = 0;
     nvfp4_group32(x, sc_byte, packed);
     const long long page = (long long) table[pos / page_size];
@@ -212,12 +214,13 @@ __global__ void kv_append_nvfp4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t
                                              const int32_t* __restrict__ table, int64_t pos0,
                                              const float* __restrict__ K, const float* __restrict__ V,
                                              int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
-                                             KvHostPools stage) {
+                                             KvHostPools stage, float val_mul) {
     const long long t = blockIdx.x;
     const long long pos = pos0 + t;
     const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
     const bool is_v = is_v_grid != 0;
-    const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * 32 + th];
+    float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * 32 + th];
+    if (is_v && (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u) x = __fmul_rn(x, val_mul);
     uint8_t sc_byte = 0, packed = 0;
     nvfp4_group32(x, sc_byte, packed);
     const long long page = (long long) table[pos / page_size];
@@ -231,7 +234,8 @@ __global__ void kv_append_nvfp4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t
 __global__ void kv_gather_nvfp4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                                        const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                        const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                       uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                                       uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
+                                       uint16_t v_h16_mul) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int blocks_per_head = head_dim / 32;   // 8 warp-blocks of 32 values
     const long long total_blocks = n_ids * kv_heads * blocks_per_head;
@@ -252,8 +256,8 @@ __global__ void kv_gather_nvfp4_kernel(const uint8_t* __restrict__ k_q4, const u
     const row_nvfp4_256* kr = reinterpret_cast<const row_nvfp4_256*>(k_q4) + row;
     const row_nvfp4_256* vr = reinterpret_cast<const row_nvfp4_256*>(v_q4) + row;
     const int g = 2 * b + (t >> 4);
-    const __half2 kh2 = nvfp4_decode2_h2(kr->qs[b * 16 + (t >> 1)], kr->d[g]);
-    const __half2 vh2 = nvfp4_decode2_h2(vr->qs[b * 16 + (t >> 1)], vr->d[g]);
+    const __half2 kh2 = nvfp4_decode2_h2(kr->qs[b * 16 + (t >> 1)], kr->d[g], kNvfp4DecodeMulK);
+    const __half2 vh2 = nvfp4_decode2_h2(vr->qs[b * 16 + (t >> 1)], vr->d[g], v_h16_mul);
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * 32 + t);
     k_scratch[dst_offset] = __half_as_ushort((t & 1) == 0 ? __low2half(kh2) : __high2half(kh2));
     v_scratch[dst_offset] = __half_as_ushort((t & 1) == 0 ? __low2half(vh2) : __high2half(vh2));
@@ -322,7 +326,7 @@ void kv_append_nvfp4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_tabl
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / 32), 2);
     kv_append_nvfp4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        host ? *host : KvHostPools{});
+        host ? *host : KvHostPools{}, kv_nvfp4_v_enc_mul());
     check("kv_append_nvfp4 launch");
 }
 
@@ -334,9 +338,11 @@ void kv_append_nvfp4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, in
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / 32));
     cudaStream_t cs = (cudaStream_t) stream;
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
+    const float v_mul = kv_nvfp4_v_enc_mul();
     for (int is_v = 0; is_v < 2; ++is_v)
         kv_append_nvfp4_batch_kernel<<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
-                                                          (int) s.head_dim, (int) s.page_size, is_v, h, st);
+                                                          (int) s.head_dim, (int) s.page_size, is_v, h, st,
+                                                          is_v ? v_mul : 1.0f);
     check("kv_append_nvfp4 batch launch");
 }
 
@@ -351,7 +357,7 @@ void kv_gather_nvfp4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_
     const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
     kv_gather_nvfp4_kernel<<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
-        v_scratch);
+        v_scratch, kv_nvfp4_v_h16_mul());
     check("kv_gather_nvfp4 launch");
 }
 

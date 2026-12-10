@@ -95,7 +95,7 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
         float src[256];
         for (size_t r = 0; r < rows; ++r) {
             for (int d = 0; d < 256; ++d) src[d] = nd(nv_rng) * ((d % 31 == 0) ? 4.0f : 0.7f);
-            k::host_quantize_row_nvfp4_256(src, nv4[plane][r]);
+            k::host_quantize_row_nvfp4_256(src, nv4[plane][r], plane == 1 ? k::kv_nvfp4_v_enc_mul() : 1.0f);
         }
         auto* pool = dalloc<k::row_nvfp4_256>(nv4[plane].size());
         up(pool, nv4[plane]);
@@ -111,7 +111,8 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
         const auto& rw = nv4[plane][row];
         const uint8_t packed = rw.qs[d / 2];
         const uint8_t nib = (d & 1) ? (packed >> 4) : (packed & 0x0fu);
-        return (double) k::host_e2m1_to_f32(nib) * (double) k::host_e4m3_to_f32(rw.d[d / 16]);
+        return (double) k::host_e2m1_to_f32(nib) * (double) k::host_e4m3_to_f32(rw.d[d / 16]) *
+               (plane == 1 ? (double) k::kv_nvfp4_v_dec_mul() : 1.0);
     };
     std::vector<int32_t> table(pages);
     for (int i = 0; i < pages; ++i) table[i] = i;

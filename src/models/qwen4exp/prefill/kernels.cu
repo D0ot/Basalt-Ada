@@ -472,20 +472,16 @@ __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__
 // would change the compiled default path's results).
 template <bool TAB>
 __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
-                            float theta_scale, float freq_scale, float corr_low, float corr_high,
-                            float ext_factor, float mscale, const int32_t* __restrict__ mtab,
+                            basalt::kernels::RopeAngles64 ra, const int32_t* __restrict__ mtab,
                             basalt::kernels::RopeTab rt) {
     const int64_t row = blockIdx.x;             // t * heads + h
     const int pair = threadIdx.x;               // 0..31
     const int64_t t = row / heads, h = row % heads;
     float* p = x + t * ld + h * dim;
     float c, s;
-    if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
-                                              s))) {
-        const float theta_extrap =
-            (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
-        basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
-                                           pair, c, s);
+    const int pos = basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair);
+    if (!(TAB && basalt::kernels::rope_tab_cs(rt, pos, pair, c, s))) {
+        basalt::kernels::rope_pair_cs_d(pos, pair, ra, c, s);
     }
     const float a = p[pair], b = p[pair + 32];
     p[pair] = a * c - b * s;
@@ -756,17 +752,14 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
         basalt::log::error("basalt", "prefill rope: invalid rope scaling: %s", why);
         std::exit(1);
     }
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
-    const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
+    const basalt::kernels::RopeAngles64 ra = basalt::kernels::rope_angles64(scaling, 64);
     const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
     if (rt.cos != nullptr)
         rope_kernel<true><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
-            x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
-            basalt::kernels::mrope_table(), rt);
+            x, heads, dim, ld, pos0, ra, basalt::kernels::mrope_table(), rt);
     else
         rope_kernel<false><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
-            x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
-            basalt::kernels::mrope_table(), rt);
+            x, heads, dim, ld, pos0, ra, basalt::kernels::mrope_table(), rt);
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {

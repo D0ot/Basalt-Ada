@@ -35,7 +35,7 @@ void usage() {
                  "  --kv nvfp4           4-bit K/V: E2M1 codes + an E4M3 scale per 16 values (Qwen4: native\n"
                  "                       unrotated 576 B/cell on QSA + MTP, supports --kv-resident; dense: Hadamard K)\n"
                  "  --qsa-idx auto|fp8|fp32  Qwen4 QSA sparse-indexer pooled keys: fp8 (144 B/block E4M3 + 4 FP32\n"
-                 "                       scales, 3.56x smaller than fp32's 512 B/block); auto = fp8 on --kv nvfp4\n"
+                 "                       scales, 3.56x smaller than fp32's 512 B/block); auto = fp32 (or BASALT_QSA_IDX_FP8=1)\n"
                  "  --kv q4_0           4-bit K/V after a Hadamard rotation: half of int8's memory,\n"
                  "                       slightly lower precision\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"

@@ -5,6 +5,7 @@
 #include "../cli/options.hpp"
 #include "../load/ple_io.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -46,6 +47,7 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
                        o.rope.type + num + " mtp " + o.mtp + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
     if (cli::resolve_qsa_idx_fp8(o)) text += " qsa_idx fp8";
     if (o.kv == "nvfp4" && basalt::core::qsa_nvfp4_rot_enabled()) text += " nvfp4_rot 1";
+    if (o.kv == "nvfp4" && basalt::kernels::kv_nvfp4_v_bias_enabled()) text += " nvfp4_vbias 1";
     for (const auto& [path, scale] : o.cvec_files) text += " cvec " + path + " " + std::to_string(scale);
     uint64_t h = conversation_store_hash(text.data(), text.size(), 1);
     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,

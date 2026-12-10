@@ -94,7 +94,8 @@ Slot make_slot(std::mt19937& rng) {
         for (auto& v : hp) v = f16(nd(rng) * 0.7f);
         for (size_t r = 0; r < ROWS; ++r) {
             for (int d = 0; d < 256; ++d) row_f[d] = nd(rng) * 0.7f;
-            k::host_quantize_row_nvfp4_256(row_f, *reinterpret_cast<k::row_nvfp4_256*>(fp4.data() + r * NVFP4_ROW));
+            k::host_quantize_row_nvfp4_256(row_f, *reinterpret_cast<k::row_nvfp4_256*>(fp4.data() + r * NVFP4_ROW),
+                                           which ? k::kv_nvfp4_v_enc_mul() : 1.0f);
         }
         up(which ? x.vq : x.kq, c);
         up(which ? x.vs : x.ks, sc);

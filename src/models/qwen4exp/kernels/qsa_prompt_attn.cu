@@ -493,12 +493,12 @@ __device__ __forceinline__ uint32_t nvfp4_decode2_h2_sc(uint8_t packed_byte, __h
 }
 
 // Extract one nibble slot (`shift` in {0, 4, 8, 12}) from both 16-bit halves of a transposed-ldmatrix word `w`
-// (low half = cell k, high half = cell k+1) and scale by `sc_h2 = {scale_k, scale_{k+1}}`.
-__device__ __forceinline__ uint32_t nvfp4_decode_v_nibble(uint32_t w, int shift, __half2 sc_h2) {
+// (low half = cell k, high half = cell k+1) and scale by `sc_h2 = {scale_k, scale_{k+1}}` with V-bias `v_h16_mul`.
+__device__ __forceinline__ uint32_t nvfp4_decode_v_nibble(uint32_t w, int shift, __half2 sc_h2, uint16_t v_h16_mul) {
     const uint32_t p = w >> shift;
     const uint32_t h14 = ((p & 0x00080008u) << 12) | ((p & 0x00070007u) << 9);
-    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
-    const __half2 hv = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc_h2);
+    const __half2 kmul = __half2half2(__ushort_as_half(v_h16_mul));
+    const __half2 hv = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), kmul), sc_h2);
     return *reinterpret_cast<const uint32_t*>(&hv);
 }
 
@@ -508,7 +508,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,
-                                                                   float* __restrict__ attn, int cap) {
+                                                                   float* __restrict__ attn, int cap,
+                                                                   uint16_t v_h16_mul) {
     constexpr bool F16 = (WMODE == 1);
     constexpr bool NVFP4 = (WMODE == 2);
     constexpr bool NAT_Q = (WMODE != 0);
@@ -852,8 +853,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
 #pragma unroll
                     for (int m = 0; m < 4; ++m) {
                         uint32_t vb[2];
-                        vb[0] = nvfp4_decode_v_nibble(r0, 4 * m, s01);
-                        vb[1] = nvfp4_decode_v_nibble(r1, 4 * m, s89);
+                        vb[0] = nvfp4_decode_v_nibble(r0, 4 * m, s01, v_h16_mul);
+                        vb[1] = nvfp4_decode_v_nibble(r1, 4 * m, s89, v_h16_mul);
                         mma16816(o[2 * ch + (m >> 1)][m & 1], pa, vb);
                     }
                 }
@@ -1031,11 +1032,12 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         attr[dev].store(true, std::memory_order_release);
     }
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    const uint16_t v_h16_mul = kv_nvfp4_v_h16_mul();
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
         prompt_attn_warp_kernel<WMODE, G><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap, v_h16_mul);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

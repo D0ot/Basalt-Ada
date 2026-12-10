@@ -63,7 +63,7 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
             for (int64_t r = 0; r < rows; ++r) {
                 for (int d = 0; d < 256; ++d) src[d] = nd(rng) * ((d % 29 == 0) ? 4.5f : 1.0f);
                 k::row_nvfp4_256 row{};
-                k::host_quantize_row_nvfp4_256(src, row);
+                k::host_quantize_row_nvfp4_256(src, row, pool == &v4 ? k::kv_nvfp4_v_enc_mul() : 1.0f);
                 std::memcpy(pool->data() + r * ROW4, &row, ROW4);
             }
     } else if (fmt == 2) {
@@ -194,7 +194,7 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
                 double a = 0;
                 for (int64_t c = 0; c < w; ++c) {
                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
-                    const double vv = fmt == 3 ? nv4v(v4, row, d)
+                    const double vv = fmt == 3 ? nv4v(v4, row, d) * (double) k::kv_nvfp4_v_dec_mul()
                                     : fmt == 2 ? q4v(v4, row, d)
                                     : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64])
                                                : h2f(vh[row * HD + d]);

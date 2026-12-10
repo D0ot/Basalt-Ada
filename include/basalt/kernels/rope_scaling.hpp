@@ -26,6 +26,8 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 #if defined(__CUDACC__)
 #define ROPE_SCALING_HD __host__ __device__
@@ -149,6 +151,150 @@ ROPE_SCALING_HD inline void rope_scaled_angle(float theta_extrap, float freq_sca
     }
     cos_out = cosf(theta) * mscale;
     sin_out = sinf(theta) * mscale;
+}
+
+/// Pure-FP32 60-bit 4-part cycle-frequency decomposition `eff_freq / (2*pi) (mod 1) = hi + mid + lo + tail`.
+/// `hi`, `mid`, and `lo` each carry at most 12 significant mantissa bits (`0xFFFFF000u`), so multiplying them by
+/// 12-bit signed position digits (`<= 2048`) is 100% exact in IEEE binary32 (`12 + 12 = 24` mantissa bits) with zero
+/// FP64 (`DMUL`/`DFMA`) device instructions on GeForce Ada (`sm_89` 1:64 FP64 throughput) while holding
+/// `|cos/sin - float64| < 2.1e-7` across +/-200M context positions.
+struct alignas(16) RopeCyc4 {
+    float hi = 0.0f;
+    float mid = 0.0f;
+    float lo = 0.0f;
+    float tail = 0.0f;
+};
+
+inline float rope_mask_mant12(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    u &= 0xFFFFF000u;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline RopeCyc4 rope_split_cyc4(double eff_freq) {
+    constexpr long double kTwoPi = 6.28318530717958647692528676655900577L;
+    long double cyc = (long double) eff_freq / kTwoPi;
+    cyc -= std::rint(cyc);
+    RopeCyc4 c{};
+    c.hi = rope_mask_mant12((float) cyc);
+    const long double r1 = cyc - (long double) c.hi;
+    c.mid = rope_mask_mant12((float) r1);
+    const long double r2 = r1 - (long double) c.mid;
+    c.lo = rope_mask_mant12((float) r2);
+    c.tail = (float) (r2 - (long double) c.lo);
+    return c;
+}
+
+inline double rope_eff_freq_d(const RopeScaling& sc, int n_rot, int pair, double base_override = 0.0) {
+    const double base = base_override > 0.0 ? base_override : sc.freq_base;
+    const double inv = std::pow(base, -2.0 * (double) pair / (double) n_rot);
+    if (sc.type == RopeScalingType::None) return inv;
+    const double fs = sc.freq_scale();
+    if (sc.ext_factor == 0) return inv * fs;
+    double cd[2];
+    RopeScaling tmp = sc;
+    tmp.freq_base = base;
+    tmp.corr_dims(n_rot, cd);
+    const double r = (double) rope_yarn_ramp((float) cd[0], (float) cd[1], pair) * sc.ext_factor;
+    return inv * (fs * (1.0 - r) + r);
+}
+
+ROPE_SCALING_HD inline void rope_acc_mod1_f32(float x, float& s_hi, float& s_lo) {
+#if defined(__CUDA_ARCH__)
+    const float f = __fsub_rn(x, rintf(x));
+    const float sum = __fadd_rn(s_hi, f);
+    const float v = __fsub_rn(sum, s_hi);
+    const float err = __fadd_rn(__fsub_rn(s_hi, __fsub_rn(sum, v)), __fsub_rn(f, v));
+    s_hi = __fsub_rn(sum, rintf(sum));
+    s_lo = __fadd_rn(s_lo, err);
+#else
+    const float f = x - std::rint(x);
+    const float sum = s_hi + f;
+    const float v = sum - s_hi;
+    const float err = (s_hi - (sum - v)) + (f - v);
+    s_hi = sum - std::rint(sum);
+    s_lo += err;
+#endif
+}
+
+ROPE_SCALING_HD inline float rope_reduce_two_pi_cyc4(int32_t pos, const RopeCyc4& c) {
+    const int32_t q1 = (pos + 2048) >> 12;
+    const int32_t r0 = pos - (q1 << 12);
+    const int32_t q2 = (q1 + 2048) >> 12;
+    const int32_t r1 = q1 - (q2 << 12);
+    const float p0 = (float) r0;
+    const float p1 = (float) (r1 << 12);
+    constexpr float kTwoPiHi = 0x1.921fb6p+2f;
+    constexpr float kTwoPiLo = -0x1.777a5cp-22f;
+#if defined(__CUDA_ARCH__)
+    float s_hi = 0.0f, s_lo = __fmul_rn((float) pos, c.tail);
+    rope_acc_mod1_f32(__fmul_rn(p1, c.hi), s_hi, s_lo);
+    rope_acc_mod1_f32(__fmul_rn(p0, c.hi), s_hi, s_lo);
+    rope_acc_mod1_f32(__fmul_rn(p1, c.mid), s_hi, s_lo);
+    rope_acc_mod1_f32(__fmul_rn(p0, c.mid), s_hi, s_lo);
+    rope_acc_mod1_f32(__fmul_rn(p1, c.lo), s_hi, s_lo);
+    rope_acc_mod1_f32(__fmul_rn(p0, c.lo), s_hi, s_lo);
+    if (q2 != 0) {
+        const float p2 = __fmul_rn((float) q2, 16777216.0f);
+        rope_acc_mod1_f32(__fmul_rn(p2, c.hi), s_hi, s_lo);
+        rope_acc_mod1_f32(__fmul_rn(p2, c.mid), s_hi, s_lo);
+        rope_acc_mod1_f32(__fmul_rn(p2, c.lo), s_hi, s_lo);
+    }
+    const float rem = s_lo;
+    s_lo = 0.0f;
+    rope_acc_mod1_f32(rem, s_hi, s_lo);
+    return __fmaf_rn(s_hi, kTwoPiHi, __fmaf_rn(s_hi, kTwoPiLo, __fmul_rn(s_lo, kTwoPiHi)));
+#else
+    float s_hi = 0.0f, s_lo = ((float) pos) * c.tail;
+    rope_acc_mod1_f32(p1 * c.hi, s_hi, s_lo);
+    rope_acc_mod1_f32(p0 * c.hi, s_hi, s_lo);
+    rope_acc_mod1_f32(p1 * c.mid, s_hi, s_lo);
+    rope_acc_mod1_f32(p0 * c.mid, s_hi, s_lo);
+    rope_acc_mod1_f32(p1 * c.lo, s_hi, s_lo);
+    rope_acc_mod1_f32(p0 * c.lo, s_hi, s_lo);
+    if (q2 != 0) {
+        const float p2 = (float) q2 * 16777216.0f;
+        rope_acc_mod1_f32(p2 * c.hi, s_hi, s_lo);
+        rope_acc_mod1_f32(p2 * c.mid, s_hi, s_lo);
+        rope_acc_mod1_f32(p2 * c.lo, s_hi, s_lo);
+    }
+    const float rem = s_lo;
+    s_lo = 0.0f;
+    rope_acc_mod1_f32(rem, s_hi, s_lo);
+    return std::fma(s_hi, kTwoPiHi, std::fma(s_hi, kTwoPiLo, s_lo * kTwoPiHi));
+#endif
+}
+
+/// Pre-resolved pure-FP32 60-bit 4-part cycle frequencies and magnitude scale for 64-dim rotary slices (32 pairs).
+/// Built once on the host in IEEE float64/long-double arithmetic, then evaluated on device using pure 32-bit IEEE
+/// round-to-nearest operations (zero FP64 `DMUL`/`DFMA` instructions on consumer Ada GPUs) with `< 2.1e-7` phase error.
+struct RopeAngles64 {
+    RopeCyc4 cyc[32] = {};
+    float mscale = 1.0f;
+};
+
+inline RopeAngles64 rope_angles64(const RopeScaling& sc, int n_rot = 64) {
+    RopeAngles64 out{};
+    const int half = n_rot / 2;
+    out.mscale = sc.type == RopeScalingType::None ? 1.0f : (float) sc.mscale();
+    for (int i = 0; i < half && i < 32; ++i) {
+        out.cyc[i] = rope_split_cyc4(rope_eff_freq_d(sc, n_rot, i));
+    }
+    return out;
+}
+
+ROPE_SCALING_HD inline void rope_pair_cs_d(int pos, int pair, const RopeAngles64& ra, float& cos_out, float& sin_out) {
+    const float rf = rope_reduce_two_pi_cyc4((int32_t) pos, ra.cyc[pair]);
+#if defined(__CUDA_ARCH__)
+    sincosf(rf, &sin_out, &cos_out);
+    cos_out *= ra.mscale;
+    sin_out *= ra.mscale;
+#else
+    cos_out = std::cos(rf) * ra.mscale;
+    sin_out = std::sin(rf) * ra.mscale;
+#endif
 }
 
 /// The ONE validity rule for a resolved configuration, shared by the engine's startup check and every rotation

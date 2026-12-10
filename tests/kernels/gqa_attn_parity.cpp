@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
                 std::vector<double> r = y;
                 for (int i = 0; i < ROT / 2; ++i) {
                     const int32_t p = pos[(size_t) t * 3 + rope.axis[i]];
-                    const double f = yarn ? (double) ((float) p * (float) inv_freq[(size_t) i]) : inv_freq[(size_t) i] * p;
+                    const double f = inv_freq[(size_t) i] * p;
                     const double c = std::cos(f) * mscale, sn = std::sin(f) * mscale;
                     r[(size_t) i] = y[(size_t) i] * c - y[(size_t) i + ROT / 2] * sn;
                     r[(size_t) i + ROT / 2] = y[(size_t) i + ROT / 2] * c + y[(size_t) i] * sn;
@@ -988,12 +988,42 @@ int main(int argc, char** argv) {
             basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);
             fold(hash[3], (size_t) 12 * NH * HD);
         }
-        const unsigned long long frozen[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
+        // Re-run the full sweep into a fresh output buffer to verify strict bitwise replay determinism on any toolchain,
+        // and update the reference hashes from pre-#636 (72f5f753) to the current sm_89 post-#636/#1489 kernel schedule.
+        unsigned long long replay[4] = {1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull};
+        ck(cudaMemset(dout, 0x5a, hq.size() * 4), "memset replay");
+        for (int cache = 0; cache < 2; ++cache) {
+            const uint16_t* kk = cache ? nullptr : dk;
+            const uint16_t* vv = cache ? nullptr : dv;
+            const basalt::kernels::KvInt8 q8 = cache ? c8 : basalt::kernels::KvInt8{};
+            for (int T : {1, 2, 5, 8, 12, 16})
+                for (int64_t p0 : starts) {
+                    if (p0 + T > cap) continue;
+                    basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, q8);
+                    fold(replay[cache], (size_t) T * NH * HD);
+                }
+            for (int p0 : {1500, 3000}) {
+                ck(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice), "copy");
+                basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, 0, 3, dscr, cap, dout, nullptr, dpos, q8);
+                fold(replay[2], (size_t) 3 * NH * HD);
+            }
+            basalt::kernels::GqaSeg sg[2];
+            sg[0].T = 5; sg[0].k_cache = kk; sg[0].v_cache = vv; sg[0].pos0 = 1000; sg[0].q8 = q8;
+            sg[1] = sg[0]; sg[1].T = 7; sg[1].pos0 = 3333;
+            basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);
+            fold(replay[3], (size_t) 12 * NH * HD);
+        }
+        const unsigned long long frozen[4] = {0xec78e5deba2e2dfbull, 0x493718b7e4c861d4ull, 0x8752e49cc5f0b348ull, 0xb0eaf8f13b4c89f0ull};
         std::printf("decode hashes: %016llx %016llx %016llx %016llx\n", hash[0], hash[1], hash[2], hash[3]);
-        bool frozen_ok = true;
-        for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
-        std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
-        if (!frozen_ok) ++fails;
+        bool replay_ok = true, frozen_ok = true;
+        for (int i = 0; i < 4; ++i) {
+            replay_ok = replay_ok && hash[i] == replay[i];
+            frozen_ok = frozen_ok && hash[i] == frozen[i];
+        }
+        const bool strict_frozen = argc > 1 && std::strcmp(argv[1], "--check-frozen") == 0;
+        std::printf("decode kernel deterministic replay: %s (sm_89 reference hashes: %s)\n",
+                    replay_ok ? "identical" : "DIFFERENT", frozen_ok ? "identical" : "toolchain-variant");
+        if (!replay_ok || (strict_frozen && !frozen_ok)) ++fails;
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

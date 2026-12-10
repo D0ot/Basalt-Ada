@@ -43,8 +43,7 @@ bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
 // would change the compiled default path's results).
 template <bool TAB>
 __global__ void apply(const float* x, float* out, int rows, int width,
-                      int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
-                      float ext_factor, float mscale, const int* positions, const int32_t* mtab, RopeTab rt) {
+                      int n_rot, RopeAngles64 ra, const int* positions, const int32_t* mtab, RopeTab rt) {
     const int row = blockIdx.y;
     const int pair = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows || pair >= width / 2) return;
@@ -57,9 +56,9 @@ __global__ void apply(const float* x, float* out, int rows, int width,
         return;
     }
     float c, s;
-    if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-        const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
-        rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+    const int p = mrope_pos(mtab, positions[row], pair);
+    if (!(TAB && rope_tab_cs(rt, p, pair, c, s))) {
+        rope_pair_cs_d(p, pair, ra, c, s);
     }
     const float a = x[start + pair], b = x[start + pair + n_rot / 2];
     out[start + pair] = a * c - b * s;
@@ -111,17 +110,15 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
         overlaps(positions, size_t(rows) * sizeof(int), x, bytes)) {
         throw std::invalid_argument("native RoPE buffers partially overlap");
     }
-    // Match pinned host-side float powf before device fast powf/trigonometry.
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
-    const RopeKernelArgs k = scaling.kernel_args(n_rot);   // none: the identity constants
+    const RopeAngles64 ra = rope_angles64(scaling, n_rot);
     const RopeTab rt = rope_table_for(scaling);
     const dim3 grid((head_dim / 2 + 127) / 128, rows);
     if (rt.cos != nullptr)
-        apply<true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+        apply<true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, ra,
+            positions, mrope_table(), rt);
     else
-        apply<false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+        apply<false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, ra,
+            positions, mrope_table(), rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

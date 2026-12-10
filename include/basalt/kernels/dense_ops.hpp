@@ -54,7 +54,8 @@ struct RopeSpec {
     float theta = 0.0f;
     int8_t axis[64] = {};      // per rotated pair
     RopeScaling scaling;       // its freq_base is theta's
-    float inv_freq[64] = {};   // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
+    float inv_freq[64] = {};   // filled by attn_qk_prepare from theta, rot and scaling
+    RopeCyc4 cyc[64] = {};     // pure-FP32 4-part cycle decomposition for long-context modulo-2*pi parity
     float mscale = 1.0f;       // likewise: the magnitude correction
 };
 

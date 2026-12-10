@@ -9,7 +9,7 @@ namespace basalt::models::qwen4exp {
 struct Options : CommonOptions {
     Options() { ple_io = "auto"; }   // the n-gram table in RAM when it fits after the experts are placed, else direct
     std::string ple_model;             ///< --ple-model: .basalt or .gguf supplying per_layer_token_embd.weight; empty = --model
-    std::string qsa_idx = "auto";      ///< --qsa-idx auto|fp8|fp32: QSA sparse-indexer pooled key storage (auto = fp8 on --kv nvfp4)
+    std::string qsa_idx = "auto";      ///< --qsa-idx auto|fp8|fp32: QSA sparse-indexer pooled key storage (auto = fp32 unless BASALT_QSA_IDX_FP8=1)
     int64_t ple_row_cache = 4 << 20;   ///< bounded row cache (4M rows: ~544 MiB at 136 B Q8_0, ~360 MiB at 90 B IQ4_NL); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this

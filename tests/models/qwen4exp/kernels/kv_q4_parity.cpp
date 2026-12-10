@@ -388,7 +388,8 @@ int main() {
             for (int is_v = 0; is_v < 2; ++is_v) {
                 for (int h = 0; h < H; ++h) {
                     k::row_nvfp4_256 ref_row{};
-                    k::host_quantize_row_nvfp4_256((is_v ? raw_nv_v[pos] : raw_nv_k[pos]).data() + h * D, ref_row);
+                    k::host_quantize_row_nvfp4_256((is_v ? raw_nv_v[pos] : raw_nv_k[pos]).data() + h * D, ref_row,
+                                                   is_v ? k::kv_nvfp4_v_enc_mul() : 1.0f);
                     const long long hrow = ((long long) lpage * H + h) * P + (pos % P);
                     const uint8_t* hptr = (is_v ? ghv.data() : ghk.data()) + hrow * sizeof(k::row_nvfp4_256);
                     if (std::memcmp(&ref_row, hptr, sizeof(ref_row)) != 0) ++bad_nv_rows;
@@ -428,8 +429,9 @@ int main() {
                 for (int h = 0; h < H; ++h) {
                     k::row_nvfp4_256 qrow{};
                     float deq[256];
-                    k::host_quantize_row_nvfp4_256((is_v ? raw_nv_v[pos] : raw_nv_k[pos]).data() + h * D, qrow);
-                    k::host_dequantize_row_nvfp4_256(qrow, deq);
+                    k::host_quantize_row_nvfp4_256((is_v ? raw_nv_v[pos] : raw_nv_k[pos]).data() + h * D, qrow,
+                                                   is_v ? k::kv_nvfp4_v_enc_mul() : 1.0f);
+                    k::host_dequantize_row_nvfp4_256(qrow, deq, is_v ? k::kv_nvfp4_v_dec_mul() : 1.0f);
                     const uint16_t* got16 = (is_v ? h_v_scratch.data() : h_k_scratch.data()) + (i * H + h) * D;
                     for (int d = 0; d < D; ++d) {
                         const uint16_t want16 = k::f16_from_f32(deq[d]);

@@ -519,8 +519,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     __syncthreads();
     if (d < rope.rot) {
         const int i = d < half ? d : d - half;
-        const float inv_freq = rope.inv_freq[i];
-        const float ang = (float) pos[t * 3 + rope.axis[i]] * inv_freq;
+        const float ang = rope_reduce_two_pi_cyc4(pos[t * 3 + rope.axis[i]], rope.cyc[i]);
         float sn, cs;
         sincosf(ang, &sn, &cs);
         if (rope.mscale != 1.0f) {
@@ -994,19 +993,12 @@ namespace {
 RopeSpec rope_tables(const RopeSpec& rope) {
     RopeSpec r = rope;
     const RopeScaling& sc = rope.scaling;
-    if (sc.type == RopeScalingType::None) {
-        for (int i = 0; i < rope.rot / 2; ++i) r.inv_freq[i] = (float) std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
-        return r;
-    }
-    const double fs = sc.freq_scale();
-    double cd[2];
-    sc.corr_dims(rope.rot, cd);
+    r.mscale = sc.type == RopeScalingType::None ? 1.0f : (float) sc.mscale();
     for (int i = 0; i < rope.rot / 2; ++i) {
-        const double extrap = std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
-        const double mix = sc.ext_factor != 0 ? (double) rope_yarn_ramp((float) cd[0], (float) cd[1], i) * sc.ext_factor : 0.0;
-        r.inv_freq[i] = (float) (fs * extrap * (1.0 - mix) + extrap * mix);
+        const double eff = rope_eff_freq_d(sc, rope.rot, i, (double) rope.theta);
+        r.inv_freq[i] = (float) eff;
+        r.cyc[i] = rope_split_cyc4(eff);
     }
-    r.mscale = (float) sc.mscale();
     return r;
 }
 }  // namespace

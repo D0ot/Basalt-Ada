@@ -15,6 +15,7 @@
 //      (~0.51%) of `QsaIdxFp8Row` (`144 B/row`) vs FP32 (`512 B/row`).
 
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/rope_scaling.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 
@@ -161,6 +162,95 @@ int main() {
         }
         check(bad_exact == 0, "all 4,064 finite E2M1 * E4M3 products are 0-ULP exact in IEEE FP16");
         check(bad_bitshift == 0, "nvfp4_decode2_h2 bit-shift * 16384.0h * sc formula matches all 4,064 FP16 bit patterns");
+
+        int bad_vbias_exact = 0, bad_vbias_shift = 0;
+        for (int e2 = 0; e2 < 16; ++e2) {
+            for (int e8 = 0; e8 < 256; ++e8) {
+                if ((e8 & 0x7f) == 0x7f) continue;
+                const double exact = (double) k::host_e2m1_to_f32((uint8_t) e2) *
+                                     (double) k::host_e4m3_to_f32((uint8_t) e8) * 0.0625;
+                const uint16_t h_exact = k::f16_from_f32((float) exact);
+                if ((double) k::f32_from_f16(h_exact) != exact) ++bad_vbias_exact;
+                const uint16_t h14 = (uint16_t) (((e2 & 0x08) << 12) | ((e2 & 0x07) << 9));
+                const uint16_t sc16 = k::f16_from_f32(k::host_e4m3_to_f32((uint8_t) e8));
+                const uint16_t h_dec = fp16_mul_ieee(fp16_mul_ieee(h14, k::kNvfp4DecodeMulVBias), sc16);
+                if (h_dec != h_exact) ++bad_vbias_shift;
+            }
+        }
+        check(bad_vbias_exact == 0 && bad_vbias_shift == 0,
+              "NVFP4 2^4 V-bias (0x6400 = 1024.0h) is 0-ULP exact across all 4,064 finite (E2M1, E4M3) pairs");
+
+        // Verify small-magnitude V (E4M3 subnormal std=0.006 & sub-floor std=0.001) SNR lift from 16x V-bias
+        for (const auto& [vstd, min_gain] : {std::pair{0.006f, 2.5}, std::pair{0.001f, 8.0}}) {
+            std::mt19937 vrng(20261210);
+            std::normal_distribution<float> vnd(0.0f, vstd);
+            std::vector<float> v_small(512 * 256), v_unbiased(512 * 256), v_biased(512 * 256);
+            for (auto& x : v_small) x = vnd(vrng);
+            for (int r = 0; r < 512; ++r) {
+                k::row_nvfp4_256 qu{}, qb{};
+                k::host_quantize_row_nvfp4_256(v_small.data() + r * 256, qu, 1.0f);
+                k::host_dequantize_row_nvfp4_256(qu, v_unbiased.data() + r * 256, 1.0f);
+                k::host_quantize_row_nvfp4_256(v_small.data() + r * 256, qb, 16.0f);
+                k::host_dequantize_row_nvfp4_256(qb, v_biased.data() + r * 256, 0.0625f);
+            }
+            const double snr_v_unb = compute_snr_db(v_small, v_unbiased);
+            const double snr_v_bia = compute_snr_db(v_small, v_biased);
+            std::printf("   Small-|V| SNR (std=%.3f): unbiased = %.2f dB vs 16x V-bias = %.2f dB (+%.2f dB)\n",
+                        vstd, snr_v_unb, snr_v_bia, snr_v_bia - snr_v_unb);
+            check(snr_v_bia > snr_v_unb + min_gain, "NVFP4 16x V-bias lifts small-|V| SNR out of E4M3 subnormals");
+        }
+
+        // Verify host_qsa_idx_fp8_encode subnormal & NaN/Inf safety (no 0.0 * (1/sc -> inf) -> NaN corruption)
+        float sub_src[128] = {};
+        sub_src[0] = 1e-38f;
+        sub_src[33] = NAN;
+        sub_src[65] = INFINITY;
+        k::QsaIdxFp8Row sub_enc{};
+        float sub_dec[128] = {};
+        k::host_qsa_idx_fp8_encode(sub_src, sub_enc);
+        k::host_qsa_idx_fp8_decode(sub_enc, sub_dec);
+        bool finite_ok = true;
+        for (int d = 0; d < 128; ++d) {
+            if ((sub_enc.qs[d] & 0x7fu) == 0x7fu || !std::isfinite(sub_dec[d])) finite_ok = false;
+        }
+        check(finite_ok, "host_qsa_idx_fp8_encode emits zero NaNs on subnormal (1e-38) and non-finite inputs");
+
+        // Verify 1M-context (pos = 1,048,576) float64 modulo-2*pi RoPE reduction matches double std::cos/sin to <5e-7
+        k::RopeScaling sc_none{};
+        sc_none.freq_base = 1e7;
+        k::RopeScaling sc_yarn{};
+        sc_yarn.type = k::RopeScalingType::YaRN;
+        sc_yarn.freq_base = 1e7;
+        sc_yarn.factor = 4.0;
+        sc_yarn.orig_ctx = 262144.0;
+        sc_yarn.ext_factor = 1.0;
+        double worst_rope_1m = 0.0;
+        for (const auto& sc : {sc_none, sc_yarn}) {
+            const k::RopeAngles64 ra = k::rope_angles64(sc, 64);
+            for (const int pos : {0, 1, -2049, 32768, 262144, 524287, 1048575, 1048576, 4194303, 4194304, 16777215}) {
+                for (int pair = 0; pair < 32; ++pair) {
+                    float c_got = 0.0f, s_got = 0.0f;
+                    k::rope_pair_cs_d(pos, pair, ra, c_got, s_got);
+                    const double ang_ref = (double) pos * k::rope_eff_freq_d(sc, 64, pair);
+                    const float c_ref = (float) (std::cos(ang_ref) * (double) ra.mscale);
+                    const float s_ref = (float) (std::sin(ang_ref) * (double) ra.mscale);
+                    worst_rope_1m = std::max(worst_rope_1m, (double) std::fabs(c_got - c_ref));
+                    worst_rope_1m = std::max(worst_rope_1m, (double) std::fabs(s_got - s_ref));
+                }
+            }
+            for (int pair = 0; pair < 64; ++pair) {
+                const double eff = k::rope_eff_freq_d(sc, 128, pair, 1e6);
+                const k::RopeCyc4 cyc = k::rope_split_cyc4(eff);
+                for (const int pos : {0, 1, -4097, 524287, 1048575, 1048576, 4194303, 16777215}) {
+                    const float ang = k::rope_reduce_two_pi_cyc4(pos, cyc);
+                    const double ang_ref = (double) pos * eff;
+                    worst_rope_1m = std::max(worst_rope_1m, std::fabs((double) std::cos(ang) - std::cos(ang_ref)));
+                    worst_rope_1m = std::max(worst_rope_1m, std::fabs((double) std::sin(ang) - std::sin(ang_ref)));
+                }
+            }
+        }
+        std::printf("   1M..16M RoPE pure-FP32 4-part range-reduction max |cos/sin err| vs double libm = %.3e\n", worst_rope_1m);
+        check(worst_rope_1m < 5e-7, "1M..16M pure-FP32 4-part modulo-2*pi reduction agrees with float64 sin/cos within 5e-7");
     }
 
     // 4. Qwen4 channel-outlier & NVFP4-QAT KV reconstruction SNR

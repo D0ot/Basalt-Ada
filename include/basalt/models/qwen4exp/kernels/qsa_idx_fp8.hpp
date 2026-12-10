@@ -1,5 +1,5 @@
 // include/basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp - FP8 E4M3 storage for QSA sparse-indexer pooled block keys
-// (`--qsa-idx fp8`, automatically enabled under `--kv nvfp4` unless overridden).
+// (`--qsa-idx fp8` or `BASALT_QSA_IDX_FP8=1`; `--qsa-idx auto` defaults to lossless `fp32` so BF16 Tensor Core prompt scoring stays active).
 //
 // Each completed 4-token indexer block has a 128-dim normed & IMRoPE-rotated key (`st.idx_pooled`).
 // Storing it in FP32 takes 512 B/block (128 B/cell = 1.25 GiB across 10 QSA layers at 1M context).
@@ -86,16 +86,20 @@ inline float host_e4m3_to_f32(uint8_t b) {
 
 inline void host_qsa_idx_fp8_encode(const float* src128, QsaIdxFp8Row& dst) {
     for (int g = 0; g < kQsaIdxFp8Groups; ++g) {
+        float clean[kQsaIdxFp8Group];
         float amax = 0.0f;
         for (int i = 0; i < kQsaIdxFp8Group; ++i) {
-            const float a = std::fabs(src128[g * kQsaIdxFp8Group + i]);
+            const float raw = src128[g * kQsaIdxFp8Group + i];
+            const float v = std::isfinite(raw) ? raw : 0.0f;
+            clean[i] = v;
+            const float a = std::fabs(v);
             if (a > amax) amax = a;
         }
         const float sc = amax > 0.0f ? (amax / 448.0f) : 0.0f;
-        const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
         dst.scale[g] = sc;
         for (int i = 0; i < kQsaIdxFp8Group; ++i) {
-            dst.qs[g * kQsaIdxFp8Group + i] = host_f32_to_e4m3_rn_sat(src128[g * kQsaIdxFp8Group + i] * inv);
+            const float scaled = sc > 0.0f ? (clean[i] / sc) : 0.0f;
+            dst.qs[g * kQsaIdxFp8Group + i] = host_f32_to_e4m3_rn_sat(scaled);
         }
     }
 }
@@ -120,6 +124,7 @@ __device__ __forceinline__ float idx_fp8_abs_ieee(float x) {
 
 // Called collectively by threads d in [0, 128) (4 warps = 4 sub-blocks of 32 channels). No shared memory or syncthreads needed.
 __device__ __forceinline__ void store_idx_fp8_row(void* pooled_base, std::size_t row_idx, float y, int d) {
+    if ((__float_as_uint(y) & 0x7f800000u) == 0x7f800000u) y = 0.0f;
     float amax = idx_fp8_abs_ieee(y);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {

@@ -48,8 +48,9 @@ __device__ __forceinline__ float norm_scale256(float x, int d, int n_cols, float
 }
 
 struct RopeArgs {
-    float theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale;
-    const int32_t* mtab;
+    RopeAngles64 ang;
+    float v_enc_mul = 1.0f;
+    const int32_t* mtab = nullptr;
     RopeTab rt;
 };
 
@@ -59,9 +60,9 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
     const int pair = d;
     if (pair < ROT / 2) {
         float c, s;
-        if (!(TAB && rope_tab_cs(ra.rt, mrope_pos(ra.mtab, pos, pair), pair, c, s))) {
-            const float theta_extrap = mrope_pos(ra.mtab, pos, pair) * powf(ra.theta_scale, float(pair));
-            rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
+        const int p = mrope_pos(ra.mtab, pos, pair);
+        if (!(TAB && rope_tab_cs(ra.rt, p, pair, c, s))) {
+            rope_pair_cs_d(p, pair, ra.ang, c, s);
         }
         const float a = row[pair], b = row[pair + ROT / 2];
         r0 = a * c - b * s;
@@ -144,9 +145,9 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
         if (d < ROT) {
             const int pair = d % (ROT / 2);
             float c, s;
-            if (!(TAB && rope_tab_cs(ra.rt, pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos, pair), pair, c, s))) {
-                const float theta_extrap = (pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos, pair)) * powf(ra.theta_scale, float(pair));
-                rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
+            const int p = pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos, pair);
+            if (!(TAB && rope_tab_cs(ra.rt, p, pair, c, s))) {
+                rope_pair_cs_d(p, pair, ra.ang, c, s);
             }
             const float a = values[pair], z = values[pair + ROT / 2];
             y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
@@ -228,6 +229,7 @@ __device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int
 // Native NVFP4 row pack across 256 threads (16 micro-blocks of 16 lanes): bitwise identical to kv_append_nvfp4_step.
 __device__ __forceinline__ void append_nvfp4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
                                                  const int32_t* table, uint8_t* pool, uint8_t* host_pool) {
+    if ((__float_as_uint(x) & 0x7f800000u) == 0x7f800000u) x = 0.0f;
     float amax = nvfp4_abs_ieee(x);
 #pragma unroll
     for (int o = 8; o > 0; o >>= 1) {
@@ -277,8 +279,9 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             if (!a.nvfp4 || a.kv_rot) fwht_row(kv, row, d);
             kp[d] = kv[0];
             if (a.nvfp4) {
+                const float v_in = ((__float_as_uint(kv[1]) & 0x7f800000u) == 0x7f800000u) ? 0.0f : __fmul_rn(kv[1], ra.v_enc_mul);
                 append_nvfp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
-                append_nvfp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+                append_nvfp4_row(v_in, d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
             } else {
                 append_q4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
                 append_q4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
@@ -385,10 +388,8 @@ __global__ void __launch_bounds__(THREADS) q_post_kernel(QsaDecQPost a, int n, i
 
 RopeArgs rope_args(const RopeScaling& scaling) {
     RopeArgs ra;
-    ra.theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
-    const RopeKernelArgs k = scaling.kernel_args(ROT);
-    ra.freq_scale = k.freq_scale; ra.corr_low = k.corr_low; ra.corr_high = k.corr_high;
-    ra.ext_factor = k.ext_factor; ra.mscale = k.attn_factor;
+    ra.ang = rope_angles64(scaling, ROT);
+    ra.v_enc_mul = kv_nvfp4_v_enc_mul();
     ra.mtab = mrope_table();
     ra.rt = rope_table_for(scaling);
     return ra;

@@ -67,18 +67,20 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
     }
 }
-__device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
+                                            uint16_t v_h16_mul = kNvfp4DecodeMulK) {
     const row_nvfp4_256* r = reinterpret_cast<const row_nvfp4_256*>(value ? p.v_q4 : p.k_q4) + row;
     const uint32_t codes = *reinterpret_cast<const uint32_t*>(r->qs + (d0 >> 1));
     const uint8_t sc_b = r->d[d0 >> 4];
-    nvfp4_decode8_f32(codes, sc_b, out);
+    nvfp4_decode8_f32(codes, sc_b, out, value ? v_h16_mul : kNvfp4DecodeMulK);
 }
 
 template <int KV_MODE>
-__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
+                                      uint16_t v_h16_mul = kNvfp4DecodeMulK) {
     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
     else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 4) load8_nvfp4(p, value, row, d0, out);
+    else if constexpr (KV_MODE == 4) load8_nvfp4(p, value, row, d0, out, v_h16_mul);
     else if constexpr (KV_MODE == 3) {
         if (value) load8_q4(p, value, row, d0, out);
         else load8_q8(p, value, row, d0, out);
@@ -91,7 +93,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
-                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
+                                                             int n_chunks, int cap = 0, long long scratch_stride = 0,
+                                                             uint16_t v_h16_mul = kNvfp4DecodeMulK) {
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
@@ -165,7 +168,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         } else if constexpr (KV_MODE == 4) {
             const row_nvfp4_256* vr = reinterpret_cast<const row_nvfp4_256*>(p.v_q4) + srow[c];
             float v0, v1;
-            nvfp4_decode2_f32(vr->qs[t >> 1], vr->d[t >> 4], v0, v1);
+            nvfp4_decode2_f32(vr->qs[t >> 1], vr->d[t >> 4], v0, v1, v_h16_mul);
             v = (t & 1) == 0 ? v0 : v1;
         } else {
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
@@ -218,7 +221,8 @@ void launch_decode_attn(const float* q, const QsaAttnPools& pools, const int32_t
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     if (kv_mode == 4)
         attn_chunk_kernel<4, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                          scale, part_acc, part_m, part_l, n_chunks, cap, stride);
+                                                          scale, part_acc, part_m, part_l, n_chunks, cap, stride,
+                                                          kv_nvfp4_v_h16_mul());
     else if (kv_mode == 3)
         attn_chunk_kernel<3, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, cap, stride);

@@ -110,6 +110,7 @@ struct AttnArgs {
     const float* q_full;
     float* attn_gated;
     void* xq;
+    uint16_t v_h16_mul = kNvfp4DecodeMulK;
 };
 
 template <int KV_MODE, int G>
@@ -292,7 +293,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
             v0 = f.x; v1 = f.y;
         } else if constexpr (KV_MODE == 6) {
-            nvfp4_decode2_f32(sm.v[c][t], sm.v[c][128 + (t >> 3)], v0, v1);
+            nvfp4_decode2_f32(sm.v[c][t], sm.v[c][128 + (t >> 3)], v0, v1, a.v_h16_mul);
         } else if constexpr (KV_MODE == 5) {
             const auto* block = sm.v[c] + (t / Q4_BYTES) * sizeof(block_q4_0);
             const float sc = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(block)));
@@ -604,10 +605,10 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
                     const int dim = 32 * warp + 8 * nt + g8;
                     const int sub = dim >> 4, bi = dim >> 1, hi_nib = dim & 1;
                     float a0, b0f, a1, b1f, a8, b8f, a9, b9f;
-                    nvfp4_decode2_f32(sm.v[buf][ca][bi], sm.v[buf][ca][128 + sub], a0, b0f);
-                    nvfp4_decode2_f32(sm.v[buf][ca + 1][bi], sm.v[buf][ca + 1][128 + sub], a1, b1f);
-                    nvfp4_decode2_f32(sm.v[buf][ca + 8][bi], sm.v[buf][ca + 8][128 + sub], a8, b8f);
-                    nvfp4_decode2_f32(sm.v[buf][ca + 9][bi], sm.v[buf][ca + 9][128 + sub], a9, b9f);
+                    nvfp4_decode2_f32(sm.v[buf][ca][bi], sm.v[buf][ca][128 + sub], a0, b0f, a.v_h16_mul);
+                    nvfp4_decode2_f32(sm.v[buf][ca + 1][bi], sm.v[buf][ca + 1][128 + sub], a1, b1f, a.v_h16_mul);
+                    nvfp4_decode2_f32(sm.v[buf][ca + 8][bi], sm.v[buf][ca + 8][128 + sub], a8, b8f, a.v_h16_mul);
+                    nvfp4_decode2_f32(sm.v[buf][ca + 9][bi], sm.v[buf][ca + 9][128 + sub], a9, b9f, a.v_h16_mul);
                     const float v0 = hi_nib ? b0f : a0, v1 = hi_nib ? b1f : a1;
                     const float v2 = hi_nib ? b8f : a8, v3 = hi_nib ? b9f : a9;
                     mma_16816(o[nt], pa, pack_h2(v0, v1), pack_h2(v2, v3));
@@ -839,6 +840,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
+    a.v_h16_mul = kv_nvfp4_v_h16_mul();
     if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_g<8>(mode, a, s, n_q, cap, st, merge_after);
     else launch_qsa_dec_attn_g<12>(mode, a, s, n_q, cap, st, merge_after);
     const cudaError_t e = cudaGetLastError();
@@ -872,6 +874,7 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const i
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
+    a.v_h16_mul = kv_nvfp4_v_h16_mul();
     if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_seg_g<8>(kv_mode, a, s, n_q, st);
     else launch_qsa_dec_attn_seg_g<12>(kv_mode, a, s, n_q, st);
     const cudaError_t e = cudaGetLastError();

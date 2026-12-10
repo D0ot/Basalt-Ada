@@ -63,7 +63,7 @@ bool resolve_qsa_idx_fp8(const Options& o) {
     if (const char* e = std::getenv("BASALT_QSA_IDX_FP8")) {
         if (*e != '\0') return std::atoi(e) != 0;
     }
-    return o.kv == "nvfp4";
+    return false;
 }
 
 std::optional<int> prepare_input_options(Options& o) {

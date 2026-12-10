@@ -59,7 +59,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // snapshot taken with another rotation or indexer precision is never restored across formats.
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
     const int idx_fmt = (index && st.idx_fp8) ? 32 : 0;
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + idx_fmt, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int vbias_fmt = (st.kv_nvfp4 && basalt::kernels::kv_nvfp4_v_bias_enabled()) ? 64 : 0;
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + idx_fmt + vbias_fmt, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     const uint64_t pooled_row = basalt::kernels::qsa_idx_pooled_row_bytes(g.idx_key_dim, index && st.idx_fp8);
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
