@@ -39,16 +39,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (o.drafter == "dflash2") {
             if (!has_dflash2) return fatal_start_error(o.model + " has no dflash2/data section (--drafter dflash2)");
             const bool split_req = o.gpus.mode == basalt::program::GpuMode::Split && !o.gpus.diag_same;
-            if (split_req || o.batch > 0)
-                return fatal_start_error("--drafter dflash2 currently requires single GPU without --batch");
+            if (split_req || o.batch > basalt::core::QfnDflash2::kMaxBatchSlots)
+                return fatal_start_error("--drafter dflash2 currently requires single GPU with at most --batch 2");
             o.dflash2 = true;
         } else if (o.drafter == "mtp") {
             if (!has_mtp) return fatal_start_error(o.model + " has no mtp section (--drafter mtp)");
             o.mtp = o.model;
         } else {
-            // auto: prefer dflash2 when present on single GPU without --batch; otherwise mtp
+            // auto: prefer dflash2 when present on single GPU up to --batch 2; otherwise mtp
             const bool split_req = o.gpus.mode == basalt::program::GpuMode::Split && !o.gpus.diag_same;
-            if (has_dflash2 && !split_req && o.batch <= 0) o.dflash2 = true;
+            if (has_dflash2 && !split_req && o.batch <= basalt::core::QfnDflash2::kMaxBatchSlots) o.dflash2 = true;
             else if (has_mtp) o.mtp = o.model;
         }
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one

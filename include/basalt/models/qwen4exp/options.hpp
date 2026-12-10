@@ -134,4 +134,17 @@ struct Options : CommonOptions {
     float loopcd_outlier_thresh = 8.0f;    ///< --loopcd-outlier-thresh F (0 = off)
 };
 
+/// Maximum verify-window row capacity (`Verifier::max_t_`):
+/// - Single-stream (`o.batch <= 1`): strictly `<= 8` (`kVerifyMaxT`), preserving zero extra arena bytes and all solo graphs.
+/// - Dual-slot DFlash2 (`o.dflash2 && o.batch == 2 && n_expert_used <= 8`, where `16 * 8 = 128 <= kDmCap`):
+///   `2 * clamp(o.spec, 2, 8)` (`16` rows for `--spec 8`, allowing two concurrent 8-row DFlash2 blocks in one pass).
+inline int verify_window_max_t(const Options& o, int n_expert_used) noexcept {
+    const int base = std::max({std::min(o.spec, 8), std::min(o.batch, 8), 2});
+    if (o.dflash2 && o.batch == 2 && n_expert_used > 0 && n_expert_used <= 8) {
+        const int per_slot = std::clamp(o.spec > 0 ? o.spec : 8, 2, 8);
+        if (o.batch * per_slot * n_expert_used <= 128) return std::max(base, o.batch * per_slot);
+    }
+    return base;
+}
+
 }  // namespace basalt::models::qwen4exp

@@ -449,7 +449,8 @@ int sessions(Context& context) {
     const bool dflash2_on = o.dflash2;
     if (dflash2_on) {
         const basalt::core::OnDevice on0(0);
-        if (!dflash2.load(model_file, g, &native_head, std::max({o.spec, o.batch, 2}), *context.reads, err)) {
+        if (!dflash2.load(model_file, g, &native_head, verify_window_max_t(o, (int) g.n_expert_used),
+                          *context.reads, err, o.batch)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

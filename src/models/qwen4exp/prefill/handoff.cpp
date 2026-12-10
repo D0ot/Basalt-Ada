@@ -48,7 +48,11 @@ int Prefill::Run::Chunk::finish() {
         return 0;   // the last stage reports the chunk (on_chunk)
     }
     if (owner.next_ == nullptr && owner.dflash2_ != nullptr) {
-        if (!owner.dflash2_->commit_prefill(p0, T, run.pos0 + run.n, m.cs, err)) return -1;
+        if (owner.dflash2_->defer_prefill_commit() && owner.on_chunk) {
+            owner.dflash2_->note_deferred_prefill(p0, T, run.pos0 + run.n);
+        } else if (!owner.dflash2_->commit_prefill(p0, T, run.pos0 + run.n, m.cs, err)) {
+            return -1;
+        }
     }
     if (owner.on_chunk || owner.on_stage_chunk) {
         if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
