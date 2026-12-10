@@ -566,6 +566,10 @@ int QfnRuntime::init_conversations() {
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = mtp_on && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
         if (!e.empty() || (mtp_on && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+        if (dflash2_on) {
+            dflash2.note_tokens(nxt.data(), (int) T);
+            if (ov_active && !dflash2.flush_deferred_prefill(ver.stream(), e)) return false;
+        }
         // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
         const int64_t done = p0 + T;
         pp_reached = done;

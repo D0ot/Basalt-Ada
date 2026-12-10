@@ -1510,6 +1510,10 @@ basalt_gpu_test(NAME qsa_parity COMMAND qsa_parity --selftest)
 
 # the QSA top-k the engine dispatches against the original kernel: identical ids on both sides of the register
 # kernel's reach, with tied and with equal scores (synthetic, no model)
+add_executable(dual_dflash2_plan_test tests/models/qwen4exp/dual_dflash2_plan_test.cpp src/spec/draft_policy.cpp)
+target_include_directories(dual_dflash2_plan_test PRIVATE include src)
+add_test(NAME dual_dflash2_plan_test COMMAND dual_dflash2_plan_test)
+
 add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity.cpp)
 target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_scores_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

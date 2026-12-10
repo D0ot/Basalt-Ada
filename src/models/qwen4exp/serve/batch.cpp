@@ -17,7 +17,7 @@ uint64_t QfnRuntime::row_hash(int t) {
 
 // one round of the active slots (the shared rounds): an idle slot is not touched, so it keeps the conversation it holds
 bool QfnRuntime::next_batch_window() {
-    constexpr int MR = basalt::kernels::kVerifyMaxT;
+    const int MR = std::min(basalt::kernels::kBatchVerifyMaxT, std::max(ver.max_t(), basalt::kernels::kVerifyMaxT));
     if (loan_return_.residency_pending) {
         std::string lerr;
         if (!finish_loan_return(true, lerr)) { std::printf("ERR %s\n", lerr.c_str()); return false; }
@@ -153,16 +153,17 @@ bool QfnRuntime::next_batch_window() {
 // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
 // commit lands first; each row's pick goes to win_out.
 bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
-    constexpr int MR = basalt::kernels::kVerifyMaxT;
+    constexpr int MR = basalt::kernels::kBatchVerifyMaxT;
+    const int row_lim = std::min(MR, ver.max_t());
     if (!commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};
     int64_t pos[MR] = {};
     int32_t tok[MR] = {};
     int R = 0, pen_h = 0;
-    if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+    if (n < 1 || n > row_lim) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
-        if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
+        if (r.n_tokens < 1 || R + r.n_tokens > row_lim) { e = "a batch window of more than " + std::to_string(row_lim) + " rows"; return false; }
         QfnSlotSession& s = *ss[i];
         slots[i] = s.b_;
         lens[i] = r.n_tokens;
@@ -217,7 +218,8 @@ bool QfnRuntime::commit_settle(std::string& e) {
     if (!commit_open) return true;
     commit_open = false;
     const Clock::time_point c0 = Clock::now();
-    const bool ok = ver.commit_slots_end(e);
+    bool ok = ver.commit_slots_end(e);
+    if (ok && dflash2_on) ok = dflash2.sync_commit(ver.stream(), e);
     bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     return ok;
 }
@@ -229,10 +231,17 @@ int QfnRuntime::init_batch() {
     for (int b = 0; b < (int) bs.size(); ++b) slot_ss.push_back(std::make_unique<QfnSlotSession>(*this, b));
     kv_wait.assign(bs.size(), 0);
     commit_open = false;
-    // the real MTP drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
-    batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;
+    // the real DFlash2 or MTP drafts in the batch windows (a draft K/V store per slot); the scripted test drive keeps its own
+    batch_spec = o.batch > 0 && ((mtp_on && mtp.main_store() > 0) || (dflash2_on && dflash2.main_store() > 0));
     S_all = S;
-    bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
+    if (dflash2_on) {
+        const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
+        const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
+        bpolicy.emplace(S, 0.03, true, off_card, true);
+    } else {
+        bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
+    }
+    for (auto& us : slot_ss) us->reset();
     bt_draft = 0;
     bt_slotwin = 0;
     bt_dr_off = 0;

@@ -198,6 +198,9 @@ private:
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_;
+    std::optional<basalt::spec::DraftPolicy> dpolicy_;
+    Clock::time_point last_kept_t_{};
+    bool has_kept_t_ = false;
     float eff_th_ = -1.0f;
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
@@ -308,7 +311,7 @@ private:
     // tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for the widest window; a
     // request without penalties gets a null buffer and takes the byte-for-byte neutral path (no upload, no buffer
     // handed to the sampler).
-    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap* (size_t) basalt::kernels::kVerifyMaxT;
+    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap * (size_t) basalt::kernels::kBatchVerifyMaxT;
     int32_t* d_hist{};
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
@@ -410,7 +413,7 @@ private:
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
-    static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifyMaxT + 64;   // a decoding session's next window
+    static constexpr int64_t kKvWindowCells = 2 * basalt::kernels::kBatchVerifyMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
@@ -430,7 +433,7 @@ private:
     // commit while it runs beside the drafts, and the slots whose next cells wait for a prompt read beside them
     std::vector<std::unique_ptr<QfnSlotSession>> slot_ss{};
     basalt::model::BatchShared slot_shared{};
-    int32_t win_out[basalt::kernels::kVerifyMaxT] = {};
+    int32_t win_out[basalt::kernels::kBatchVerifyMaxT] = {};
     int win_rows{};
     int win_segs{};
     bool commit_open{};

@@ -367,7 +367,7 @@ bool Runtime::batch_round() {
     constexpr int kShortSpecCap = 16;
     constexpr int kLongSpecCap = 96;
     const int n_act = (int) act.size();
-    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? 5 : cap;
+    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? std::max(5, cap / n_act) : cap;
     int spec_cap = cap, per_slot_cap = std::min(cap, slot_cap_by_n);
     std::vector<SlotWin> wins(act.size());
     bool confident = false;

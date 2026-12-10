@@ -62,6 +62,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         };
         runtime_.sp.should_stop = [&] { return abort_read.load() || (orig_stop && orig_stop()); };
         runtime_.ov_active = true;
+        if (runtime_.dflash2_on) runtime_.dflash2.set_defer_prefill_commit(true);
         std::thread th([&] {
             const basalt::core::OnDevice on(0);
             ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, terr);
@@ -121,6 +122,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             }
         }
         th.join();
+        if (runtime_.dflash2_on) runtime_.dflash2.set_defer_prefill_commit(false);
         runtime_.ov_active = false;
         basalt::log::info("basalt batch", "overlapped prompt read: %lld windows (%.1f ms avg, %.0f ms max) beside "
                              "%lld chunk jobs run between windows (%.1f ms avg, %.0f ms max)",

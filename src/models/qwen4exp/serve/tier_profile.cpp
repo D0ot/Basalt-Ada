@@ -268,7 +268,9 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
         (*policy) = basalt::spec::DraftPolicy(S, 0.03, false);
     }
     policy_temp = -1.0f;
-    (*bpolicy) = basalt::spec::DraftPolicy(S, 0.03, false);
+    (*bpolicy) = dflash2_on ? (*policy) : basalt::spec::DraftPolicy(S, 0.03, false);
+    for (auto& us : slot_ss)
+        if (us) us->reset();
     // a request after this reads its whole prompt
     ckd_finish();
     live.clear();
