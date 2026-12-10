@@ -24,7 +24,7 @@ class WindowEngine(MockEngine):
     THOUGHT and answers, and writes WINDOW tokens at a time: a window is decoded before its first token is out, so a
     consumer that stops mid-window leaves the engine holding the whole window. `stop_soon` ends the pass at a window's
     end with its tokens out. Each pass records (prompt, what the engine holds after it)."""
-    THOUGHT = "Weighing each option in turn. " * 40
+    THOUGHT = "".join(f"Weighing option #{i:03d} in turn. " for i in range(40))
     ANSWER = "The answer is 4."
     WINDOW = 7
     takes_text = True
@@ -181,7 +181,7 @@ class BudgetWrap(unittest.TestCase):
     def test_a_thinking_loop_stops_soon_and_keeps_the_window(self):
         self.start(WindowEngine)
         self.svc.thinking_loop_tokens = 256
-        self.engine.THOUGHT = WindowEngine.THOUGHT * 5
+        self.engine.THOUGHT = "Weighing each option in turn. " * 200
         code, b = self.chat()
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
@@ -201,7 +201,7 @@ class BudgetWrap(unittest.TestCase):
         self.assertEqual(code, 200, b)
         out = buf.getvalue()
         self.assertIn("thinking repeated one token 256 times, ending it", out)
-        self.assertNotIn("periodic loop", out)
+        self.assertNotIn("periodic", out)
 
 
 if __name__ == "__main__":

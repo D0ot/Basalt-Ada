@@ -936,6 +936,8 @@ class Service:
                 waiting = [st for st in live if st.get("thread") not in owners]
                 for st in running:
                     st["slot"] = owners[st["thread"]]
+                for st in waiting:
+                    st["slot"] = None
             else:
                 running, waiting = live[:active], live[active:]
             taken = {st["slot"] for st in running if st.get("slot") is not None and st["slot"] < total}
@@ -1432,6 +1434,8 @@ class Service:
                 s["run_windows"], s["run_tokens"] = run_windows()
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
+                if st is not None:
+                    self._slot_of(s)
                 # the read time as the engine's last progress line has it; its DONE line gives the exact one later
                 progress = getattr(self.engine, "prompt_progress", None)
                 pp = (progress() or {}) if callable(progress) else {}
@@ -1453,9 +1457,14 @@ class Service:
                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
     def _slot_of(self, st) -> int | None:
-        """The slot a running request holds, as the slot table shows it (the lowest free one, kept to its end).
-        Call with status_lock held."""
+        """The slot a running request holds: the engine's claimed physical slot when available, else the lowest
+        free virtual slot kept to its end. Call with status_lock held."""
         total = max(1, int(getattr(self.engine, "batch", 0) or 0))
+        fn = getattr(self.engine, "slot_of_thread", None)
+        eng_slot = fn(st.get("thread")) if callable(fn) else None
+        if isinstance(eng_slot, int) and 0 <= eng_slot < total:
+            st["slot"] = eng_slot
+            return eng_slot
         if st.get("slot") is None or st["slot"] >= total:
             taken = {o["slot"] for o, _ in self.live_reqs.values()
                      if o is not st and o.get("slot") is not None and o["slot"] < total}
@@ -1646,6 +1655,7 @@ class Service:
                                   model=getattr(self.request_ctx, "model", None) or self.model)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
+                            self._slot_of(st)
                             self.status.update(st)
                         self.last_request_at = time.time()
                         rate.clear()                    # drop the previous request's samples
@@ -1653,6 +1663,9 @@ class Service:
                     try:
                         with (self.fifo if par else contextlib.nullcontext()):
                             self.ensure_loaded()
+                        if par and st.get("slot") is None:
+                            with self.status_lock:
+                                self._slot_of(st)
                         gprompt0 = None
                         if forced_now and has_grammar:
                             if isinstance(ids, PromptText) and ids.tail:
@@ -1704,7 +1717,8 @@ class Service:
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
-                        may_think = parser.state == "reasoning" or (
+                        in_think_now = getattr(parser, "in_thinking", parser.state == "reasoning")
+                        may_think = in_think_now or (
                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
@@ -1715,9 +1729,7 @@ class Service:
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
-                        looped = False                  # the wrap is for a repeated token or phrase, not the budget
-                        loop_at = None                  # token count where a thinking loop requested stop_soon
-                        loop_single_n = 0               # repeated single-token count captured at loop detection
+                        looped, loop_soft_at, loop_single_n = False, None, 0   # repeated/periodic loop wrap state
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
@@ -1758,14 +1770,16 @@ class Service:
                                     yield "ping", None
                                     continue
                                 n += 1
+                                think_before = getattr(parser, "in_thinking", parser.state == "reasoning")
                                 if t in self.stop_ids:
-                                    if (parser.state == "reasoning" and not closed_early and not parser.buf
+                                    if (think_before and not answered and not closed_early and not parser.buf
                                             and not detok.pending()):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break
                                     if (force and self.dialect.thinks_in_blocks and not parser.buf
-                                            and not detok.pending() and parser.state in ("between", "content")):
+                                            and not detok.pending() and parser.state in ("between", "content")
+                                            and not getattr(parser, "think_open", False)):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
                                         break
@@ -1774,7 +1788,7 @@ class Service:
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
-                                if parser.state == "reasoning":
+                                if think_before:
                                     run_n = run_n + 1 if t == run_id else 1
                                     run_id = t
                                     think_ids.append(t)
@@ -1784,16 +1798,18 @@ class Service:
                                     run_n = 0
                                     if think_ids:
                                         think_ids.clear()
-                                thinking_n += parser.state == "reasoning"
+                                thinking_n += think_before
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
                                 evs = cut(parser.feed(piece))
+                                think_after = getattr(parser, "in_thinking", parser.state == "reasoning")
                                 if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                     answered = True
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs):
+                                    for item in lp_channels.token(lp, state0, parser.state, evs,
+                                                                  think0=think_before, think1=think_after):
                                         yield "logprobs", item
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
@@ -1813,30 +1829,41 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                if (self.thinking_loop_tokens and parser.state == "reasoning"
-                                        and not parser.buf and not detok.pending()):
-                                    if loop_at is None and (run_n >= self.thinking_loop_tokens
-                                                            or _has_periodic_loop(think_ids, self.thinking_loop_tokens)):
+                                if (self.thinking_loop_tokens and think_after
+                                        and not parser.buf and not detok.pending()
+                                        and (looped or run_n >= self.thinking_loop_tokens
+                                             or _has_periodic_loop(think_ids, self.thinking_loop_tokens))):
+                                    if not looped:
                                         loop_single_n = run_n if run_n >= self.thinking_loop_tokens else 0
-                                        if soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
-                                            wrap = looped = True
+                                    elif loop_single_n and run_n >= self.thinking_loop_tokens:
+                                        loop_single_n = max(loop_single_n, run_n)
+                                    if answered:
+                                        if soft is not None and not looped:
+                                            soft.set()
+                                            looped = True
+                                            loop_soft_at = thinking_n
+                                        elif soft is None or loop_soft_at is None or thinking_n >= loop_soft_at + WRAP_SOFT_MAX:
+                                            finish = "stop"     # a valid inline tool call already completed: end cleanly
                                             break
+                                    elif soft is not None and not looped and max_new - n >= 2 * WRAP_SOFT_MAX:
                                         soft.set()
-                                        loop_at = n
-                                    elif loop_at is not None and n - loop_at >= WRAP_SOFT_MAX:
-                                        if run_n >= self.thinking_loop_tokens:
-                                            loop_single_n = max(loop_single_n, run_n)
+                                        looped = True
+                                        loop_soft_at = thinking_n
+                                    elif soft is None or loop_soft_at is None or thinking_n >= loop_soft_at + WRAP_SOFT_MAX:
                                         wrap = looped = True
                                         break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
-                                if budget and parser.state == "reasoning":
+                                if budget and think_after:
                                     thought += 1
                                     # only at a clean point: no held tag or split character; a pass the budget caps
                                     # drains to its own DONE/BDONE and wraps after it (below)
                                     if thought >= budget and not over and not parser.buf and not detok.pending() \
                                             and not (capped and n - n_pass0 >= cap):
+                                        if answered:
+                                            finish = "stop"
+                                            break
                                         if capped or soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
                                             wrap = True
                                             break
@@ -1845,13 +1872,19 @@ class Service:
                                         soft.set()
                                         over = True
                                     elif over and thought >= budget + WRAP_SOFT_MAX and not parser.buf and not detok.pending():
-                                        wrap = True     # the engine did not stop soon enough: the answer keeps its room
+                                        if answered:
+                                            finish = "stop"
+                                        else:
+                                            wrap = True     # the engine did not stop soon enough: the answer keeps its room
                                         break
                                 if live is not None:
                                     live.state = "thinking" if (
-                                        parser.state == "reasoning"
+                                        (think_after and not answered)
                                         or (thinking and parser.state == "between" and not answered)) else "answering"
-                                    if live.answer_now.is_set() and parser.state == "reasoning":
+                                    if live.answer_now.is_set() and think_after:
+                                        if answered and not parser.buf and not detok.pending():
+                                            finish = "stop"
+                                            break
                                         if soft is not None:
                                             soft.set()      # the close follows the engine's last token
                                         elif not parser.buf and not detok.pending():
@@ -1860,7 +1893,7 @@ class Service:
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif ((parser.state == "content"
+                                    elif (((parser.state == "content" and not getattr(parser, "think_open", False))
                                            or (self.dialect.thinks_in_blocks and state0 == "reasoning"
                                                and parser.state == "between"))
                                           and not parser.buf and not detok.pending()):
@@ -1917,20 +1950,22 @@ class Service:
                             if prompt_ms0 is not None:
                                 with self.status_lock:
                                     st["prompt_ms"] = prompt_ms0
+                        in_think_end = getattr(parser, "in_thinking", parser.state == "reasoning")
                         if drained and capped and not wrap and n - n_pass0 >= cap and n < max_new and not cancel.is_set():
-                            if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
-                                wrap = True             # the budget's last token: close the thinking
+                            if in_think_end and thought >= budget and not parser.buf and not detok.pending():
+                                if answered:
+                                    finish = "stop"
+                                else:
+                                    wrap = True         # the budget's last token: close the thinking
                             else:                       # a split tag or character, or the thinking ended on it
                                 resumed = True
                         if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
-                            if parser.state == "reasoning" and not parser.buf and not detok.pending():
-                                wrap = True
-                                if loop_at is not None:
-                                    if run_n >= self.thinking_loop_tokens:
-                                        loop_single_n = max(loop_single_n, run_n)
-                                    looped = True
+                            if in_think_end and not parser.buf and not detok.pending():
+                                if answered:
+                                    finish = "stop"
                                 else:
-                                    asked = not over
+                                    wrap = True
+                                    asked = not over and not looped
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
                         if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
@@ -1966,12 +2001,10 @@ class Service:
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
-                                single_n = max(loop_single_n, run_n if run_n >= self.thinking_loop_tokens else 0)
-                                if single_n >= self.thinking_loop_tokens:
-                                    print(f"[server] thinking repeated one token {single_n} times, ending it", flush=True)
+                                if loop_single_n:
+                                    print(f"[server] thinking repeated one token {loop_single_n} times, ending it", flush=True)
                                 else:
-                                    print(f"[server] thinking entered a periodic loop after {thinking_n} tokens, ending it",
-                                          flush=True)
+                                    print(f"[server] thinking entered a periodic token loop ({thinking_n} tokens), ending it", flush=True)
                             else:
                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         elif resumed:
@@ -1992,20 +2025,23 @@ class Service:
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
-                            thinking_n += parser.state == "reasoning"
+                            think0_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
+                            thinking_n += think0_extra
                             state0 = parser.state
                             evs = cut(parser.feed(detok.push(t)))
+                            think1_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                 answered = True
                             if lp_channels is not None:       # written by the server: no entry of its own
-                                for item in lp_channels.token(None, state0, parser.state, evs):
+                                for item in lp_channels.token(None, state0, parser.state, evs,
+                                                              think0=think0_extra, think1=think1_extra):
                                     yield "logprobs", item
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
                         if live is not None:
                             live.state = "thinking" if (
-                                parser.state == "reasoning"
+                                (getattr(parser, "in_thinking", parser.state == "reasoning") and not answered)
                                 or (thinking and parser.state == "between" and not answered)) else "answering"
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
@@ -2098,7 +2134,7 @@ class Service:
                             rate = n / max(1e-6, now - ft) if ft else 0.0
                             print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
                                             dl, hit_rate, pcie_share, ssd_share), flush=True)
-                            if finish == "length" and parser.state == "reasoning":
+                            if finish == "length" and getattr(parser, "in_thinking", parser.state == "reasoning") and not answered:
                                 print("[server] warning: max tokens reached while thinking, no answer "
                                       "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
                                       flush=True)

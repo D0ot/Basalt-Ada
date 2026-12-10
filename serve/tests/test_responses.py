@@ -176,6 +176,21 @@ class Parsing(unittest.TestCase):
             with self.subTest(param=param), self.assertRaises(ResponsesError) as e:
                 request_tools({"tools": tools})
             self.assertEqual(e.exception.param, param)
+        # Multi-segment reasoning around inline function_call items stays on one assistant turn and preserves tool ordering
+        replayed = input_messages({"input": [
+            {"role": "user", "content": "check"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "plan\n"}]},
+            {"type": "function_call", "name": "f1", "call_id": "c1", "arguments": "{}"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "between\n"}]},
+            {"type": "function_call", "name": "f2", "call_id": "c2", "arguments": "{}"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "tail\n"}]},
+            {"type": "function_call_output", "call_id": "c2", "output": "out2"},
+            {"type": "function_call_output", "call_id": "c1", "output": "out1"},
+        ]})
+        self.assertEqual([m["role"] for m in replayed], ["user", "assistant", "tool", "tool"])
+        self.assertEqual(replayed[1]["reasoning_content"], "plan\nbetween\ntail\n")
+        self.assertEqual([c["function"]["name"] for c in replayed[1]["tool_calls"]], ["f1", "f2"])
+        self.assertEqual([m["content"] for m in replayed[2:]], ["out1", "out2"])
         # _order_tool_results itself tolerates unhashable _call_id values defensively
         from serve.api.responses import _order_tool_results
         msgs = [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": {}}, "_call_id": ["a"]}]},

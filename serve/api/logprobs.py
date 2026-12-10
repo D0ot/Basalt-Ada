@@ -99,12 +99,15 @@ class Channels:
                 return
         self.pending.clear()
 
-    def token(self, entry: dict | None, state0: str, state1: str, evs) -> list[tuple]:
+    def token(self, entry: dict | None, state0: str, state1: str, evs, *,
+              think0: bool | None = None, think1: bool | None = None) -> list[tuple]:
         """A token fed to the parser (`entry` None: one the server wrote itself), the parser's state before and after
         it and its events: the entries whose channel is now known, as (channel, entry, call index or None)."""
+        t0 = (state0 == "reasoning") if think0 is None else think0
+        t1 = (state1 == "reasoning") if think1 is None else think1
         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
-        if state0 == "reasoning" and state1 != "reasoning":
-            entry = None                                 # the thinking's close: in neither text
+        if t0 and not t1 and state1 != "call":
+            entry = None                                 # the thinking's close (`</think>`): in neither text
             if not any(ev.kind == "reasoning" and ev.text for ev in evs):
                 self.pending.clear()                     # (held pieces of the tag)
         elif state0 != "between" and state1 == "between":
@@ -133,6 +136,9 @@ class Channels:
         self.calls += sum(ev.kind == "tool_call" for ev in evs)
         return out
 
+    def _kind_channel(self, kind: str) -> str:
+        return "reasoning" if kind == "reasoning" else "content" if kind == "content" else "tool"
+
     def finish(self, evs) -> list[tuple]:
         """The parser's last events: the entries still waiting go with them, else with the last call or the answer."""
         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
@@ -140,11 +146,79 @@ class Channels:
             if self.frame:
                 self.pending.extend(self.frame)
                 self.frame.clear()
-            return self._flush(shows[0].kind)
+            kinds = {self._kind_channel(ev.kind) for ev in shows}
+            n_calls = sum(ev.kind == "tool_call" for ev in shows)
+            if len(kinds) > 1 or n_calls > 1:
+                return self._finish_multi(shows)
+            out = self._flush(shows[0].kind)
+            self.calls += n_calls
+            return out
         self.frame.clear()
         if self.pending and self.last is not None and self.last[0] == "tool":
             return self._flush("tool_call", self.last[1])  # a call's closing markup after its event
         return self._flush("content") if self.pending else []
+
+    def _finish_multi(self, shows) -> list[tuple]:
+        """Split held entries across tool_call, post-call reasoning, `</think>`, and content flushed together at EOF."""
+        entries, self.pending = self.pending, []
+        if not entries:
+            self.calls += sum(ev.kind == "tool_call" for ev in shows)
+            return []
+        spans = []
+        pos = 0
+        for e in entries:
+            nxt = pos + len(e["token"])
+            spans.append((pos, nxt, e))
+            pos = nxt
+        full = "".join(e["token"] for e in entries)
+        cur = 0
+        idx = 0
+        out: list[tuple] = []
+
+        def take_until(char_end: int) -> list[dict]:
+            nonlocal idx
+            batch = []
+            while idx < len(spans) and spans[idx][0] < char_end:
+                batch.append(spans[idx][2])
+                idx += 1
+            return batch
+
+        for ev in shows:
+            if ev.kind == "tool_call":
+                end_pos = full.find("</tool_call>", cur)
+                if end_pos >= 0:
+                    end_pos += len("</tool_call>")
+                    self.pending = take_until(end_pos)
+                    cur = end_pos
+                    out += self._flush("tool_call", self.calls)
+                self.calls += 1
+        has_content = any(self._kind_channel(ev.kind) == "content" for ev in shows)
+        has_reasoning = any(self._kind_channel(ev.kind) == "reasoning" for ev in shows)
+        th_pos = full.find("</think>", cur) if (has_content or has_reasoning) else -1
+        if th_pos >= 0:
+            th_end = th_pos + len("</think>")
+            before = []
+            while idx < len(spans) and spans[idx][1] <= th_pos:
+                before.append(spans[idx][2])
+                idx += 1
+            if before and has_reasoning:
+                self.pending = before
+                out += self._flush("reasoning")
+            while idx < len(spans) and spans[idx][0] < th_end:
+                idx += 1
+            cur = th_end
+        rest = [spans[k][2] for k in range(idx, len(spans))]
+        if rest:
+            self.pending = rest
+            if has_content:
+                out += self._flush("content")
+            elif has_reasoning:
+                out += self._flush("reasoning")
+            elif self.last is not None and self.last[0] == "tool":
+                out += self._flush("tool_call", self.last[1])
+            else:
+                out += self._flush(shows[-1].kind)
+        return out
 
     def _flush(self, kind: str, index: int | None = None) -> list[tuple]:
         channel = "reasoning" if kind == "reasoning" else "content" if kind == "content" else "tool"

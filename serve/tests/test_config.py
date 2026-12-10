@@ -103,12 +103,21 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
     def test_paths_are_relative_to_the_file(self):
-        p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
+        p = conf({"server": {"tokenizer": "tok"},
+                  "engine": {"conversation-cache-dir": "cache/conv", "expert-profile": "prof/in.prof"},
+                  "models": [{"model": "m/x.basalt", "ple-model": "ple/ngram.gguf",
+                              "expert-profile-save": "prof/out.prof", "control-vector": "cvec/steer.gguf"}]})
         cfg = load_config_file(p, build_parser())
         here = Path(p).resolve().parent
         self.assertEqual(cfg.server_argv, ["--tokenizer", str(here / "tok")])
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
+        _, _, words, _ = model_settings(build_parser(), ["--config", p])[0]
+        self.assertEqual(flag_value(words, "--conversation-cache-dir"), str((here / "cache/conv").resolve()))
+        self.assertEqual(flag_value(words, "--expert-profile"), str((here / "prof/in.prof").resolve()))
+        self.assertEqual(flag_value(words, "--ple-model"), str((here / "ple/ngram.gguf").resolve()))
+        self.assertEqual(flag_value(words, "--expert-profile-save"), str((here / "prof/out.prof").resolve()))
+        self.assertEqual(flag_value(words, "--control-vector"), str((here / "cvec/steer.gguf").resolve()))
 
     def test_the_exact_shape(self):
         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
@@ -613,11 +622,12 @@ class EveryOption(unittest.TestCase):
             cli = [flag, "5"] if takes_value else [flag]
             cfgv = 5 if takes_value else True
             _, _, _, cli_words = parse(cli)
-            _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
+            cfg_file = conf(v2({"engine": {flag: cfgv}}))
+            _, _, file_words, _ = model_settings(build_parser(), ["--config", cfg_file])[0]
             self.assertEqual(cli_words[:1], [flag], flag)
             self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
-            want_file = str(Path(TMP.name) / "5") if flag[2:] in ENGINE_CONFIG_PATHS else "5"
-            self.assertEqual(file_words, [flag, want_file] if takes_value else [flag], flag)
+            want_val = str((Path(cfg_file).resolve().parent / "5").resolve()) if flag[2:] in ENGINE_CONFIG_PATHS else "5"
+            self.assertEqual(file_words, [flag, want_val] if takes_value else [flag], flag)
             check_engine_flags(cli_words, known, "cli")
             check_engine_flags(file_words, known, "config")
 

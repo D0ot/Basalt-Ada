@@ -213,6 +213,22 @@ class ChannelRules(unittest.TestCase):
         self.assertEqual(c.token(lp(END_TURN), "between", "between", []), [])
         self.assertEqual(c.finish([]), [])
 
+    def test_inline_call_in_thinking_keeps_call_opener_and_drops_deferred_think_close(self):
+        from serve.frontend import CALL_END, CALL_START, OutputParser
+        tools = [{"name": "bash", "parameters": {"properties": {"cmd": {"type": "string"}}}}]
+        p = OutputParser(thinking=True, tools=tools, stream_tools=True)
+        c, out = logprobs.Channels(thinking=True), []
+        tokens = ["plan\n", CALL_START, "\n<function=bash>", "\n<parameter=cmd>\nls\n</parameter>\n</function>\n",
+                  CALL_END, "\nmore\n", "</th", "ink>", "\n\n", "Hi"]
+        for tok in tokens:
+            st0, th0 = p.state, p.in_thinking
+            evs = p.feed(tok)
+            out += c.token(lp(tok), st0, p.state, evs, think0=th0, think1=p.in_thinking)
+        out += c.finish(p.finish())
+        self.assertEqual([e["token"] for ch, e, _ in out if ch == "reasoning"], ["plan\n", "\nmore\n"])
+        self.assertIn(CALL_START, [e["token"] for ch, e, i in out if ch == "tool" and i == 0])
+        self.assertEqual([e["token"] for ch, e, _ in out if ch == "content"], ["Hi"])
+
 
 class Responses(unittest.TestCase):
     def test_request(self):

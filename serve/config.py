@@ -71,7 +71,13 @@ ENGINE_VALUE_FORMS = {"control-vector-layer-range": ["start", "end"]}
 
 
 # engine flags whose string value is a filesystem path resolved relative to the config file
-ENGINE_CONFIG_PATHS = frozenset({"ple-model"})
+ENGINE_CONFIG_PATHS = frozenset({
+    "ple-model",
+    "expert-profile",
+    "expert-profile-save",
+    "conversation-cache-dir",
+    "control-vector",
+})
 
 
 def engine_words(key: str, value, here: Path | None = None) -> list[str]:
@@ -95,7 +101,14 @@ def engine_words(key: str, value, here: Path | None = None) -> list[str]:
             raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
         s = str(item)
         if here is not None and name in ENGINE_CONFIG_PATHS:
-            s = str(here / os.path.expanduser(s))
+            expanded = os.path.expanduser(s)
+            s = expanded if os.path.isabs(expanded) else str((here / expanded).resolve())
+        elif here is not None and name == "control-vector-scaled":
+            p_part, sep, sc_part = s.rpartition(":")
+            if sep and p_part:
+                expanded = os.path.expanduser(p_part)
+                p_abs = expanded if os.path.isabs(expanded) else str((here / expanded).resolve())
+                s = f"{p_abs}:{sc_part}"
         out_items.append(s)
     return [flag, *out_items]
 

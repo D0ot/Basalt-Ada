@@ -191,7 +191,13 @@ def input_messages(req: dict) -> list[dict]:
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
             content = _content(item.get("content"), param + ".content")
             if role == "assistant":
-                turn(content)
+                if open_turn is not None and not open_turn["content"]:
+                    open_turn["content"] = content
+                    if thinking:
+                        open_turn["reasoning_content"] = open_turn.get("reasoning_content", "") + "".join(thinking)
+                        thinking.clear()
+                else:
+                    turn(content)
             else:
                 open_turn = None
                 thinking.clear()
@@ -199,9 +205,13 @@ def input_messages(req: dict) -> list[dict]:
         elif kind == "reasoning":
             text = _reasoning_text(item, param)
             if text:
-                if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
-                    open_turn = None                 # thinking starts a new model turn
-                thinking.append(text)
+                if open_turn is not None and open_turn.get("tool_calls") and not open_turn["content"]:
+                    # Post-call reasoning from an inline `<tool_call>` inside `<think>` belongs to the same assistant turn
+                    open_turn["reasoning_content"] = open_turn.get("reasoning_content", "") + text
+                else:
+                    if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
+                        open_turn = None             # thinking after a completed text turn starts a new model turn
+                    thinking.append(text)
         elif kind in ("function_call", "custom_tool_call"):
             name = item.get("name")
             if not isinstance(name, str) or not name:

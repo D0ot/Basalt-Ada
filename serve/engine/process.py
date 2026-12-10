@@ -451,6 +451,7 @@ class ProcessEngine:
         self.slot_owner: dict[int, str] = {}
         # the request thread that last took each slot: the slot table shows a running request on its own slot
         self.slot_thread: list[int | None] = [None] * self.batch
+        self.thread_slot: dict[int, int] = {}
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
@@ -1267,6 +1268,12 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self._reset_windows()
+        lock = self.__dict__.get("slot_cv")
+        if lock is not None:
+            with lock:
+                (self.__dict__.get("thread_slot") or {}).pop(threading.get_ident(), None)
+        else:
+            (self.__dict__.get("thread_slot") or {}).pop(threading.get_ident(), None)
         handle, n = self._hold_prompt(ids, embeddings)
         held = {"handle": handle, "gen": self.gen}      # the prompt on this engine process (a restart loses it)
         try:
@@ -1805,10 +1812,24 @@ class ProcessEngine:
     def claim_slot(self, slot: int, session: str | None) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
         keeps every slot it took: its agents' conversations may run in several at once."""
-        self.slot_thread[slot] = threading.get_ident()
+        tid = threading.get_ident()
+        self.slot_thread[slot] = tid
+        self.__dict__.setdefault("thread_slot", {})[tid] = slot
         if session is None:
             return
         self.slot_owner[slot] = session
+
+    def slot_of_thread(self, tid: int | None) -> int | None:
+        """The batch slot `tid` most recently claimed in its current generate_batched call, or None."""
+        if not getattr(self, "batch", 0) or tid is None:
+            return None
+        lock = self.__dict__.get("slot_cv")
+        if lock is not None:
+            with lock:
+                s = (self.__dict__.get("thread_slot") or {}).get(tid)
+        else:
+            s = (self.__dict__.get("thread_slot") or {}).get(tid)
+        return s if isinstance(s, int) and 0 <= s < self.batch else None
 
     def slot_view(self) -> list[dict]:
         """Per batch slot: the thread whose request runs in it (None when idle) and the tokens it holds for the

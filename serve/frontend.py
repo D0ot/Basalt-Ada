@@ -1313,12 +1313,19 @@ class OutputParser(CodeTracker):
         self.buf = ""
         self.lead = False
         self.think_open = False      # a call ended the thinking before its `</think>`: text up to that tag is still thinking
+        self._call_done_in_think = False
         self.rtail = ""              # the last reasoning characters sent (the mention check's context)
         self.schemas = {t.get("name"): t for t in tools or []}
+        self.call_in_reasoning = bool(tools)
         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
         self.stream_tools = stream_tools
         self._reset_track()          # code fence, current line, backtick runs and indented-block state
         self._reset_scan()
+
+    @property
+    def in_thinking(self) -> bool:
+        """True whenever the parser is still inside an unclosed `<think>` span (including post-call thinking)."""
+        return self.state == "reasoning" or self.think_open
 
     # A call written inside the thinking ends it (Qwen's own parsers take one). Text the model goes on to write before
     # its `</think>` is still its thinking, and that tag is not the answer's; the reply is past the thinking all the same
@@ -1512,7 +1519,7 @@ class OutputParser(CodeTracker):
                         self._call_has_end = True
                     else:
                         self._call_tail = chunk[-(len(CALL_END) - 1):]
-                if not self.stream_tools and not final:
+                if (not self.stream_tools or self.think_open) and not final:
                     self._call_parts.append(delta)
                     if not self._call_has_end:
                         return []
@@ -1521,7 +1528,7 @@ class OutputParser(CodeTracker):
                         self._buf += "".join(self._call_parts)
                         self._call_parts.clear()
                     self._buf += delta
-            elif not self.stream_tools and not final and not self._call_has_end:
+            elif (not self.stream_tools or self.think_open) and not final and not self._call_has_end:
                 return []
         else:
             if self._call_parts:
@@ -1576,7 +1583,7 @@ class OutputParser(CodeTracker):
                 if i:
                     out.append(self._reasoning(self.buf[:i]))
                 self.buf = self.buf[i + len(THINK_END):]
-                self.state, self.lead, self.think_open = "content", True, False
+                self.state, self.lead, self.think_open, self._call_done_in_think = "content", True, False, False
                 self._reset_track()                               # the answer's own text starts here
             elif self.state == "content":
                 if self.lead:                                   # newlines after </think> or a call
@@ -1609,6 +1616,37 @@ class OutputParser(CodeTracker):
                 self._open_call(i)
             else:
                 i = call_end(self.buf, final=final) if self._call_has_end else -1
+                if self.think_open:
+                    if i < 0:
+                        return out
+                    body = self.buf[:i]
+                    rest_after = self._buf[i + len(CALL_END):]
+                    name = body.strip()[len("<function="):].split(">", 1)[0]
+                    try:
+                        if FUNC_END not in body:
+                            raise ValueError("missing </function> in inline thinking call")
+                        call = parse_tool_call(body, self.schemas.get(name))
+                    except ValueError:
+                        self._buf = rest_after
+                        out.append(self._reasoning(CALL_START + body + CALL_END))
+                        self._reset_scan()
+                        if self._call_done_in_think:
+                            self.state, self.lead = "content", True
+                        else:
+                            self.state, self.lead, self.think_open = "reasoning", False, False
+                        continue
+                    if self.stream_tools:
+                        self._buf = body + CALL_END
+                        out += self._scan(final=True)
+                        out += self._close_scan()
+                    self._buf = rest_after
+                    if self.scall is not None:
+                        call.id = self.scall.id
+                    out.append(Event("tool_call", call=call))
+                    self._call_done_in_think = True
+                    self._reset_scan()
+                    self.state, self.lead = "content", True
+                    continue
                 if self.stream_tools:
                     if i >= 0:
                         # scan only the call, closed: its </tool_call> tells a quoted close inside a value
@@ -1626,7 +1664,7 @@ class OutputParser(CodeTracker):
                 try:
                     call = parse_tool_call(body, self.schemas.get(name))
                 except ValueError:
-                    out.append(Event("reasoning" if self.think_open else "content", CALL_START + body + CALL_END))
+                    out.append(Event("content", CALL_START + body + CALL_END))
                     self._reset_scan()
                     self.state, self.lead = "content", True
                     continue
@@ -1637,9 +1675,48 @@ class OutputParser(CodeTracker):
                 self.state, self.lead = "content", True
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held (an unterminated call becomes content; an announced one is left
-        unfinished with no "tool_call")."""
+        """End of generation: flush what is held (an unterminated call becomes reasoning when think_open else content;
+        an announced streamed call outside thinking is left unfinished unless only </tool_call> is missing)."""
         out = self.feed("", final=True)
+        if self.state == "call" and self.think_open:
+            raw = self.buf
+            name = raw.strip()[len("<function="):].split(">", 1)[0] if raw.strip().startswith("<function=") else ""
+            if "</function>" in raw and name:
+                try:
+                    call = parse_tool_call(raw, self.schemas.get(name))
+                except ValueError:
+                    call = None
+                if call is not None:
+                    if self.stream_tools:
+                        out += self._scan(final=True)
+                        out += self._close_scan()
+                        if self.scall is not None:
+                            call.id = self.scall.id
+                    out.append(Event("tool_call", call=call))
+                    self._call_done_in_think = True
+                    self.buf = ""
+                    self._reset_scan()
+                    self.state, self.lead = "content", True
+                    return out
+            k_end = raw.find(CALL_END)
+            k_th = raw.find(THINK_END)
+            if k_end >= 0:
+                head, rest = CALL_START + raw[:k_end + len(CALL_END)], raw[k_end + len(CALL_END):]
+            elif k_th >= 0:
+                head, rest = CALL_START + raw[:k_th], raw[k_th:]
+            else:
+                head, rest = CALL_START + raw, ""
+            self._reset_scan()
+            if self._call_done_in_think:
+                self.state, self.lead = "content", bool(k_end >= 0)
+            else:
+                self.state, self.lead, self.think_open = "reasoning", False, False
+            self.buf = ""
+            out.append(self._reasoning(head))
+            if rest:
+                self.buf = rest
+                out += self.finish()
+            return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 try:
@@ -1651,12 +1728,15 @@ class OutputParser(CodeTracker):
             self.buf = ""
             self._reset_scan()
             return out
-        thinks = self.state == "reasoning" or (self.state == "content" and self.think_open)
+        thinks = self.in_thinking
         if thinks and self.buf == THINK_END:     # the output ends on a held tag: the thinking's end
-            self.buf, self.state, self.think_open = "", "content", False
+            self.buf, self.state, self.think_open, self._call_done_in_think = "", "content", False, False
         if self.buf:
-            kind = "reasoning" if thinks else "content"
-            text = self.buf if self.state != "call" else CALL_START + self.buf
-            out.append(Event(kind, text))
+            was_call = self.state == "call"
+            text = CALL_START + self.buf if was_call else self.buf
             self.buf = ""
+            if thinks:
+                out.append(self._reasoning(text))
+            else:
+                out.append(Event("content", text))
         return out

@@ -152,6 +152,135 @@ class ReplyThatEndsInItsCall(unittest.TestCase):
         self.assertEqual(len(engine.requests), 2)      # ended while thinking: the server closes it and goes on
         self.assertEqual(calls(evs), [])
 
+    def test_tool_free_request_keeps_call_markup_inside_thinking(self):
+        text = "example:\n" + CALL + "\n</think>\n\ndone"
+        for stream_tools in (False, True):
+            p = OutputParser(thinking=True, tools=None, stream_tools=stream_tools)
+            evs = p.feed(text) + p.finish()
+            self.assertEqual(calls(evs), [])
+            self.assertIn(CALL_START, joined(evs, "reasoning"))
+            self.assertEqual(joined(evs, "content"), "done")
+
+    def test_malformed_or_truncated_inline_call_emits_zero_orphan_tool_start_and_stays_reasoning(self):
+        bad_closed = f"plan\n{CALL_START}\n<function=bash>\n<parameter=command>\nls\n{CALL_END}\nmore\n</think>\n\nok"
+        for stream_tools in (False, True):
+            for width in WIDTHS:
+                p, evs = parse(bad_closed, width, stream_tools=stream_tools)
+                self.assertEqual([e.kind for e in evs if e.kind.startswith("tool")], [])
+                self.assertIn(CALL_START, joined(evs, "reasoning"))
+                self.assertEqual(joined(evs, "content"), "ok")
+        truncated = f"plan\n{CALL_START}\n<function=bash>\n<parameter=command>\nls"
+        for stream_tools in (False, True):
+            p, evs = parse(truncated, 3, stream_tools=stream_tools)
+            self.assertEqual([e.kind for e in evs if e.kind.startswith("tool")], [])
+            self.assertEqual(joined(evs, "content"), "")
+            self.assertIn(CALL_START, joined(evs, "reasoning"))
+
+    def test_post_call_thinking_loop_stops_cleanly_without_duplicating_call(self):
+        tok = ByteTokenizer()
+        loop_tail = "\n" + ("x" * 80)
+        engine = MockEngine(tok, "let me look\n" + CALL + loop_tail, max_context=4096)
+        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.answer_room = 0
+        svc.thinking_loop_tokens = 32
+        evs = [x for kind, x in svc.run(tok.encode("hi"), True, TOOLS, 400, {}, threading.Event()) if kind == "event"]
+        self.assertEqual([c.name for c in calls(evs)], ["bash"])
+        self.assertEqual(len(engine.requests), 1)
+
+    def test_soft_stop_grace_window_after_long_thinking_keeps_prefix_and_single_token_reason(self):
+        import contextlib, io
+        tok = ByteTokenizer()
+
+        class SoftWindowMockEngine(MockEngine):
+            def __init__(self, tok, pass1_text, pass2_text="final answer"):
+                super().__init__(tok, pass1_text, max_context=4096)
+                self._p1 = tok.encode(pass1_text)
+                self._p2 = tok.encode(pass2_text)
+
+            def generate(self, prompt_ids, max_new, sampling, cancel, stop_soon=None, session=None):
+                self.requests.append(list(prompt_ids))
+                seq = self._p1 if len(self.requests) == 1 else self._p2
+                soft_seen_at = None
+                for idx, tid in enumerate(seq[:max_new]):
+                    if cancel.is_set():
+                        return
+                    yield tid
+                    if stop_soon is not None and stop_soon.is_set():
+                        if soft_seen_at is None:
+                            soft_seen_at = idx
+                        elif idx >= soft_seen_at + 5:   # simulates 5-token active verification window drain
+                            return
+
+        long_prefix = "".join(f"step {i} ok; " for i in range(35))
+        pass1 = long_prefix + ("x" * 34) + "yz!.."
+        eng1 = SoftWindowMockEngine(tok, pass1, "clean wrapped answer")
+        svc1 = Service(eng1, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc1.answer_room = 0
+        svc1.thinking_loop_tokens = 32
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            evs1 = [x for kind, x in svc1.run(tok.encode("hi"), True, None, 900, {}, threading.Event()) if kind == "event"]
+        self.assertEqual(len(eng1.requests), 2)
+        self.assertIn("yz!", joined(evs1, "reasoning"))
+        self.assertEqual(joined(evs1, "content"), "clean wrapped answer")
+        self.assertIn("thinking repeated one token 34 times", buf.getvalue())
+
+        eng2 = SoftWindowMockEngine(tok, long_prefix + "\n" + CALL + "\n" + ("q" * 34) + "uv!..")
+        svc2 = Service(eng2, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc2.answer_room = 0
+        svc2.thinking_loop_tokens = 32
+        evs2 = [x for kind, x in svc2.run(tok.encode("hi"), True, TOOLS, 900, {}, threading.Event()) if kind == "event"]
+        self.assertEqual(len(eng2.requests), 1)
+        self.assertEqual([c.name for c in calls(evs2)], ["bash"])
+        self.assertIn("uv!", joined(evs2, "reasoning"))
+
+    def test_concurrent_entry_locks_distinct_slots(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, ["hello"])
+        eng.batch = 2
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        st1 = {"phase": "prefill", "model": "m"}
+        st2 = {"phase": "prefill", "model": "m"}
+        with svc.status_lock:
+            svc.live_reqs[id(st1)] = (st1, [])
+            s1 = svc._slot_of(st1)
+            svc.live_reqs[id(st2)] = (st2, [])
+            s2 = svc._slot_of(st2)
+        self.assertEqual(s1, 0)
+        self.assertEqual(s2, 1)
+        self.assertEqual(st1["slot"], 0)
+        self.assertEqual(st2["slot"], 1)
+
+    def test_slot_of_tracks_engine_physical_slot_across_telemetry_poll(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, ["hello"])
+        eng.batch = 2
+        claimed = {}
+        eng.slot_of_thread = lambda tid: claimed.get(tid)
+        eng.slot_view = lambda: [
+            {"owner": next((t for t, s in claimed.items() if s == b), None), "held": 0}
+            for b in range(2)
+        ]
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        st_a = {"busy": True, "started": 1.0, "thread": 101}
+        st_b = {"busy": True, "started": 2.0, "thread": 102}
+        with svc.status_lock:
+            svc.live_reqs[id(st_a)] = (st_a, [])
+            svc._slot_of(st_a)
+            svc.live_reqs[id(st_b)] = (st_b, [])
+            svc._slot_of(st_b)
+        claimed[101] = 1  # physical slot 1 (s2) claimed by A while B is still tokenizing
+        svc.slot_table()  # background telemetry poll
+        self.assertEqual(st_a["slot"], 1)
+        self.assertIsNone(st_b["slot"])
+        claimed[102] = 0  # B claims physical slot 0 (s1)
+        with svc.status_lock:
+            sa = svc._slot_of(st_a)
+            svc.live_reqs.pop(id(st_a))
+            sb = svc._slot_of(st_b)
+            svc.live_reqs.pop(id(st_b))
+        self.assertEqual((sa, sb), (1, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
