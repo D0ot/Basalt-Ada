@@ -344,7 +344,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         err = "mtp: second stream";
         return false;
     }
-    if (basalt::kernels::hc_fused_auto_enabled()) basalt::kernels::hc_fused_init();
+    if (basalt::kernels::hc_fused_auto_enabled() || basalt::kernels::hc_fused_ffn_requested()) basalt::kernels::hc_fused_init();
     if (cudaStreamCreateWithPriority(&cs3_, cudaStreamNonBlocking, prio) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_pf_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_pfj_, cudaEventDisableTiming) != cudaSuccess) {

@@ -6,8 +6,13 @@
 #include "basalt/platform/system.hpp"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#ifndef BASALT_VERSION
+#define BASALT_VERSION "unknown"
+#endif
 
 namespace basalt::program::cli {
 
@@ -33,6 +38,7 @@ int serve_subcommand(int argc, char** argv) {
             if (i + 1 >= argc) { basalt::log::error("basalt serve", "%s needs a value", a.c_str()); std::exit(2); }
             return argv[++i];
         };
+        if (a == "--version") { std::printf("basalt %s\n", BASALT_VERSION); return 0; }
         if (a == "--python") python = value();
         else if (a == "--model") { extra.insert(extra.end(), {a, absolute(value())}); have_model = true; }
         else if (a == "--config") extra.insert(extra.end(), {a, absolute(value())});

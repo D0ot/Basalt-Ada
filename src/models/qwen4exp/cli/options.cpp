@@ -6,6 +6,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
@@ -60,10 +61,10 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
 bool resolve_qsa_idx_fp8(const Options& o) {
     if (o.qsa_idx == "fp8") return true;
     if (o.qsa_idx == "fp32") return false;
-    if (const char* e = std::getenv("BASALT_QSA_IDX_FP8")) {
-        if (*e != '\0') return std::atoi(e) != 0;
-    }
-    return false;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_tristate("BASALT_QSA_IDX_FP8", basalt::platform::TriState::Auto);
+    });
+    return latch.get() == basalt::platform::TriState::On;
 }
 
 std::optional<int> prepare_input_options(Options& o) {

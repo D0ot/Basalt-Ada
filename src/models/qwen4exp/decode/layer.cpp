@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -165,10 +166,13 @@ void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 void qsa_set_kv_nvfp4(bool enabled) { g_kv_nvfp4 = enabled; }
 bool qsa_kv_nvfp4() { return g_kv_nvfp4; }
 bool qsa_nvfp4_rot_enabled() {
-    if (const char* e = std::getenv("BASALT_NVFP4_ROT")) {
-        if (*e != '\0') return std::atoi(e) != 0;
-    }
-    return exp_flag("nvfp4_rot", 0) != 0;
+    if (exp_flag("nvfp4_rot", -1.0) >= 0.0) return exp_flag("nvfp4_rot", 0.0) != 0.0;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_tristate("BASALT_NVFP4_ROT", basalt::platform::TriState::Auto);
+    });
+    const auto v = latch.get();
+    if (v != basalt::platform::TriState::Auto) return v == basalt::platform::TriState::On;
+    return false;
 }
 void qsa_set_idx_fp8(bool enabled) { g_idx_fp8 = enabled; }
 bool qsa_idx_fp8() { return g_idx_fp8; }

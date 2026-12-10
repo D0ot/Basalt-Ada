@@ -125,6 +125,8 @@ bool hc_fused_supported();
 /// (`sm_90+` TMA or `>= 96` SMs so down+up items overlap; `< 96`-SM `sm_89` GPUs such as 46-SM RTX 4070
 /// win with high-occupancy `hc8_gr` inline-q8). `BASALT_HC_FUSED=0|1` overrides at runtime.
 bool hc_fused_auto_enabled();
+/// Whether `BASALT_HC_FFN=1` explicitly requests Half-1 FFN `hc_fused_read` even when Half-0 stays on `hc8_gr`.
+bool hc_fused_ffn_requested();
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);
 /// The bench only: per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up

@@ -10,10 +10,10 @@
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
+#include "basalt/platform/env.hpp"
 
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 
 #ifdef __CUDACC__
@@ -92,13 +92,10 @@ inline float host_e2m1_to_f32(uint8_t c) {
 /// Lifts unnormed small `|V| in [0.0059, 0.09375)` out of E4M3 subnormals into full 3-bit mantissa precision while
 /// keeping `|V| <= 168.0` unclipped, and decodes in 0 extra instructions via FP16 multiplier `0x6400` (2^10) vs K's `0x7400` (2^14).
 inline bool kv_nvfp4_v_bias_enabled() {
-    static const bool on = [] {
-        if (const char* e = std::getenv("BASALT_NVFP4_VBIAS")) {
-            if (*e != '\0') return std::atoi(e) != 0;
-        }
-        return true;
-    }();
-    return on;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_NVFP4_VBIAS", true);
+    });
+    return latch.get();
 }
 inline constexpr uint16_t kNvfp4DecodeMulK = 0x7400u;       // 16384.0 in IEEE FP16 (unbiased 1x)
 inline constexpr uint16_t kNvfp4DecodeMulVBias = 0x6400u;   //  1024.0 in IEEE FP16 (1/16x V-bias)

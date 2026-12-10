@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/platform/env.hpp"
+
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -84,22 +86,20 @@ double card_bandwidth(int dev);
 // BASALT_HC8_ATTN_Q8 (default 1): fuse inline block_q8_1 activation quantization into hc8_up on Half-0 (GDN/QSA) and
 // output_hc reads where mixed is immediately quantized to v_.xq_; set BASALT_HC8_ATTN_Q8=0 for zero-rebuild A/B checks.
 inline bool hc8_inline_q8_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_HC8_ATTN_Q8");
-        return e == nullptr || std::atoi(e) != 0;
-    }();
-    return on;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_HC8_ATTN_Q8", true);
+    });
+    return latch.get();
 }
 
 // BASALT_HC8_FFN_Q8 (default 1): fuse inline IEEE block_q8_1 quantization into hc8_up on Half-1 (MoE FFN, writing
 // v_.nat_xq_) and unlock 40-layer dec_moe_glue on NE=256 (eliminating 2 dm_route_kernel launches + 2 inter-stream
 // event waits per layer); set BASALT_HC8_FFN_Q8=0 for zero-rebuild A/B ablation against the v11 route+grouped path.
 inline bool hc8_ffn_q8_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_HC8_FFN_Q8");
-        return e == nullptr || std::atoi(e) != 0;
-    }();
-    return on;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_HC8_FFN_Q8", true);
+    });
+    return latch.get();
 }
 
 }  // namespace basalt::core::verify_detail

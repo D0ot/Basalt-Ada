@@ -9,6 +9,7 @@
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
@@ -406,8 +407,10 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
         if (mmproj_->hp().proj != g.n_embd) {
             return fail("qwen35moe: vision projector width differs from n_embd");
         }
-        const char* vcpu = std::getenv("BASALT_VISION_CPU");
-        vision_cpu_ = vcpu && vcpu[0] == '1';
+        static basalt::platform::EnvLatch vis_cpu_latch([] {
+            return basalt::platform::env_bool("BASALT_VISION_CPU", false);
+        });
+        vision_cpu_ = vis_cpu_latch.get();
         if (vision_cpu_) {
             cpu_enc_ = std::make_unique<vision::CpuEncoder>();
             if (!cpu_enc_->init(*mmproj_, 0, /*round_bf16=*/true, /*f16_quirks=*/false, err)) {

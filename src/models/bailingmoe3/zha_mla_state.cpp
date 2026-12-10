@@ -4,6 +4,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
+#include <climits>
 
 #include <cuda_runtime.h>
 
@@ -16,17 +18,27 @@
 namespace basalt::models::bailingmoe3 {
 namespace {
 
-const char* env_str(const char* name) {
-    const char* v = std::getenv(name);
-    return (v && *v) ? v : nullptr;
-}
+struct Bm3ZhaEnvSnap {
+    std::optional<std::string> path;
+    int recent = 1024;
+    float budget = 0.16f;
+    int max_sel = 256;
+    float stick = 1.0f;
+    int pool = 384;
+};
 
-double env_num(const char* name, double def) {
-    const char* v = env_str(name);
-    if (!v) return def;
-    char* end = nullptr;
-    const double x = std::strtod(v, &end);
-    return (end && end != v) ? x : def;
+Bm3ZhaEnvSnap bm3_zha_env() {
+    static basalt::platform::EnvLatch latch([] {
+        Bm3ZhaEnvSnap s;
+        s.path = basalt::platform::get_env_trimmed("BASALT_BM3_ZHA");
+        s.recent = basalt::platform::env_int("BASALT_BM3_ZHA_RECENT", 1024, INT_MIN, INT_MAX);
+        s.budget = (float) basalt::platform::env_f64("BASALT_BM3_ZHA_BUDGET", 0.16, -1e9, 1e9);
+        s.max_sel = basalt::platform::env_int("BASALT_BM3_ZHA_MAX", 256, INT_MIN, INT_MAX);
+        s.stick = (float) basalt::platform::env_f64("BASALT_BM3_ZHA_STICK", 1.0, -1e9, 1e9);
+        s.pool = basalt::platform::env_int("BASALT_BM3_ZHA_POOL", 384, INT_MIN, INT_MAX);
+        return s;
+    });
+    return latch.get();
 }
 
 int max_chunks_of(int64_t max_context, int C) {
@@ -48,9 +60,9 @@ constexpr size_t kDecSplitScratchBytes = (kDecMlCount + kDecOpCount + kDecCounte
 
 bool ZhaMlaConfig::load_from_env(const Geometry& g, std::string& err) {
     *this = ZhaMlaConfig{};
-    const char* p = env_str("BASALT_BM3_ZHA");
-    if (!p) return true;
-    path = p;
+    const Bm3ZhaEnvSnap& e = bm3_zha_env();
+    if (!e.path) return true;
+    path = *e.path;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
         err = "bailingmoe3 ZHA: cannot open " + path;
@@ -86,11 +98,11 @@ bool ZhaMlaConfig::load_from_env(const Geometry& g, std::string& err) {
     }
     std::fclose(f);
 
-    params.recent = (int) env_num("BASALT_BM3_ZHA_RECENT", 1024);
-    params.budget = (float) env_num("BASALT_BM3_ZHA_BUDGET", 0.16);
-    params.max_sel = (int) env_num("BASALT_BM3_ZHA_MAX", 256);
-    params.stick = (float) env_num("BASALT_BM3_ZHA_STICK", 1.0);
-    pool_chunks = (int) env_num("BASALT_BM3_ZHA_POOL", 384);
+    params.recent = e.recent;
+    params.budget = e.budget;
+    params.max_sel = e.max_sel;
+    params.stick = e.stick;
+    pool_chunks = e.pool;
     if (!(params.budget > 0.f && params.budget <= 1.f && params.max_sel >= 1 &&
           pool_chunks >= 1 + params.max_sel && pool_chunks <= 1024 && params.recent >= 64)) {
         err = "bailingmoe3 ZHA: invalid BASALT_BM3_ZHA_* parameters (pool must be in [1+max_sel, 1024])";

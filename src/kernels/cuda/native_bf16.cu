@@ -2,6 +2,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/platform/env.hpp"
 
 #include <cuda_runtime.h>
 #include <cstdlib>
@@ -286,13 +287,10 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
 }
 
 bool bf16_mma_enabled() {
-    static const bool on = [] {
-        if (const char* e = std::getenv("BASALT_BF16_MMA")) {
-            if (*e != '\0') return std::atoi(e) != 0;
-        }
-        return false;   // opt-in via BASALT_BF16_MMA=1 to preserve bitwise IEEE FP32 MMVF contract by default
-    }();
-    return on;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_BF16_MMA", false);
+    });
+    return latch.get();   // opt-in via BASALT_BF16_MMA=1 to preserve bitwise IEEE FP32 MMVF contract by default
 }
 
 namespace {

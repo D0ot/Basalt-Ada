@@ -41,6 +41,7 @@
 #include <cstring>
 #include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -98,12 +99,11 @@ void set_shared_expert_dtc_override(int mode) noexcept {
 bool shared_expert_dtc_enabled() noexcept {
     const int ovr = g_sh_dtc_override.load(std::memory_order_relaxed);
     if (ovr >= 0) return ovr != 0;
-    static const int mode = []() {
-        if (const char* e = std::getenv("BASALT_SH_DTC"); e != nullptr && *e != '\0')
-            return std::atoi(e) != 0 ? 1 : 0;
-        return -1;
-    }();
-    if (mode >= 0) return mode != 0;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_tristate("BASALT_SH_DTC", basalt::platform::TriState::Auto);
+    });
+    const auto mode = latch.get();
+    if (mode != basalt::platform::TriState::Auto) return mode == basalt::platform::TriState::On;
 #if BASALT_CUDA_CC >= 90
     return dense_tc_mask() != 0;
 #else
@@ -114,12 +114,10 @@ bool shared_expert_dtc_enabled() noexcept {
 }
 
 bool shared_expert_defer_gate_enabled() noexcept {
-    static const bool on = []() {
-        if (const char* e = std::getenv("BASALT_SH_DEFER_GATE"); e != nullptr && *e != '\0')
-            return std::atoi(e) != 0;
-        return true;
-    }();
-    return on;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_SH_DEFER_GATE", true);
+    });
+    return latch.get();
 }
 
 namespace {

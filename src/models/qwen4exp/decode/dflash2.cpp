@@ -8,7 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/log.hpp"
-#include "basalt/platform/process.hpp"
+#include "basalt/platform/env.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -22,20 +22,29 @@ uint64_t q8_bytes(int64_t rows, int64_t cols) {
 }
 
 int env_shift() {
-    const auto s = basalt::platform::get_env("BASALT_DFLASH2_SHIFT");
-    if (!s || s->empty()) return 1;
-    return std::atoi(s->c_str());
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_int("BASALT_DFLASH2_SHIFT", 1, -64, 64);
+    });
+    return latch.get();
 }
 
 bool env_graphs_on() {
-    const auto s = basalt::platform::get_env("BASALT_DFLASH2_GRAPH");
-    if (!s || s->empty()) return true;
-    return std::atoi(s->c_str()) != 0;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_DFLASH2_GRAPH", true);
+    });
+    return latch.get();
 }
 
 bool env_head_whole() {
-    const auto s = basalt::platform::get_env("BASALT_DFLASH2_HEAD");
-    return s.has_value() && *s == "whole";
+    enum class HeadSel { Listed = 0, Whole = 1 };
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_enum<HeadSel>("BASALT_DFLASH2_HEAD", HeadSel::Listed, {
+            {"listed", HeadSel::Listed}, {"target", HeadSel::Listed},
+            {"0", HeadSel::Listed}, {"false", HeadSel::Listed},
+            {"whole", HeadSel::Whole}, {"1", HeadSel::Whole}, {"true", HeadSel::Whole},
+        }) == HeadSel::Whole;
+    });
+    return latch.get();
 }
 
 bool cells_apart(int64_t cpos, int n, int64_t bpos, int b, int64_t cap) {

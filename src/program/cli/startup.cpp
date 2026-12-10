@@ -6,6 +6,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -15,6 +16,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#ifndef BASALT_VERSION
+#define BASALT_VERSION "unknown"
+#endif
 
 namespace basalt::program::cli {
 
@@ -26,7 +31,7 @@ std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*&
     std::string path;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--help" || a == "-h") return std::nullopt;
+        if (a == "--help" || a == "-h" || a == "--version") return std::nullopt;
         if (a == "--model" && i + 1 < argc) path = argv[i + 1];
     }
     if (path.empty()) return std::nullopt;
@@ -93,6 +98,10 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc >= 2 && std::strcmp(argv[1], "--version") == 0) {
+        std::printf("basalt %s\n", BASALT_VERSION);
+        return 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
@@ -118,6 +127,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         o.quality_window = adapter->quality_window();
     }
     if (const auto code = parse_options(argc, argv, o, adapter)) return *code;
+    if (!o.gpu_plan) basalt::platform::log_active_engine_env();
     if (adapter != nullptr) {
         if (o.gpu_plan) o.plan_spec = adapter->planned_spec(o);
         pack_tokens(*adapter, o);

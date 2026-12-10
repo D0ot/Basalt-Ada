@@ -39,6 +39,10 @@
 #include "basalt/vision/preprocess.hpp"
 #include "basalt/vision/video.hpp"
 
+#ifndef BASALT_VERSION
+#define BASALT_VERSION "unknown"
+#endif
+
 namespace {
 
 using namespace basalt::vision;
@@ -76,6 +80,10 @@ int main(int argc, char** argv) {
         };
         if (a == "--help" || a == "-h") {
             std::printf("%s", kUsage);
+            return 0;
+        }
+        if (a == "--version") {
+            std::printf("basalt-vision %s\n", BASALT_VERSION);
             return 0;
         }
         if (a == "--model") model = next();

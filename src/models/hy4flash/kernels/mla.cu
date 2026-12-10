@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include "basalt/platform/env.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
@@ -659,7 +660,10 @@ template <> struct RowOf<uint8_t> { using T = RowFp8; };
 
 // 16-head groups a block of the tensor-core kernel takes: 2 when the heads come in 32s
 int mma_groups(int heads) {
-    static const int force = [] { const char* e = std::getenv("HY4_MMA_GROUPS"); return e ? std::atoi(e) : 0; }();   // DIAG
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_int_or("BASALT_HY4_MMA_GROUPS", "HY4_MMA_GROUPS", 0, 0, 2);
+    });
+    const int force = latch.get();   // DIAG
     if (force == 1 || force == 2) return heads % (16 * force) == 0 ? force : 1;
     return heads % 32 == 0 ? 2 : 1;
 }

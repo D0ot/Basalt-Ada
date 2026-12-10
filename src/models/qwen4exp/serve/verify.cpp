@@ -4,6 +4,7 @@
 #include "qfn_state.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/platform/env.hpp"
 
 #include <cstdlib>
 #include <string_view>
@@ -289,11 +290,10 @@ int QfnRuntime::capture_windows() {
     kv_keep_routed = false;
     // BASALT_ASYNC_LOAN_RETURN (default 1): stream lent prompt-workspace slots back asynchronously during
     // early decode windows; set to 0/false/off/no to force synchronous refill before decode begins.
-    bool async_loan_env = true;
-    if (const char* e = std::getenv("BASALT_ASYNC_LOAN_RETURN"); e != nullptr && *e != '\0') {
-        const std::string_view v(e);
-        async_loan_env = !(v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" || v == "no" || v == "NO");
-    }
+    static basalt::platform::EnvLatch async_loan_latch([] {
+        return basalt::platform::env_bool("BASALT_ASYNC_LOAN_RETURN", true);
+    });
+    const bool async_loan_env = async_loan_latch.get();
     loan_return_ready_ = o.serve && !o.diag_batch_check && async_loan_env;
     if (o.serve && !o.diag_batch_check && !async_loan_env) {
         basalt::log::info("basalt batch", "async loan return: disabled via BASALT_ASYNC_LOAN_RETURN (using sync refill)");

@@ -510,22 +510,6 @@ void install_crash_handler() {
 #endif
 }
 
-std::optional<std::string> get_env(const char* name) {
-    if (name == nullptr || *name == '\0') return std::nullopt;
-#if defined(_WIN32)
-    char* s = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&s, &len, name) != 0 || s == nullptr) return std::nullopt;
-    std::string val(s);
-    std::free(s);
-    return val;
-#else
-    const char* s = std::getenv(name);
-    if (s == nullptr) return std::nullopt;
-    return std::string(s);
-#endif
-}
-
 void set_env(const std::string& name, const std::string& value) {
 #if defined(_WIN32)
     _putenv((name + "=" + value).c_str());

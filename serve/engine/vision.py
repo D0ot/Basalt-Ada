@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from serve.engine import lifeline
+from serve.engine.env import env_bool
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.process import frame_pipes
 from serve.util.console import tagged
@@ -643,10 +644,14 @@ def engine_args(cfg: dict) -> list[str]:
 def child_env(cfg: dict) -> dict:
     """The engine environment: only the --gpu cards are visible."""
     env = dict(os.environ)
+    env.pop("_BASALT_INTERNAL_VISION_CPU", None)
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
-    if (cfg.get("vision") or {}).get("in_engine") and cfg["vision"].get("mode") == "cpu":
+    user_set_vis_cpu = bool((env.get("BASALT_VISION_CPU") or "").strip())
+    if (cfg.get("vision") or {}).get("in_engine") and (cfg["vision"].get("mode") == "cpu" or env_bool("BASALT_VISION_CPU", False, env)):
+        if not user_set_vis_cpu:
+            env["_BASALT_INTERNAL_VISION_CPU"] = "1"
         env["BASALT_VISION_CPU"] = "1"
     return env
 

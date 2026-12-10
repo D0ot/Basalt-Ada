@@ -23,6 +23,9 @@
 #include "basalt/program/probe_report.hpp"
 #include "basalt/log.hpp"
 
+#ifndef BASALT_VERSION
+#define BASALT_VERSION "unknown"
+#endif
 #ifndef BASALT_BENCH_ENGINE
 #define BASALT_BENCH_ENGINE ""
 #endif
@@ -88,6 +91,9 @@ bool parse_args(int argc, char** argv, ProbeOptions& o, std::string& err) {
             for (++i; i < argc; ++i) o.passthrough.push_back(argv[i]);
         } else if (a == "--help" || a == "-h") {
             usage();
+            std::exit(0);
+        } else if (a == "--version") {
+            std::printf("basalt-probe %s\n", BASALT_VERSION);
             std::exit(0);
         } else if (a == "--model") o.model = next("--model");
         else if (a == "--engine") o.engine = next("--engine");

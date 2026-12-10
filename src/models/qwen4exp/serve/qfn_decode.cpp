@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_decode.cpp - Flash-Next's side of the window loop: verify windows, drafts, adaptive rounds.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "basalt/platform/env.hpp"
 #include "../../../program/serve/decode_loop.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -23,11 +24,10 @@ FILE* tk_log_file() {
 // regimes (full_ema < 0.15, T <= 3, a <= 1, and low 3rd-draft confidence), keeping 100% lossless target verification;
 // set BASALT_DF2_DYN_HEAD=0 to force full 7-column head scoring on every round for A/B ablation.
 bool df2_dyn_head_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_DF2_DYN_HEAD");
-        return e == nullptr || std::atoi(e) != 0;
-    }();
-    return on;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_DF2_DYN_HEAD", true);
+    });
+    return latch.get();
 }
 }  // namespace
 

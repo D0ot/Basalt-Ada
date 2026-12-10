@@ -32,7 +32,11 @@ void test_qsa_prefill_select_plan() {
     check(parse_qsa_prefill_fp32_threshold(nullptr, false) == kAutoFp32Blocks, "default auto threshold is 4096 blocks (256K)");
     check(parse_qsa_prefill_fp32_threshold("auto", false) == kAutoFp32Blocks, "explicit auto threshold is 4096 blocks");
     check(parse_qsa_prefill_fp32_threshold("1", false) == 0, "BASALT_QSA_PREFILL_FP32=1 forces 3xTF32 at all depths");
+    check(parse_qsa_prefill_fp32_threshold("FP32", false) == 0, "BASALT_QSA_PREFILL_FP32=FP32 (uppercase) forces 3xTF32");
+    check(parse_qsa_prefill_fp32_threshold(" ON ", false) == 0, "BASALT_QSA_PREFILL_FP32=' ON ' forces 3xTF32");
     check(parse_qsa_prefill_fp32_threshold("0", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=0 keeps BF16 at all depths");
+    check(parse_qsa_prefill_fp32_threshold("OFF", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=OFF (uppercase) keeps BF16");
+    check(parse_qsa_prefill_fp32_threshold(" BF16 ", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=' BF16 ' keeps BF16");
     check(parse_qsa_prefill_fp32_threshold("2048", false) == 2048, "custom block threshold parsed");
     check(parse_qsa_prefill_fp32_threshold("0", true) == 0, "--exp qsa_select_3x=1 overrides env");
 

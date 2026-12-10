@@ -11,7 +11,6 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -89,8 +88,7 @@ void install_crash_handler();
 
 /// Sets an environment variable of this process, which a child started from it inherits. The two platforms spell the
 /// call differently; neither keeps a value that is already there, so a caller that means "only when unset" asks
-/// `getenv` first.
-std::optional<std::string> get_env(const char* name);
+/// `basalt::platform::get_env_trimmed` first.
 void set_env(const std::string& name, const std::string& value);
 
 /// Runs `argv` (argv[0] is the program, found on PATH as execvp finds it) to completion in a child process and

@@ -24,19 +24,40 @@ inline constexpr int64_t kAutoFp32Blocks = 4096;
 
 inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_select_3x = false) noexcept {
     if (exp_select_3x) return 0;
-    if (env_val == nullptr || *env_val == '\0' || std::strcmp(env_val, "auto") == 0) return kAutoFp32Blocks;
-    if (std::strcmp(env_val, "1") == 0 || std::strcmp(env_val, "on") == 0 ||
-        std::strcmp(env_val, "true") == 0 || std::strcmp(env_val, "fp32") == 0 ||
-        std::strcmp(env_val, "tf32x3") == 0) {
-        return 0;
+    if (env_val == nullptr) return kAutoFp32Blocks;
+    const char* b = env_val;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') ++b;
+    const char* e = b + std::strlen(b);
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    const size_t n = static_cast<size_t>(e - b);
+    if (n == 0) return kAutoFp32Blocks;
+    char lo[16]{};
+    if (n < sizeof(lo)) {
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned char c = static_cast<unsigned char>(b[i]);
+            lo[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+        }
+        if (std::strcmp(lo, "auto") == 0 || std::strcmp(lo, "default") == 0) return kAutoFp32Blocks;
+        if (std::strcmp(lo, "1") == 0 || std::strcmp(lo, "on") == 0 || std::strcmp(lo, "true") == 0 ||
+            std::strcmp(lo, "yes") == 0 || std::strcmp(lo, "y") == 0 || std::strcmp(lo, "t") == 0 ||
+            std::strcmp(lo, "fp32") == 0 || std::strcmp(lo, "tf32x3") == 0) {
+            return 0;
+        }
+        if (std::strcmp(lo, "0") == 0 || std::strcmp(lo, "off") == 0 || std::strcmp(lo, "false") == 0 ||
+            std::strcmp(lo, "no") == 0 || std::strcmp(lo, "n") == 0 || std::strcmp(lo, "f") == 0 ||
+            std::strcmp(lo, "bf16") == 0) {
+            return INT64_MAX;
+        }
     }
-    if (std::strcmp(env_val, "0") == 0 || std::strcmp(env_val, "off") == 0 ||
-        std::strcmp(env_val, "false") == 0 || std::strcmp(env_val, "bf16") == 0) {
-        return INT64_MAX;
+    if (b[0] == '+' || b[0] == '-') {
+        if (b[0] == '-') return kAutoFp32Blocks;
     }
+    char num_buf[32]{};
+    if (n >= sizeof(num_buf)) return kAutoFp32Blocks;
+    std::memcpy(num_buf, b, n);
     char* end = nullptr;
-    const long long blocks = std::strtoll(env_val, &end, 10);
-    if (end != env_val && *end == '\0' && blocks > 0) return (int64_t) blocks;
+    const long long blocks = std::strtoll(num_buf, &end, 10);
+    if (end == num_buf + n && blocks > 0) return static_cast<int64_t>(blocks);
     return kAutoFp32Blocks;
 }
 

@@ -27,6 +27,7 @@
 #include <cstring>
 #include <type_traits>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -3413,14 +3414,8 @@ bool down_sub8(const NativeExpertLayout& L) {
 }
 
 inline unsigned sub8_max_gy512(unsigned gx, unsigned req_gy) noexcept {
-    static const int cfg = []() -> int {
-        if (const char* e = std::getenv("BASALT_SUB8_GY"); e != nullptr && *e != '\0') {
-            if (std::strcmp(e, "auto") == 0) return -1;
-            const int x = std::atoi(e);
-            return x > 0 ? x : 0;
-        }
-        return -1;
-    }();
+    static basalt::platform::EnvLatch latch([] { return basalt::platform::env_sub8_gy(); });
+    const int cfg = latch.get();
     if (cfg >= 0) return (unsigned) cfg;
     (void) req_gy;
     static std::atomic<int> dev_sms[64] = {};

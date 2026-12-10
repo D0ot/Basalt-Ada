@@ -4,6 +4,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
+#include <climits>
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -17,18 +19,23 @@
 namespace basalt::models::inkling2 {
 namespace {
 
-const char* env_or(const char* a, const char* b) {
-    if (const char* v = std::getenv(a); v && *v) return v;
-    if (const char* v = std::getenv(b); v && *v) return v;
-    return nullptr;
-}
+struct InkZhaEnvSnap {
+    std::optional<std::string> path;
+    float budget = 0.16f;
+    int max_sel = 512;
+    int pool = 600;
+};
 
-double env_num_or(const char* a, const char* b, double def) {
-    const char* v = env_or(a, b);
-    if (!v) return def;
-    char* end = nullptr;
-    const double x = std::strtod(v, &end);
-    return end && end != v ? x : def;
+InkZhaEnvSnap ink_zha_env() {
+    static basalt::platform::EnvLatch latch([] {
+        InkZhaEnvSnap s;
+        s.path = basalt::platform::get_env_trimmed_or("BASALT_INK_ZHA", "STRATA_INK_ZHA");
+        s.budget = (float) basalt::platform::env_f64_or("BASALT_INK_ZHA_BUDGET", "STRATA_INK_ZHA_BUDGET", 0.16, -1e9, 1e9);
+        s.max_sel = basalt::platform::env_int_or("BASALT_INK_ZHA_MAX", "STRATA_INK_ZHA_MAX", 512, INT_MIN, INT_MAX);
+        s.pool = basalt::platform::env_int_or("BASALT_INK_ZHA_POOL", "STRATA_INK_ZHA_POOL", 600, INT_MIN, INT_MAX);
+        return s;
+    });
+    return latch.get();
 }
 
 size_t leaf_code_bytes() { return (size_t) kKvHeads * kHeadDim / 2; }
@@ -60,9 +67,9 @@ size_t work_s_floats(int sub_rows, int max_chunks) {
 
 bool ZhaConfig::load_from_env(const Geometry& g, std::string& err) {
     *this = ZhaConfig{};
-    const char* p = env_or("BASALT_INK_ZHA", "STRATA_INK_ZHA");
-    if (!p) return true;
-    path = p;
+    const InkZhaEnvSnap& e = ink_zha_env();
+    if (!e.path) return true;
+    path = *e.path;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
         err = "ZHA: cannot open " + path;
@@ -96,9 +103,9 @@ bool ZhaConfig::load_from_env(const Geometry& g, std::string& err) {
     }
     std::fclose(f);
     params.recent = kExtent;
-    params.budget = (float) env_num_or("BASALT_INK_ZHA_BUDGET", "STRATA_INK_ZHA_BUDGET", 0.16);
-    params.max_sel = (int) env_num_or("BASALT_INK_ZHA_MAX", "STRATA_INK_ZHA_MAX", 512);
-    pool_chunks = (int) env_num_or("BASALT_INK_ZHA_POOL", "STRATA_INK_ZHA_POOL", 600);
+    params.budget = e.budget;
+    params.max_sel = e.max_sel;
+    pool_chunks = e.pool;
     if (!(params.budget > 0.f && params.budget <= 1.f && params.max_sel >= 1 && pool_chunks >= 0)) {
         err = "ZHA: invalid BASALT_INK_ZHA_BUDGET / _MAX / _POOL";
         return false;

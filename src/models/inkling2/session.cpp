@@ -16,6 +16,7 @@
 // RAM (consumer cards have no peer access). The whole window, both cards' launches and the crossings, is one graph.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/kv_pool.hpp"
@@ -70,11 +71,10 @@ bool guess_prefetch_fits(int device) {
 }
 
 bool zha_graphs_enabled() {
-    static const bool on = []() {
-        const char* v = std::getenv("BASALT_ZHA_GRAPHS");
-        return !v || std::string(v) != "0";
-    }();
-    return on;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_ZHA_GRAPHS", true);
+    });
+    return latch.get();
 }
 
 constexpr int kWindowRows = kDecodeRows; // rows of one conversation's window (also its ring margin and logits buffer)

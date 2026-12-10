@@ -38,5 +38,13 @@ for path in "${!allowed[@]}"; do
   fi
 done
 
+bad_inc=$(git grep -nE '^[[:space:]]*#[[:space:]]*include[[:space:]]+[<"][^>"]*\\' -- src include tools tests \
+            ':!*.py' ':!tools/check_platform_boundary.sh' || true)
+if [[ -n "${bad_inc}" ]]; then
+  echo "platform boundary: backslash inside #include path (use forward slashes and clean quotes):" >&2
+  echo "${bad_inc}" >&2
+  status=1
+fi
+
 (( status == 0 )) && echo "platform boundary: ok"
 exit "${status}"

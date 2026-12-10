@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
 #include <cstring>
@@ -92,8 +93,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // the 3xTF32 scores and ids of the same queries (the counts are logged at the prompt's end).
     namespace tp = basalt::kernels::two_pass;
     static const bool exp_3x = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
-    static const int64_t fp32_thr_blocks = parse_qsa_prefill_fp32_threshold(
-        std::getenv("BASALT_QSA_PREFILL_FP32"), exp_3x);
+    static basalt::platform::EnvLatch fp32_thr_latch([] {
+        if (exp_3x) return int64_t{0};
+        return basalt::platform::env_qsa_prefill_fp32(kAutoFp32Blocks);
+    });
+    const int64_t fp32_thr_blocks = fp32_thr_latch.get();
     static const bool tp_check = !exp_3x && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
     const uint64_t tp_bytes = m.attn_bytes;
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +

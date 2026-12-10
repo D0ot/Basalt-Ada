@@ -14,8 +14,8 @@
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
-#include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 
 using ushort = unsigned short;
 
@@ -832,13 +832,10 @@ void launch_qsa_dec_attn_seg_g(int kv_mode, AttnArgs& a, const QsaShapes& s, int
 }  // namespace
 
 bool qsa_dec_tc_enabled() {
-    static const bool on = [] {
-        if (const char* e = std::getenv("BASALT_QSA_DEC_TC")) {
-            if (*e != '\0') return std::atoi(e) != 0;
-        }
-        return false;   // opt-in via BASALT_QSA_DEC_TC=1 to preserve bitwise FP32 decode/verify contract by default
-    }();
-    return on;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_QSA_DEC_TC", false);
+    });
+    return latch.get();   // opt-in via BASALT_QSA_DEC_TC=1 to preserve bitwise FP32 decode/verify contract by default
 }
 
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {

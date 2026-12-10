@@ -5,6 +5,7 @@
 // The kernels use mma.sync and cp.async: NVIDIA only (compute capability 7.5 and up; the load refuses the index
 // elsewhere).  A HIP build gets entry points that say so.
 #include "basalt/models/inkling2/zha.hpp"
+#include "basalt/platform/env.hpp"
 
 #include <stdexcept>
 
@@ -2637,14 +2638,14 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
         zha_join_kernel<<<dim3(rows, n_head), 32, 0, cs(stream)>>>(wk.S, segs_all, n_head, 0, sinks, out);
         return;
     }
-    static const bool prefill_cache = []() {
-        const char* v = std::getenv("BASALT_ZHA_PREFILL_CACHE");
-        return !v || std::string(v) != "0";
-    }();
-    static const bool prefill_overlap = []() {
-        const char* v = std::getenv("BASALT_ZHA_PREFILL_OVERLAP");
-        return !v || std::string(v) != "0";
-    }();
+    static basalt::platform::EnvLatch cache_latch([] {
+        return basalt::platform::env_bool("BASALT_ZHA_PREFILL_CACHE", true);
+    });
+    static basalt::platform::EnvLatch overlap_latch([] {
+        return basalt::platform::env_bool("BASALT_ZHA_PREFILL_OVERLAP", true);
+    });
+    const bool prefill_cache = cache_latch.get();
+    const bool prefill_overlap = overlap_latch.get();
     const bool use_prefill_cache = prefill_cache && !few && cache && cache->P > 0 && built > 0;
     if (use_prefill_cache) ++cache->now;
     if (!few && stream) cublasSetStream(h, cs(stream));

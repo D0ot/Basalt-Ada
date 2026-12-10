@@ -6,8 +6,17 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(_basalt_cuda_arch_default ON)
 endif()
 project(basalt VERSION 0.5.7 LANGUAGES C CXX CUDA)
+set(BASALT_VERSION "${PROJECT_VERSION}" CACHE STRING
+    "Version string reported by --version and protocol INFO lines")
+if(BASALT_VERSION STREQUAL "")
+  set(BASALT_VERSION "${PROJECT_VERSION}")
+endif()
+if(BASALT_VERSION MATCHES "[ \t\r\n\"]")
+  message(FATAL_ERROR "BASALT_VERSION ('${BASALT_VERSION}') must not contain whitespace or quotes")
+endif()
 include(cmake/target_arch.cmake)
-add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
+add_compile_definitions(BASALT_VERSION="${BASALT_VERSION}")
+message(STATUS "basalt: version ${BASALT_VERSION}")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -246,7 +255,7 @@ if(BASALT_MODEL_HY4FLASH)
 add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/models/hy4flash/kernels/ops.cu
   src/models/hy4flash/kernels/indexer.cu)
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(hy4flash_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(hy4flash_kernels PUBLIC platform ${_gpu_runtime_target})
 add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
   src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
   src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
@@ -335,7 +344,7 @@ add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)
 set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(inkling2_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(inkling2_experts PUBLIC ${_gpu_runtime_target})
-target_link_libraries(inkling2_kernels PUBLIC inkling2_experts ${_gpu_runtime_target} ${_gpu_blas_target})
+target_link_libraries(inkling2_kernels PUBLIC platform inkling2_experts ${_gpu_runtime_target} ${_gpu_blas_target})
 add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/inkling2/pretok_inkling2.cpp
   src/models/inkling2/pack.cpp src/models/inkling2/model.cpp src/models/inkling2/session.cpp src/models/inkling2/walk.cpp
   src/models/inkling2/prompt.cpp src/models/inkling2/vision.cpp src/models/inkling2/vision_encoder.cpp
@@ -1671,7 +1680,7 @@ endif()
 
 # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
 # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
-foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test)
+foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test env_test)
   add_executable(platform_${_t} tests/platform/${_t}.cpp)
   target_link_libraries(platform_${_t} PRIVATE platform Threads::Threads)
   target_include_directories(platform_${_t} PRIVATE include)
@@ -1708,7 +1717,7 @@ basalt_embed_manifest(tier_policy_test)
 basalt_cpu_test(NAME tier_policy_test COMMAND tier_policy_test)
 add_executable(nvfp4_idx_fp8_host_test tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp)
 target_include_directories(nvfp4_idx_fp8_host_test PRIVATE include)
-target_link_libraries(nvfp4_idx_fp8_host_test PRIVATE warnings)
+target_link_libraries(nvfp4_idx_fp8_host_test PRIVATE platform Threads::Threads warnings)
 basalt_embed_manifest(nvfp4_idx_fp8_host_test)
 basalt_cpu_test(NAME nvfp4_idx_fp8_host_test COMMAND nvfp4_idx_fp8_host_test)
 add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp)

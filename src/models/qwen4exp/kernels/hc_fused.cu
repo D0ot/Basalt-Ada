@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -1599,13 +1600,27 @@ void hc_fused_set_debug_a3b(unsigned long long* dbg);
 // both widths' builds set up together: the first read may run inside a graph capture
 bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
 bool hc_fused_auto_enabled() {
-    if (const char* e = std::getenv("BASALT_HC_FUSED")) return e[0] != '0';
-    int dev = 0, major = 0, sms = 0;
+    static basalt::platform::EnvLatch mode_latch([] {
+        return basalt::platform::env_tristate("BASALT_HC_FUSED", basalt::platform::TriState::Auto);
+    });
+    const auto m = mode_latch.get();
+    if (m != basalt::platform::TriState::Auto) return m == basalt::platform::TriState::On;
+    int dev = 0;
     cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    if (major >= 9) return true;
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    return sms >= 96;
+    static basalt::platform::PerDeviceEnvLatch dev_latch([](int d) {
+        int major = 0, sms = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d);
+        if (major >= 9) return true;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d);
+        return sms >= 96;
+    });
+    return dev_latch.get(dev);
+}
+bool hc_fused_ffn_requested() {
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_tristate("BASALT_HC_FFN", basalt::platform::TriState::Auto);
+    });
+    return latch.get() == basalt::platform::TriState::On;
 }
 void hc_fused_init() { (void) hc_fused_supported(); }
 

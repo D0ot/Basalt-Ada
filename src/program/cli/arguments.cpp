@@ -9,8 +9,13 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <sstream>
+
+#ifndef BASALT_VERSION
+#define BASALT_VERSION "unknown"
+#endif
 
 namespace basalt::program::cli {
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
@@ -23,6 +28,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
+        else if (a == "--version") { std::printf("basalt %s\n", BASALT_VERSION); return 0; }
         else if (a == "--model") o.model = next("--model");
         else if (a == "--tokens") {
             if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }

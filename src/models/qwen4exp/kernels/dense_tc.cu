@@ -28,6 +28,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
+#include <climits>
 
 namespace basalt::kernels {
 namespace {
@@ -1363,23 +1365,25 @@ template<int TYPE, int NW, int NB = 1>
 // fit in shared memory and the weights are 16-byte aligned; else 16-row tiles in 512-value chunks, and where those
 // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
 int dense_tc_tile_max_smem() noexcept {
-    static const int cap = [] {
-        if (const char* e = std::getenv("BASALT_DTC_TILE"); e != nullptr && *e != '\0') {
-            if (*e == 'a' || *e == 'A') return 48 * 1024;
-            return std::atoi(e) != 0 ? 99 * 1024 : 0;
-        }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static basalt::platform::PerDeviceEnvLatch latch([](int d) {
 #if BASALT_CUDA_CC >= 90
-        return 99 * 1024;
+        (void) d;
+        const int def_tile = 99 * 1024;
 #else
         // On <96-SM sm_80/sm_89 cards (e.g. 46-SM RTX 4070, 100 KiB/SM, no TMA): 3-stage chunked launch_s uses
         // ~12-15 KiB smem per CTA (4-6 CTAs/SM + >=64 KiB L1 left for 16-col q8_1 activations), beating whole-tile
         // cp.async across all T=1..16 (Q4_K 2048x8192: 35.8->33.1 us at T=8, 50.1->40.4 us at T=16). On >=96-SM
         // Ampere/Ada cards (e.g. 128-SM RTX 4090 / 108-SM A100), >=192 co-resident <=48 KiB tiles cover narrow-n_out
         // projections in a single wave with register-cached activations while preserving bitwise T=1..16 invariance.
-        return sm_count() >= 96 ? 48 * 1024 : 0;
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d);
+        const int def_tile = sms >= 96 ? 48 * 1024 : 0;
 #endif
-    }();
-    return cap;
+        return basalt::platform::env_dtc_tile(def_tile);
+    });
+    return latch.get(dev);
 }
 
 template<int TYPE>
@@ -1431,10 +1435,10 @@ bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
 
 bool dense_tc_type_on(int t) noexcept {
 #if BASALT_CUDA_CC >= 80
-    static const int m = [] {
-        if (const char* e = std::getenv("BASALT_DTC_TYPES"); e != nullptr && *e != '\0') return std::atoi(e);
-        return 511;   // Q4_K(1), Q5_K(2), Q6_K(4), IQ4_XS(8), IQ3_S(16), Q3_K(32), Q2_0(64), Q8_0(128), IQ4_NL(256)
-    }();
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_int("BASALT_DTC_TYPES", 511, 0, INT_MAX);
+    });
+    const int m = latch.get();   // Q4_K(1), Q5_K(2), Q6_K(4), IQ4_XS(8), IQ3_S(16), Q3_K(32), Q2_0(64), Q8_0(128), IQ4_NL(256)
     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : t == 20 ? 256 : 0)) != 0;
 #else
     (void) t;
@@ -1568,15 +1572,15 @@ int dense_tc_pair_mask() { return g_pair; }
 
 int dense_tc_mask() {
 #if BASALT_CUDA_CC >= 80
-    static const int m = [] {
-        if (const char* e = std::getenv("BASALT_DTC_MASK"); e != nullptr && *e != '\0') return std::atoi(e);
 #if BASALT_CUDA_CC >= 90
-        return 29;   // DEC_DTC 1 | 4 | 8 | 16 (sm_90 pairs GDN qkv+z via dense_tc_pair)
+    constexpr int kDefaultMask = 29;   // DEC_DTC 1 | 4 | 8 | 16 (sm_90 pairs GDN qkv+z via dense_tc_pair)
 #else
-        return 63;   // sm_80/sm_89: route GDN z (2) and quantized QSA k/v (32) through dense_tc (-0.16..-0.75 ms/win over 29)
+    constexpr int kDefaultMask = 63;   // sm_80/sm_89: route GDN z (2) and quantized QSA k/v (32) through dense_tc (-0.16..-0.75 ms/win over 29)
 #endif
-    }();
-    return m;
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_int("BASALT_DTC_MASK", kDefaultMask, 0, INT_MAX);
+    });
+    return latch.get();
 #else
     return 0;
 #endif

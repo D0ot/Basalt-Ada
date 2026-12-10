@@ -2,6 +2,7 @@
 // verifier, its kept rows committed at once, its drafts from the drafter's store of the slot.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -23,16 +24,8 @@ void sort_small(int* v, int n, Less less) {
 // BASALT_DUAL_MTP_TH controls multi-slot adaptive MTP cumulative cutoff when count >= 2 active slots draft serially:
 //   unset / "auto" -> adaptive (-1.0f), "0" / "off" -> disabled (0.0f), "<float>" in (0, 0.99] -> explicit floor.
 float dual_mtp_th_cfg() noexcept {
-    static const float cfg = []() -> float {
-        const char* e = std::getenv("BASALT_DUAL_MTP_TH");
-        if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) return -1.0f;
-        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0.0f;
-        char* end = nullptr;
-        const float v = std::strtof(e, &end);
-        if (end == e || !std::isfinite(v) || v <= 0.0f) return 0.0f;
-        return std::min(v, 0.99f);
-    }();
-    return cfg;
+    static basalt::platform::EnvLatch latch([] { return basalt::platform::env_dual_mtp_th(); });
+    return latch.get();
 }
 
 float slot_effective_cum_th(float base_th, double slot_acc, int active_count) noexcept {

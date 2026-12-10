@@ -392,6 +392,9 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
                 if (std::string(argv[k]) == "--engine") engine = argv[k + 1];
             usage(engine);
             std::exit(0);
+        } else if (a == "--version") {
+            std::printf("basalt-bench %s\n", BASALT_VERSION);
+            std::exit(0);
         } else if (a == "--model") o.model = next("--model");
         else if (a == "--engine") o.engine = next("--engine");
         else if (a == "--spec") o.spec = next("--spec");

@@ -213,7 +213,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_fn().store(&release_live_verifiers);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
-    if (basalt::kernels::hc_fused_auto_enabled()) basalt::kernels::hc_fused_init();
+    if (basalt::kernels::hc_fused_auto_enabled() || basalt::kernels::hc_fused_ffn_requested()) basalt::kernels::hc_fused_init();
     basalt::kernels::wait_abort_init();
     basalt::kernels::mid_chain_init();
     wt_ = &wt;

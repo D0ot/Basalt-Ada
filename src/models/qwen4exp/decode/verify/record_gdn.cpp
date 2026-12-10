@@ -56,11 +56,18 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         return true;
     }
     const bool want_pair = [&] {
-        if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
+        static basalt::platform::EnvLatch mode_latch([] {
+            return basalt::platform::env_tristate("BASALT_GDN_PAIR", basalt::platform::TriState::Auto);
+        });
+        const auto m = mode_latch.get();
+        if (m != basalt::platform::TriState::Auto) return m == basalt::platform::TriState::On;
         if (BASALT_CUDA_CC >= 90) return true;
-        int sms = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, v_.device_);
-        return sms >= 96;   // RTX 4090 (128 SMs) / 6000 Ada win with dense_tc_pair; 46-SM 4070 / 56-SM 4070S prefer z_fork
+        static basalt::platform::PerDeviceEnvLatch dev_latch([](int dev) {
+            int sms = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            return sms >= 96;   // RTX 4090 (128 SMs) / 6000 Ada win with dense_tc_pair; 46-SM 4070 / 56-SM 4070S prefer z_fork
+        });
+        return dev_latch.get(v_.device_);
     }();
     const bool pair_ok = want_pair && wqkv->native_data != nullptr && wg->native_data != nullptr &&
                          kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&

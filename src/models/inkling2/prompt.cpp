@@ -15,6 +15,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -977,11 +978,10 @@ private:
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
 #elif BASALT_CUDA_CC >= 89
     static bool ada_fp4_enabled() {
-        static const bool on = []() {
-            const char* v = std::getenv("BASALT_ADA_FP4_PREFILL");
-            return !v || std::string(v) != "0";
-        }();
-        return on;
+        static basalt::platform::EnvLatch latch([] {
+            return basalt::platform::env_bool("BASALT_ADA_FP4_PREFILL", true);
+        });
+        return latch.get();
     }
     bool fp4_shape() const { return g_.n_embd % 64 == 0 && g_.n_ff_exp % 64 == 0 && g_.n_expert <= 1024 && ada_fp4_enabled(); }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }

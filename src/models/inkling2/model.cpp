@@ -10,6 +10,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -523,8 +524,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // kernels, stream and product handle) comes out of the card's spare, which is there for the kernels' modules.
     uint64_t vision_modules = 0;
     if (req.vision) {
-        const char* vcpu = std::getenv("BASALT_VISION_CPU");
-        const bool vis_cpu = vcpu && std::string(vcpu) == "1";
+        static basalt::platform::EnvLatch vis_cpu_latch([] {
+            return basalt::platform::env_bool("BASALT_VISION_CPU", false);
+        });
+        const bool vis_cpu = vis_cpu_latch.get();
         if (vis_cpu) {
             if (!vis_.stage(pack_.vision, g.n_embd, err, true)) return fail("vision: " + err);
             basalt::log::info("basalt inkling2", "image encoder: %.2f GiB lazy on CPU (0 MiB idle RAM, 0 MiB VRAM)",
@@ -1645,11 +1648,10 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
 
 void InklingModel::prefetch_spill_layer(int l) const {
     if (!spill_mapped_ || l < 0 || l >= geo().n_layers) return;
-    static const bool on = []() {
-        const char* v = std::getenv("BASALT_MMAP_PREFETCH");
-        return !v || std::string(v) != "0";
-    }();
-    if (!on) return;
+    static basalt::platform::EnvLatch prefetch_latch([] {
+        return basalt::platform::env_bool("BASALT_MMAP_PREFETCH", true);
+    });
+    if (!prefetch_latch.get()) return;
     const LayerWeights& w = layers_[(size_t) l];
     if (w.n_spill <= 0) return;
     const int ne = geo().n_expert;
