@@ -53,3 +53,17 @@ hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6 --local-dir 
 python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint fp4-local \
     --out Qwen3.8-FN-FP4-Local.basalt --name "Qwen3.8-Flash-Next FP4-Local"
 ```
+
+## Qwen4-35B-A3B shared-PLE (`--no-ple`) & DFlash2 grafting (`--into`)
+
+When storing several trunk quantizations of **Qwen4-35B-A3B** (`GSQ-RCO`, `UD-IQ4_XS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`), pass `--no-ple` during conversion to omit `per_layer_token_embd.weight` from each trunk pack and share one standalone PLE file at runtime via `--ple-model PLE-Q8_0.basalt`:
+
+```sh
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --mmproj mmproj-BF16.gguf --mtp-source mtp-Q8_0.gguf --no-ple \
+    --out Qwen4-35B-A3B-UD-Q4_K_XL.basalt
+
+# Graft RadixArk's DFlash2 block drafter in place (reversible via --roll-back)
+python3 tools/convert/convert.py --into Qwen4-35B-A3B-UD-Q4_K_XL.basalt \
+    --dflash2 Qwen4-35B-A3B-Dflash2 --undo-dir undo_dflash2
+```

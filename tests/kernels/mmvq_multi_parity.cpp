@@ -34,8 +34,7 @@
 // bytes, its T-column call against the exact dp4a multi-column kernel (the setter off) and against T single-column
 // calls (the ncols == 1 kernel, which the tensor-core path never replaces), bitwise, over row tails, rows of 1, 10,
 // 16, 24 and 48 blocks, both block sizes the launcher picks, and weights / activations off their 8- and 16-byte
-// alignment; the launch counter must move on every tensor-core call, or the check checked nothing.  With
-// MMVQ_MMA=1 in the environment the sweeps above take it for their IQ4_XS case as well.
+// alignment; the launch counter must move on every tensor-core call, or the check checked nothing.
 //
 //     build/mmvq_multi_parity [--bench]      --bench: the dp4a and tensor-core kernels timed at the model's shapes
 #include "basalt/kernels/iq_kernels.hpp"

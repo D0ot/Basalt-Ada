@@ -611,7 +611,7 @@ class EveryOption(unittest.TestCase):
         known = engine_flags_of(engine_bin)
         self.assertEqual(known, set(flags))
         for flag, takes_value in flags.items():
-            if flag == "--help":                           # the server answers its own help
+            if flag in ("--help", "--version"):            # the server/CLI answers help and version directly
                 continue
             if flag[2:] in server:                         # the server's own: --model, --vision, ...
                 with self.assertRaises(ValueError, msg=flag):

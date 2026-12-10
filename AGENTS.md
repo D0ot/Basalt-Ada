@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Basalt is a local inference engine built for NVIDIA Blackwell (sm_120) on Linux and Windows x64. A model runs on one Blackwell GPU, optionally with more GPUs as peer expert tiers, and, for the mixture-of-experts models, system RAM holding the rest (a dense model runs fully on one GPU). The C++/CUDA engine is in `src/` and `include/`, each model's own code under `src/models/<model>`, and the Python server with an OpenAI- and Anthropic-compatible API is in `serve/`.
+Basalt-Ada is a local inference engine targeting NVIDIA Ada Lovelace (`sm_89`) alongside upstream Blackwell (`sm_120`) paths on Linux and Windows x64. A model runs on one GPU, optionally with more GPUs as peer or split tiers, and, for mixture-of-experts models, system RAM and NVMe SSD holding colder experts (a dense model runs on one GPU). The C++/CUDA engine is in `src/` and `include/`, each model's own code under `src/models/<model>`, and the Python server with an OpenAI- and Anthropic-compatible API is in `serve/`.
 
 ## Rules
 

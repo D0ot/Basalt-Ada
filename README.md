@@ -26,7 +26,7 @@ A model's attention/recurrent trunk, dense layers, KV cache, drafter, and hottes
 ### What Basalt-Ada Adds
 - **Native `sm_89` CUDA Kernels:** Ada-tuned zero-copy VRAM MMQ prefill (`LDG` weight pointers), IEEE-exact fused SwiGLU-MMQ quantization, register-cached prompt router, fused `N=2048/NE=256/K=8` verify router, DP4A/MMA MoE decode, fused GDN/QSA/MLA/KDA paths, `Q6_K/Q6_K` decode pair, and bit-exact multi-token AVX2 `Q6_K` CPU dot products.
 - **Extended Model Support:**
-  - **Qwen4-35B-A3B (`qwen4exp`):** Dynamic geometry (`HV=32`), 160M-row `Q5_1` Engram/PLE streaming from NVMe, **DFlash2** block-diffusion drafting (`--drafter dflash2 --spec 8` with mapped `Q8_0` listed draft-vocab head + 1,024-entry dynamic context ring, online-calibrated adaptive confidence window, and async CPU/GPU draft overlap) plus `Q8_0` MTP, dynamic GPU Vision, and 1M native context.
+  - **Qwen4-35B-A3B (`qwen4exp`):** Dynamic geometry (`HV=32`, `top_k=8`), 160M-row Engram/PLE streaming with shared `--ple-model` packs (`--ple-io auto`, 4M-row cache), `--kv nvfp4` (`576 B/cell` + `--qsa-idx fp8` `144 B/block`), **DFlash2** block-diffusion drafting (`--drafter dflash2 --spec 8`, including dual-slot 16-row verify windows under `--parallel 2`) plus `Q8_0` MTP, dynamic GPU Vision, and 1M native context.
   - **Qwen3.6-35B-A3B-MTP (`qwen35moe`):** `HV=32` GDN prefill/decode, MTP drafting, `--kv k8v4`, `--zha` sparse far-KV decode, and dynamic GPU Vision.
   - **Ling-3.2-Air (`bailingmoe3`):** 124B total / 5.1B active hybrid KDA + MLA-ZHA model with mixed per-layer expert quantizations, MTP drafting, and dynamic Vision (`ling3vl`).
 - **Elastic VRAM KV + `k8v4` on 12 GB Cards:** Elastic KV dynamically trades VRAM expert slots for KV cells as context grows, allowing **Qwen4-35B-A3B `UD-Q5_K_XL` (41.8 GiB)** to run **512K context + dynamic GPU Vision** on a single 12 GB RTX 4070 SUPER (`--kv k8v4`).
@@ -40,8 +40,8 @@ Basalt-Ada ships **9 built-in architectures** (select with `-DBASALT_MODELS=...`
 
 | Model Family | Arch ID | Tested / Supported Packs &amp; Formats | Native Context | KV Modes | Speculative Drafting | Vision | Guide |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** | `qwen4exp` | Unsloth `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0` + `DFlash2` / `Q8_0` MTP | 1,048,576 | `fp16`, `int8`, `k8v4`, `q4_0` | DFlash2 / MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
-| **Qwen3.8-Flash-Next** | `qwen4exp` | `NVFP4-DQ6_K`, `GSQ-RCO`, Unsloth `UD-*`, `Q8_0` | 262,144 (YaRN+) | `fp16`, `int8`, `k8v4`, `q4_0` | MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
+| **Qwen4-35B-A3B** | `qwen4exp` | `GSQ-RCO`, `UD-IQ4_XS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0` + `DFlash2` / `Q8_0` MTP | 1,048,576 | `fp16`, `int8`, `k8v4`, `nvfp4`, `q4_0` | DFlash2 / MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
+| **Qwen3.8-Flash-Next** | `qwen4exp` | `NVFP4-DQ6_K`, `GSQ-RCO`, Unsloth `UD-*`, `Q8_0` | 262,144 (YaRN+) | `fp16`, `int8`, `k8v4`, `nvfp4`, `q4_0` | MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
 | **Qwen3.6-35B-A3B-MTP** | `qwen35moe` | GGUF (`UD-IQ4_NL`, `Q4_K_M`, etc.) + MTP + `mmproj` | 262,144 | `fp16`, `int8`, `k8v4`, `q4_0` | MTP | Image | — |
 | **Ling-3.2-Air** (124B-A5.1B) | `bailingmoe3` | GGUF (`IQ1_M`, `IQ2_XXS`, `IQ2_S`, `Maya-S`) | 262,144 | `fp8`, `fp16` | MTP | Image | [guide](docs/models/bailingmoe3.md) |
 | **Inkling 2 Mini** (series) | `inkling2` | `NVFP4-MX8`, `UD-Q4_K_XL`, `GSQ-RCO`, `Caveling`, `Ember`, `Swift`, `Unbound-v3` | 1,048,576 | `fp16`, `fp8`, `int8`, `nvfp4` | DSpark / DFlash 2 | Image | [guide](docs/models/inkling2.md) |
@@ -65,18 +65,19 @@ Basalt-Ada ships **9 built-in architectures** (select with `-DBASALT_MODELS=...`
 Run from an **x64 Native Tools Command Prompt** (or after calling `vcvars64.bat`):
 
 ```powershell
-git clone https://github.com/KurrynDev13/Basalt-Ada && cd Basalt-Ada
+git clone https://github.com/D0ot/Basalt-Ada && cd Basalt-Ada
 
 cmake -S . -B build-ada -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
   -DCMAKE_CUDA_ARCHITECTURES=89 `
+  -DBASALT_VERSION=0.5.7-v20 `
   "-DBASALT_MODELS=qwen4exp;qwen35moe;bailingmoe3;inkling2"
 
 cmake --build build-ada -j
 pip install -r requirements.txt
 ```
 
-> Use `-DBASALT_MODELS=all` to compile every architecture. On Linux, omit `-G Ninja` (or keep it if `ninja` is installed). Binaries are placed in `bin/` (`basalt.exe`, `basalt-bench.exe`, `basalt-probe.exe`, `basalt-vision.exe`).
+> Use `-DBASALT_MODELS=all` to compile every architecture, and optional `-DBASALT_VERSION=<ver>` to stamp a custom build version reported by `--version` across `basalt`, `basalt-bench`, `basalt-probe`, and `basalt-vision` (placed in `bin/`).
 
 ---
 

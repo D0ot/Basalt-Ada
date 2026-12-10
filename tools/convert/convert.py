@@ -7,7 +7,7 @@
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
         [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
-    python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py (--dspark FILE | --dfly FILE | --mtp-gguf GGUF | --mmproj FILE | --dflash2 DIR | --roll-back) --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
@@ -22,7 +22,7 @@ Inputs
                      (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A
                      tensor with a section of its own (the Engram table) whose shard stops after its header is copied
                      from BASE's section of the same tensor
-  --mmproj FILE      the vision projector GGUF (required unless --no-vision)
+  --mmproj FILE      the vision projector GGUF (required unless --no-vision; also attaches vision/mmproj with --into)
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
@@ -78,8 +78,8 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
 From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkling2.py)
   --checkpoint DIR   Thinking Machines' Inkling 2 checkpoint (NVFP4 / MXFP8 experts, BF16 dense projections and vision
                      tower, mtp.safetensors beside the shards)
-  --dflash2 DIR      a DFlash 2 block drafter for Inkling 2 (incoai/Inkling-2-Mini-DFlash2), embedded as dflash2.*
-                     tensors in place of dspark.*
+  --dflash2 DIR      a DFlash 2 block drafter: embedded as dflash2.* with an Inkling 2 --checkpoint, or grafted into
+                     an existing qwen4exp pack with --into PACK.basalt --undo-dir DIR
 
 From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint_ernie55.py)
   --checkpoint DIR   Baidu's ERNIE-5.5-Flash-Preview checkpoint (baidu/ERNIE-5.5-Flash-Preview): MXFP4 routed experts
@@ -93,18 +93,21 @@ Dense requantization
   experts' gate and up) is written as Q6_K; everything else is copied byte for byte. --checkpoint DIR quantizes from the
   BF16 shards (each tensor is checked against the Q8_0 copy in PACK); without it the Q8_0 values are requantized.
 
-Adding the drafter to a deepseek41 pack that exists
-  --dspark FILE --into PACK.basalt --undo-dir DIR
-                     writes dspark/gguf and a new meta past the file's end and replaces the header in one write: no other
-                     section moves or changes. DIR (new) keeps the old header and meta;
+Grafting a drafter or vision projector onto an existing pack (--into)
+  (--dspark FILE | --dfly FILE | --mtp-gguf GGUF | --mmproj FILE | --dflash2 DIR) --into PACK.basalt --undo-dir DIR
+                     appends the new section(s) and an updated meta past the file's end and replaces the header in one
+                     write: no existing section moves or changes. DIR (new) keeps the old header and meta;
   --roll-back --into PACK.basalt --undo-dir DIR
-                     puts them back and cuts the file to its old size.
+                     puts them back and truncates the file to its previous size.
 
 Options
   --name NAME        the model's name, reported by the server
   --compat-bf16      convert small projections stored in another form to BF16 (round-to-nearest-even, recorded in
                      meta.conversions)
   --no-vision        leave out the vision projector
+  --no-ple           qwen4exp: omit per_layer_token_embd.weight from the pack (supply --ple-model at runtime)
+  --workers N        worker processes for parallel conversion, quantization and --verify (default: 16)
+  --dry-run          with --gguf (including --nvfp4): print planned section offsets and sizes without writing --out
   --force            overwrite --out
 
 Every mode writes a version 2 file; its `hc8` section is computed from the file's own hyper-connection matrices
@@ -1014,7 +1017,7 @@ def main():
                          "else from the checkpoint or the GGUF")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
-    ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+    ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision; or attach as vision/mmproj with --into)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
@@ -1024,7 +1027,7 @@ def main():
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
-    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly or --mtp-gguf: add it to this pack, whose other sections stay as they are")
+    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --mtp-gguf, --mmproj, --dflash2 or --roll-back: graft onto or restore this pack in place")
     ap.add_argument("--mtp-gguf", metavar="GGUF", help="with --into and --undo-dir: attach quantized MTP dense tensors from source GGUF as mtp/gguf")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
@@ -1047,12 +1050,12 @@ def main():
                     help="with --checkpoint and --sections-from: Q8_0 projections instead of Q6_K")
     ap.add_argument("--stream-shards", action="store_true",
                     help="with --checkpoint and a deepseek41 --sections-from: shards arrive in file order and are deleted once used")
-    ap.add_argument("--workers", type=int, default=16, help="with --checkpoint: converter processes")
+    ap.add_argument("--workers", type=int, default=16, help="worker processes for conversion, requantization and --verify (default: 16)")
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors")
-    ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
-                    "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
+    ap.add_argument("--dflash2", metavar="DIR", help="DFlash 2 block drafter directory (safetensors + config.json): "
+                    "embedded with an inkling2 --checkpoint, or attached to a qwen4exp pack with --into and --undo-dir")
     ap.add_argument("--head", choices=("fp8", "nvfp4"),
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
                          "(default) or to NVFP4")
@@ -1060,7 +1063,7 @@ def main():
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
-                    help="with --gguf: print every section's offset and size and write nothing")
+                    help="with --gguf (including --nvfp4): print every section's offset and size and write nothing")
     a = ap.parse_args()
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")

@@ -117,7 +117,7 @@ Phase 4 adds:
 ### Phase 5 — Opt-in Dynamic MLA-ZHA Leaves (`BASALT_BM3_ZHA`)
 
 For 128k–262k context on 12 GiB VRAM, exact `--kv fp8` across all 7 MLA layers takes `1,008 MiB` VRAM at 262k. Phase 5 adds opt-in **Dynamic MLA-ZHA Leaves**:
-- **Calibration (`tools/calibrate_zha_mla.py`):** extracts `blk.{l}.attn_k_b.weight` for the 7 MLA layers (`5,11,17,23,29,35,41`), computes SVD reference vectors in `c_KV` space, and writes a `.zhar` profile (pre-calibrated: [ling-3.2-air-mla.zhar](file:///d:/Basalt-Ada/data/profiles/ling-3.2-air-mla.zhar)).
+- **Calibration (`tools/calibrate_zha_mla.py`):** extracts `blk.{l}.attn_k_b.weight` for the 7 MLA layers (`5,11,17,23,29,35,41`), computes SVD reference vectors in `c_KV` space, and writes a `.zhar` profile (pre-calibrated: [ling-3.2-air-mla.zhar](../../data/profiles/ling-3.2-air-mla.zhar)).
 - **Dynamic Host Leaves + VRAM Pool (`zha_mla.cu`, `zha_mla_state.cpp`):** stores compressed FP8 leaves (`576` B/tok/layer) in dynamically growing 64k pinned host steps (`252 MiB` at ≤64k → `504 MiB` at 128k → `1,008 MiB` at 262k), keeps a `1,728`-row VRAM ring + `384`-chunk clock-cache pool + dynamic `1,024`-chunk VRAM summaries (`~192 MiB` VRAM at 262k, saving `~816 MiB` vs exact FP8) with VMM demand-mapped prompt scoring scratch (`0 MiB` during decode).
 - **Opt-in Environment Variables:**
   - `BASALT_BM3_ZHA=d:\Basalt-Ada\data\profiles\ling-3.2-air-mla.zhar`
@@ -211,7 +211,7 @@ Wired `ExpertTier::publish_held()` + `held_tabs()` into `group_router_select_f32
 `Ling-3.2-Air` (`BailingMoeV3VL`) uses a 27-layer `qwen3_moe_vit` vision tower (`hidden=1152`, `ffn=4304`, `heads=16`, `patch=16`, `merge=2`) with a `ling3vl` projector (`mm.input_norm` + `4608 -> 2560` GELU-erf + `2560 -> 2560`):
 - **Pack & Converter (`tools/convert/arch/bailingmoe3.py`, `tools/convert/convert.py`):** bundles the projector GGUF as `vision/mmproj` via `--into PACK.basalt --mmproj FILE.gguf --undo-dir DIR`.
 - **Encoder (`src/vision/encoder_cuda.cu`):** adds `ling3vl` merger dimensions and F16-to-BF16/F32 weight staging alongside dynamic VRAM borrowing from `ExpertTier` (`shrink` / `lend` / `reclaim` / `grow`).
-- **M-RoPE (`mla.cu`, `zha_mla.cu`, `session.cpp`):** implements `[24 H/W interleaved, 8 T]` 3D rotary positions (`rope.dimension_sections = [8, 12, 12, 0]`) across both exact and MLA-ZHA KV paths plus `rope_delta_` tracking for post-image text and MTP, and sets `in_engine_vision = True` in [serve/models/bailingmoe3.py](file:///d:/Basalt-Ada/serve/models/bailingmoe3.py).
+- **M-RoPE (`mla.cu`, `zha_mla.cu`, `session.cpp`):** implements `[24 H/W interleaved, 8 T]` 3D rotary positions (`rope.dimension_sections = [8, 12, 12, 0]`) across both exact and MLA-ZHA KV paths plus `rope_delta_` tracking for post-image text and MTP, and sets `in_engine_vision = True` in [serve/models/bailingmoe3.py](../../serve/models/bailingmoe3.py).
 - **Verification:** `bailingmoe3_kernels_parity` (`41/41`, including `mla_mrope_3d_parity: max_err=3.8e-7`), `bailingmoe3_meta_test`, `bailingmoe3_math_test`, and end-to-end `--vision --spec 3 --draft-experts 64 --route-prior 0.08` on a synthetic 256×256 PNG (encoded 64 rows in `305 ms`, accurately identifying `"A red circle on the left"` and `"A blue square on the right"`).
 
 

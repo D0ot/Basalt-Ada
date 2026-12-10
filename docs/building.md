@@ -13,7 +13,7 @@ The build commands are in the [README](../README.md). Windows: [platforms](platf
 The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantization formats, CPU dot products, MMQ) are in `src/` and
 `include/basalt/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
 
-`-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
+`-DWERROR=ON` makes project warnings errors (CI sets it on Linux). `-DBASALT_VERSION=<string>` overrides the default CMake project version stamped into `basalt --version`, `basalt-bench --version`, `basalt-probe --version`, and `basalt-vision --version`.
 
 ## Building only some models
 
@@ -22,12 +22,15 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
 
 | Model | Id |
 | --- | --- |
-| Qwen3.8-Flash-Next | `qwen4exp` |
+| Qwen4-35B-A3B / Qwen3.8-Flash-Next | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
 | Qwen3.8-27B | `qwen35` |
+| Qwen3.6-35B-A3B-MTP | `qwen35moe` |
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
+| Gemma 4 | `gemma4` |
+| Ling-3.2-Air | `bailingmoe3` |
 
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next only

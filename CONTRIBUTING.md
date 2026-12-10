@@ -1,10 +1,10 @@
-# Contributing to Basalt
+# Contributing to Basalt-Ada
 
-Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below exists to keep its models fast and correct on that one target.
+Basalt-Ada adapts Basalt (NVIDIA Blackwell `sm_120`) for NVIDIA Ada Lovelace (`sm_89`) GPUs while keeping shared abstractions clean across Linux and Windows x64.
 
 ## Scope
 
-- **CUDA on Blackwell (sm_120) only.** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, no CPU-only main path (a CPU fallback is fine where the GPU path is the default, like the experts held in RAM or `--vision cpu`), and no older NVIDIA architectures (Hopper sm_90 and earlier). No compatibility layers or `#if` branches for them. Pull requests adding another backend or architecture will be closed.
+- **CUDA on NVIDIA Ada Lovelace (`sm_89`) and Blackwell (`sm_120`).** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, and no CPU-only main path (a CPU tier or fallback is fine where the GPU path is the default, like experts held in RAM or `--vision cpu`).
 - **Linux and Windows x64 are both supported.** CI compiles and CPU-tests Windows on every pull request. Windows-only issues get a `windows` label.
 - **Engine code is platform-neutral.** No OS or compiler names and no raw OS calls outside the platform layer; a missing seam is added there with a Linux and a Windows body. See [platforms](docs/platforms.md).
 - **Engine log lines carry their level.** A line to stderr goes through `include/basalt/log.hpp` (`basalt::log::info`, `warn` or `error`), which writes `basalt <area>: [warning: |error: ]<text>`; the server and the terminal read the level from that marker and never from the words. A warning is a fallback or a lost function, an error is a failure or a refusal, everything else is info. `tools/check_stderr_logging.sh` fails when engine code names stderr anywhere else. Lines are terse facts (what was decided, its value, at most the flag to change it), and the text of lines the server parses does not change.
@@ -12,7 +12,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - **One fast path.** No per-user tuning flags or alternative kernels selected at run time. A change that wins replaces the old path; a change that doesn't win isn't merged. A/B and diagnostic flags are off by default and are not documented as settings. User-facing settings are limited to model, context, multi-GPU and serving options.
 - **No shims and no dead code.** A removed or renamed flag, option, field or code path is simply gone: no alias, no fallback, no "was retired" message. The normal unknown-flag error covers it. Code nothing uses is deleted in its own commit.
 - **Defaults are measured.** A default, or an automatic pick that replaces one, changes only after a measured run on hardware where it is picked.
-- **No environment-variable knobs.** Everything the engine reads is a command-line flag or a config entry; diagnostics (profiling, timing, logs) are flags too, off by default.
+- **Latched platform environment overrides only.** User-facing settings are command-line flags or config entries. Any diagnostic or A/B `BASALT_*` override must be read once at startup through `include/basalt/platform/env.hpp` (`basalt::platform::env_*_latched`, or `serve/engine/env.py` in Python) — never via raw `std::getenv` / `_dupenv_s` in model or kernel code — and registered in `src/platform/env.cpp` so active overrides are logged at startup (`basalt env: active overrides: ...`).
 - **Decode comes first.** A prefill gain never costs decode speed; every prefill change shows a decode number too.
 
 ## Code structure

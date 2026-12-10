@@ -1,7 +1,6 @@
-# Qwen3.8-Flash-Next
+# Qwen4-35B-A3B & Qwen3.8-Flash-Next (`qwen4exp`)
 
-Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
-quality: [precision](../precision/qwen38-flash-next.md).
+Both **Qwen4-35B-A3B** (`HV=32`, `top_k=8`, 160M-row PLE/Engram, 1M native context) and **Qwen3.8-Flash-Next** (`HV=48`, `top_k=10`, 256K native context) share the `qwen4exp` adapter and run with `basalt serve PACK`. What they support next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen38-flash-next.md).
 
 ## Pack
 
@@ -17,8 +16,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Memory
 
-- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`
-  and `k8v4` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)).
+- **Context & KV:** `--max-context`, default 8,192. `--kv fp16` (default), `int8` (1,056 B/cell), `k8v4` (816 B/cell: INT8 K + rotated Q4_0 V), `nvfp4` (576 B/cell unrotated E2M1 + UE4M3 on QSA and MTP; compatible with `--kv-resident`), and `q4_0` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)). `--qsa-idx auto|fp8|fp32` selects QSA sparse-indexer pooled key storage (`fp8` uses 144 B/block vs 512 B/block in `fp32`; `auto` defaults to `fp32` unless `BASALT_QSA_IDX_FP8=1`).
+- **PLE / Engram table:** `--ple-model FILE` reads `per_layer_token_embd.weight` from a shared `.basalt` or `.gguf` file so multiple trunk quantizations converted with `--no-ple` can share one table. `--ple-io auto` (Qwen4's default) mmaps the table in RAM when room remains above the reserve after placing experts, else falls back to `direct` 4 KiB reads with `--ple-row-cache 4194304` (`~544 MiB` for `Q8_0`).
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
   conversation changes ([adaptive tier](../configuration/adaptive.md)).
 - **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated (page-locked, so a checkpoint saves and
@@ -56,10 +55,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Drafting
 
-On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
-`--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
-plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
-and prose least.
+On when the pack carries a **DFlash2** (`dflash2/*`) or **MTP** (`mtp/*`) drafter. `--drafter auto|dflash2|mtp` selects the drafter (`auto` prefers `dflash2` on single-GPU runs when attached, else `mtp`). `--spec N` sets the verify window (default 8: the last accepted token plus up to 7 drafts; `--spec 0` disables drafting). With `dflash2` and `--parallel 2 --spec 8` on 8-expert packs (`Qwen4-35B-A3B`), two concurrent 8-row blocks verify together in a single 16-row pass (`16 * 8 = 128 <= kDmCap`). `--suffix-draft` (default 3) also proposes tokens from earlier context repeats. Output under greedy or exact sampling matches plain decoding ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)).
 
 ## Parallel slots
 
@@ -75,6 +71,17 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 Off by default. `--relaxed-drafting`, `--route-prior` and `--route-tail-skip` each change output, and each is named in one start
 warning. What they do and what they cost: [precision](../precision/qwen38-flash-next.md#relaxed-drafting); the two routing flags
 work the same on every MoE model ([quality](../precision/quality.md#lossy-routing-flags)).
+
+## Diagnostic & Ablation Overrides (`sm_89`)
+
+Latched once at process start (`basalt env: active overrides: ...` on stderr when set):
+- `BASALT_DEC_MOE_GLUE=0|1` (default `1`): when Half-1 writes inline IEEE `q8_1` (`v_.nat_xq_`), fuse CUDA0 VRAM expert group planning into the gate/up launch (`dec_moe_glue`) with side-stream `mode=2` ring publication; `0` uses standalone `dec_moe_route` (`DmRouteArgs::skip_xq` reuses `v_.nat_xq_` without double quantization).
+- `BASALT_HC8_FFN_Q8=0|1` (default `1`) and `BASALT_HC8_ATTN_Q8=0|1` (default `1`): inline `block_q8_1` activation quantization inside Half-1 (`can_gr1_q8` / `can_hcf1_q8` via `hc8_gr` `hc8_up_q8` or `hc_fused_a3b`) and Half-0 (`gr0_q8`).
+- `BASALT_HC_FUSED=auto|0|1` and `BASALT_HC_FFN=auto|0|1`: Half-0 / Half-1 persistent `hc_fused_read` (`hc_fused` / `hc_fused_a3b`). `auto` enables on `sm_90+` or `>= 96`-SM `sm_89` GPUs (staying off on 46-SM RTX 4070 where high-occupancy `hc8_gr` runs); setting `BASALT_HC_FFN=1` enables Half-1 `hc_fused_read` independently of `BASALT_HC_FUSED`.
+- `BASALT_QSA_PREFILL_FP32=auto|0|1|<blocks>`: `--qsa-idx fp32` prefill scorer depth threshold (`auto` switches from BF16 MMA to 3xTF32 at 4,096 blocks / 262,144 tokens).
+- `BASALT_QSA_DEC_TC=0|1` (default `0`) and `BASALT_BF16_MMA=0|1` (default `0`): opt-in `sm_89` FP32-accumulated Tensor Core paths for decode/verify QSA and multi-row BF16 projections (default `0` preserves bitwise IEEE FP32 references).
+- `BASALT_NVFP4_VBIAS=0|1` (default `1`): `16x` exponent bias on `--kv nvfp4` V micro-block scales (`0` opts out).
+- Do not pass `--profile` during throughput A/B runs: `--profile` disables side-stream forks (`sh_fork`, `pk_ring`, `dec_moe_glue`) and PDL to isolate per-stage timers.
 
 ## Limits
 

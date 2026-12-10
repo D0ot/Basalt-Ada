@@ -118,17 +118,15 @@ void native_grouped_set_mma_hint(bool on);
 /// kernel (bitwise the same; not with v1).  Set before graph capture.
 void native_grouped_set_gu2(int mode);
 
-/// The bench only: the kernel layout (EXP_MODE values; -1 = the environment's) and the phase
-/// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).
+/// The bench only: select the kernel layout (-1 = default) and phase (0 all, 1 gate/up + SwiGLU + quantize, 2 down).
 void native_expert_set_mode(int mode, int phase);
 /// `iq_mmvq` and `native_expert_grouped` decode each weight part once and apply it to every column / entry;
-/// true selects the older kernels that decode it again per column (OLD_IQ_MMVQ=1 at startup).  Both give
-/// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
+/// true selects the older per-column reference kernels for parity tests.  Both give bitwise the same results.
+/// Set before graph capture; captured graphs keep the kernels they captured.
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
-/// MMVQ_MMA=1 (read at startup; the setter overrides it, for tests): `iq_mmvq`'s IQ3_S calls of 2..8 columns
-/// with n_in % 512 == 0 run on int8 tensor cores where the device has them (int8 MMA), never with the old kernels;
-/// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
+/// Toggle int8 tensor-core `iq_mmvq` for IQ3_S calls of 2..8 columns with n_in % 512 == 0 where the device has
+/// int8 MMA (never combined with `iq_set_old_kernels(true)`); bitwise the same results.  Set before graph capture.
 void iq_set_mmvq_mma(bool on);
 bool iq_mmvq_mma();
 /// Whether the current device runs the tensor-core kernel.

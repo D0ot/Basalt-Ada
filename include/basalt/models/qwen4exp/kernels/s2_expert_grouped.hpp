@@ -105,14 +105,11 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         int32_t* ent_tok, void* stream,
                         const unsigned long long* ptr_table = nullptr, uint32_t* hit_counts = nullptr);
 /// The per-hit kernels (`moe_hit_grouped_s2`, `_dev`, `_multi`) and the grouped ones (`moe_grouped_s2`)
-/// were rewritten with bitwise-identical outputs: conflict-free staged activations, `hx` once per chunk, wide loads,
-/// two rows per warp.  The previous kernels stay for A/B: `OLD_GROUPED=1` in the environment selects them,
-/// and so does `moe_grouped_select_old(1)`; `0` forces the new ones, `-1` returns to the environment.  The environment
-/// variable is read once, on first use; the kernel choice is made at each launch (so a captured graph keeps the
-/// kernels chosen at capture).  Use `moe_grouped_select_old` to switch at runtime.  `GROUPED_PAIR_MIN_HITS=N`
-/// (read once too) keeps the previous per-hit kernels below N hits of capacity; a forced choice overrides it.  The
-/// new kernels also need 4-byte aligned activations and scratch, and the per-hit ones an 8-byte aligned arena and
-/// slot size; otherwise the previous kernels run.
+/// run two rows per warp with staged activations, wide loads, and `hx` summed once per chunk, producing
+/// bitwise-identical outputs to the previous one-warp-per-row kernels.  `moe_grouped_select_old(1)` selects the
+/// previous kernels for parity tests (`0` or `-1` selects the default two-row-per-warp path).  The choice is read at
+/// each launch (captured graphs keep the kernels chosen at capture).  The default kernels require 4-byte aligned
+/// activations/scratch (and 8-byte aligned arena/slot size on per-hit calls), falling back automatically otherwise.
 void moe_grouped_select_old(int old);
 /// Which kernels the last call of the entry points above launched: 1 = new, 0 = previous, -1 = none since the
 /// previous query (the query clears it).  For the parity test, which must know the path it compared was taken.

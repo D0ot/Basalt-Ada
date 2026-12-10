@@ -13,8 +13,8 @@
 //     must not write included.  The UD file's down formats (MXFP4, IQ3_S) at its real 5120 x 2304 also run
 //     against a double reference of the whole expert: dequantized weights, the kernel's own q8_1-rounded
 //     activations, SwiGLU and its q8_1 rounding redone on the host.
-// (3) iq_mmvq's IQ3_S columns on the tensor-core kernel (MMVQ_MMA, turned on here where the device has it)
-//     against the old kernel, bitwise; with MMVQ_MMA=1 in the environment (1) takes it as well.
+// (3) iq_mmvq's IQ3_S columns on the tensor-core kernel (`iq_set_mmvq_mma(true)` where the device has it)
+//     against the old kernel, bitwise.
 //
 // NVFP4 blocks come in three scale profiles (narrow; pack-like block values with 2e-5..2e-4 tails; pack-like with scale
 // bytes 0x7F, 0xFF, bit 7 set, 0 and subnormals), all of which every path must decode alike.

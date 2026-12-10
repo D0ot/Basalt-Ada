@@ -59,12 +59,12 @@ struct Options : CommonOptions {
     int64_t vram_segment_mib = 512;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
-    /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk
-    /// routes to is streamed once per chunk, so a bigger chunk streams fewer bytes per token (the "ubatch" effect).
+    /// `--prefill auto`: the largest chunk (up to 65536 when streaming experts, 16384 when all fit in VRAM) whose
+    /// buffers the expert cache can lend.  Every expert a chunk routes to is streamed once per chunk.
     bool prefill_auto = false;
     bool prefill_given = false;   // --prefill on the command line
-    /// Opt-in: the largest chunk `--prefill auto` may take - 8192 by default; `--prefill auto:16384` or
-    /// `auto:32768` lets it go further, never past the context
+    /// Ceiling for `--prefill auto:N` (`8192`, `16384`, `32768`, or `65536`; bare `auto` sets `prefill_auto_fit`
+    /// with a `65536` ceiling), never past the context.
     int64_t prefill_auto_max = 8192;
     bool prefill_auto_fit = false;   // a bare `auto`: the ceiling is what the lend can fund (see auto_ceiling)
     /// Validation: batch only positions [0, P) and run the rest of the prompt through the token path (teacher-forced),

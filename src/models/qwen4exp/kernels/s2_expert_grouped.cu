@@ -199,7 +199,7 @@ __global__ void down_kernel(const uint8_t* __restrict__ blob_base, const int32_t
     if (lane == 0) out[(size_t) dst_index[h] * H + r] = s;
 }
 
-// ---- THE SAME INTEGERS FROM FEWER INSTRUCTIONS.  `OLD_GROUPED=1` keeps the kernels above.
+// ---- THE SAME INTEGERS FROM FEWER INSTRUCTIONS.  `moe_grouped_select_old(1)` selects the kernels above for parity tests.
 //
 // **INSIDE A CHUNK, WHICH CODE MEETS WHICH ACTIVATION IN A `dp4a` WORD IS FREE.**  `s = sum_e code_e * x_e` and
 // `hx = sum_e x_e` are exact integer sums (|s| <= 32 * 3 * 128), so any grouping of the 32 products into words
@@ -379,9 +379,8 @@ void check(const char* who, void* stream) {
     (void) stream;
 }
 
-// The previous kernels stay selectable for A/B - `OLD_GROUPED=1` in the environment, or
-// `moe_grouped_select_old` (the parity test runs both in one process).  The environment is read once, on first use;
-// the choice is made at each launch, so a captured graph keeps the kernels it was captured with.
+// The previous kernels stay selectable via `moe_grouped_select_old` so the parity test can compare both paths in one
+// process.  The choice is evaluated at each launch, so a captured graph keeps the kernels it was captured with.
 std::atomic<int> g_select_old{-1};
 // Which kernels the last launch of an entry point used: 1 = new, 0 = previous, -1 = none since the last query.
 std::atomic<int> g_last_path{-1};

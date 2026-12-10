@@ -17,7 +17,7 @@
 namespace basalt::models::qwen4exp {
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
-constexpr int kTopK = 10;                // the routed experts per token
+constexpr int kTopK = 10;                // upper bound on routed experts per token (10 on Flash-Next, 8 on Qwen4-35B)
 constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
 }  // namespace
 
