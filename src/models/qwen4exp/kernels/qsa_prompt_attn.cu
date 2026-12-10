@@ -504,7 +504,7 @@ __device__ __forceinline__ uint32_t nvfp4_decode_v_nibble(uint32_t w, int shift,
 
 // WMODE: 0 = INT8, 1 = FP16, 2 = native NVFP4 (cp.async double-buffered raw 144 B/head + on-the-fly 0-ULP FP16 decode).
 template <int WMODE, int G>
-__global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 2 : 1) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,

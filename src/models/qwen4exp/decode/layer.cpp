@@ -31,6 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include <algorithm>
@@ -86,7 +87,9 @@ if (r.code_bits != 2 && r.code_bits != 4 && r.code_bits != 8) {        err = nam
 constexpr int TPR = 32;
 
 void project_bf16(const float* x, const uint16_t* weights, float* out, int64_t n_in, int64_t n_out, void* stream) {
-    basalt::kernels::bf16_gemv_fp32_mmvf(x, weights, out, n_in, n_out, stream);
+    if (!basalt::kernels::bf16_mma_fp32_cols(x, weights, out, n_in, n_out, 1, stream)) {
+        basalt::kernels::bf16_gemv_fp32_mmvf(x, weights, out, n_in, n_out, stream);
+    }
 }
 bool is_bf16_proj(const WeightRef& w) {
     return !w.quantized() && w.kind == WeightKind::Bf16InF32 && w.data != nullptr;
@@ -1109,7 +1112,12 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
     if (dump == nullptr) {
         const basalt::kernels::QsaAttnPools pools = qsa_attn_pools(st);
-        basalt::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
+        if (basalt::kernels::qsa_dec_attn_supported(pools, s)) {
+            basalt::kernels::qsa_dec_attn(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, 1, stream,
+                                          nullptr, nullptr, nullptr, nullptr, basalt::kernels::qsa_dec_tc_enabled());
+        } else {
+            basalt::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
+        }
     } else {
     if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,

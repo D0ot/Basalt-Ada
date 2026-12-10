@@ -53,4 +53,14 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
 
+/// Whether opt-in unlocked sm_80+/sm_89 2xBF16->FP32 MMA (`BASALT_BF16_MMA=1`, default 0) is enabled.
+bool bf16_mma_enabled();
+
+/// Unlocked sm_80+/sm_89 2xBF16 (`x = x_hi + x_lo`) `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` Tensor Core
+/// row-invariant projection (`ncols >= 1`, `n_in % 64 == 0`, `n_out % 64 == 0`, 16-byte aligned pointers).
+/// Streams BF16 weights once per 64x16 tile via double-buffered `cp.async` while preserving 16-bit activation mantissa
+/// and FP32 accumulation. Returns false when unsupported or `BASALT_BF16_MMA=0` so callers fall back to MMVF.
+bool bf16_mma_fp32_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
+                        void* stream, bool force_enable = false);
+
 }  // namespace basalt::kernels

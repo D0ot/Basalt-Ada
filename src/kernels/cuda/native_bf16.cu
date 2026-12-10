@@ -1,8 +1,10 @@
+#include <atomic>
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -281,6 +283,234 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
         else bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out, n_in, n_out, nc,
                                        stream);
     }
+}
+
+bool bf16_mma_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("BASALT_BF16_MMA")) {
+            if (*e != '\0') return std::atoi(e) != 0;
+        }
+        return false;   // opt-in via BASALT_BF16_MMA=1 to preserve bitwise IEEE FP32 MMVF contract by default
+    }();
+    return on;
+}
+
+namespace {
+
+constexpr int kBf16MmaThreads = 128;   // 4 warps -> 64 output rows per CTA (m16 per warp)
+constexpr int kBf16MmaBm = 64;
+constexpr int kBf16MmaBk = 64;         // 4 x k16 MMA steps per stage
+constexpr int kBf16MmaWs = kBf16MmaBk + 8;   // 72 BF16s (144 B = 9 x 16 B, bank-conflict-free)
+
+struct alignas(16) Bf16MmaSmem {
+    uint16_t w[2][kBf16MmaBm][kBf16MmaWs];   // 18,432 B double-buffered weight stage
+    uint16_t x_hi[16][kBf16MmaWs];           //  2,304 B primary BF16 activation
+    uint16_t x_lo[16][kBf16MmaWs];           //  2,304 B residual BF16 activation
+};
+static_assert(sizeof(Bf16MmaSmem) == 23040, "Bf16MmaSmem fits 2 CTAs/SM in default 48 KiB shared memory");
+
+__device__ __forceinline__ void bf16_cp_async16(void* dst_smem, const void* src_gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst_smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(src_gmem));
+#else
+    *reinterpret_cast<uint4*>(dst_smem) = *reinterpret_cast<const uint4*>(src_gmem);
+#endif
+}
+
+__device__ __forceinline__ void bf16_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void bf16_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
+
+__device__ __forceinline__ void split_f32_to_bf16x2(float f0, float f1, uint32_t& hi2, uint32_t& lo2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(hi2) : "f"(f1), "f"(f0));
+    const float h0 = __uint_as_float((hi2 & 0xffffu) << 16);
+    const float h1 = __uint_as_float(hi2 & 0xffff0000u);
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lo2) : "f"(f1 - h1), "f"(f0 - h0));
+#else
+    const uint16_t b0 = bf16_from_f32(f0), b1 = bf16_from_f32(f1);
+    hi2 = (uint32_t) b0 | ((uint32_t) b1 << 16);
+    const uint16_t r0 = bf16_from_f32(f0 - f32_from_bf16(b0));
+    const uint16_t r1 = bf16_from_f32(f1 - f32_from_bf16(b1));
+    lo2 = (uint32_t) r0 | ((uint32_t) r1 << 16);
+#endif
+}
+
+__device__ __forceinline__ void mma_bf16_16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void) d; (void) a; (void) b0; (void) b1;
+#endif
+}
+
+template <int NT_TILES>
+__global__ void __launch_bounds__(kBf16MmaThreads, 2)
+bf16_mma_fp32_cols_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y,
+                          int n_in, int n_out, int n_tok) {
+    pdl_wait();
+    __shared__ Bf16MmaSmem sm;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g8 = lane >> 2;
+    const int c4 = lane & 3;
+    const int cta_r0 = (int) blockIdx.x * kBf16MmaBm;
+
+    auto issue_w = [&](int k0, int buf) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int idx = p * kBf16MmaThreads + tid;
+            const int row = idx >> 3;
+            const int col8 = (idx & 7) << 3;
+            bf16_cp_async16(&sm.w[buf][row][col8], w + (size_t) (cta_r0 + row) * n_in + k0 + col8);
+        }
+    };
+
+    float acc[NT_TILES][4];
+#pragma unroll
+    for (int nt = 0; nt < NT_TILES; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+
+    const int n_tiles = n_in / kBf16MmaBk;
+    issue_w(0, 0);
+    bf16_cp_commit();
+
+    for (int kt = 0; kt < n_tiles; ++kt) {
+        const int buf = kt & 1;
+        const int k0 = kt * kBf16MmaBk;
+        if (kt + 1 < n_tiles) {
+            issue_w(k0 + kBf16MmaBk, buf ^ 1);
+            bf16_cp_commit();
+        }
+        uint2 xh_r[NT_TILES], xl_r[NT_TILES];
+#pragma unroll
+        for (int p = 0; p < NT_TILES; ++p) {
+            const int idx = p * kBf16MmaThreads + tid;
+            const int trow = idx >> 4;
+            const int col4 = (idx & 15) << 2;
+            const float4 xv = (trow < n_tok)
+                                  ? __ldg(reinterpret_cast<const float4*>(x + (size_t) trow * n_in + k0 + col4))
+                                  : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            uint32_t h01, l01, h23, l23;
+            split_f32_to_bf16x2(xv.x, xv.y, h01, l01);
+            split_f32_to_bf16x2(xv.z, xv.w, h23, l23);
+            xh_r[p] = make_uint2(h01, h23);
+            xl_r[p] = make_uint2(l01, l23);
+        }
+        if (kt + 1 < n_tiles) bf16_cp_wait<1>();
+        else bf16_cp_wait<0>();
+#pragma unroll
+        for (int p = 0; p < NT_TILES; ++p) {
+            const int idx = p * kBf16MmaThreads + tid;
+            const int trow = idx >> 4;
+            const int col4 = (idx & 15) << 2;
+            *reinterpret_cast<uint2*>(&sm.x_hi[trow][col4]) = xh_r[p];
+            *reinterpret_cast<uint2*>(&sm.x_lo[trow][col4]) = xl_r[p];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int ksub = ks * 16;
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(&sm.w[buf][warp * 16 + g8][ksub + 2 * c4]);
+            a[1] = *reinterpret_cast<const uint32_t*>(&sm.w[buf][warp * 16 + g8 + 8][ksub + 2 * c4]);
+            a[2] = *reinterpret_cast<const uint32_t*>(&sm.w[buf][warp * 16 + g8][ksub + 2 * c4 + 8]);
+            a[3] = *reinterpret_cast<const uint32_t*>(&sm.w[buf][warp * 16 + g8 + 8][ksub + 2 * c4 + 8]);
+#pragma unroll
+            for (int nt = 0; nt < NT_TILES; ++nt) {
+                const int b_row = nt * 8 + g8;
+                const uint32_t blo0 = *reinterpret_cast<const uint32_t*>(&sm.x_lo[b_row][ksub + 2 * c4]);
+                const uint32_t blo1 = *reinterpret_cast<const uint32_t*>(&sm.x_lo[b_row][ksub + 2 * c4 + 8]);
+                const uint32_t bhi0 = *reinterpret_cast<const uint32_t*>(&sm.x_hi[b_row][ksub + 2 * c4]);
+                const uint32_t bhi1 = *reinterpret_cast<const uint32_t*>(&sm.x_hi[b_row][ksub + 2 * c4 + 8]);
+                mma_bf16_16816(acc[nt], a, blo0, blo1);
+                mma_bf16_16816(acc[nt], a, bhi0, bhi1);
+            }
+        }
+        __syncthreads();
+    }
+
+    float (*s_out)[68] = reinterpret_cast<float (*)[68]>(&sm.w[0][0][0]);
+#pragma unroll
+    for (int nt = 0; nt < NT_TILES; ++nt) {
+        const int tok0 = nt * 8 + 2 * c4;
+        const int lr0 = warp * 16 + g8;
+        s_out[tok0][lr0] = acc[nt][0];
+        s_out[tok0 + 1][lr0] = acc[nt][1];
+        s_out[tok0][lr0 + 8] = acc[nt][2];
+        s_out[tok0 + 1][lr0 + 8] = acc[nt][3];
+    }
+    __syncthreads();
+
+    const int total_f4 = n_tok * (kBf16MmaBm / 4);
+    for (int idx = tid; idx < total_f4; idx += kBf16MmaThreads) {
+        const int tok = idx >> 4;
+        const int col4 = (idx & 15) << 2;
+        *reinterpret_cast<float4*>(y + (size_t) tok * n_out + cta_r0 + col4) =
+            *reinterpret_cast<const float4*>(&s_out[tok][col4]);
+    }
+}
+
+bool bf16_mma_device_ok() {
+    static std::atomic<int> cc_major[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int cached = cc_major[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
+        if (cudaDeviceGetAttribute(&cached, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        cc_major[dev].store(cached, std::memory_order_relaxed);
+    }
+    return cached >= 8;
+}
+
+}  // namespace
+
+bool bf16_mma_fp32_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
+                        void* stream, bool force_enable) {
+    if ((!force_enable && !bf16_mma_enabled()) || ncols < 1 || n_in < 64 || (n_in & 63) != 0 || n_out < 64 || (n_out & 63) != 0 ||
+        n_in > std::numeric_limits<int>::max() || n_out > std::numeric_limits<int>::max() ||
+        x == nullptr || w == nullptr || y == nullptr ||
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(y)) & 15u) != 0 ||
+        !bf16_mma_device_ok()) {
+        return false;
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    const dim3 grid((unsigned) (n_out / kBf16MmaBm));
+    for (int c0 = 0; c0 < ncols; c0 += 16) {
+        const int nc = ncols - c0 < 16 ? ncols - c0 : 16;
+        const float* xc = x + (size_t) c0 * n_in;
+        float* yc = y + (size_t) c0 * n_out;
+        if (nc <= 8)
+            launch_pdl(bf16_mma_fp32_cols_kernel<1>, grid, dim3(kBf16MmaThreads), 0, st, xc, w, yc, (int) n_in,
+                       (int) n_out, nc);
+        else
+            launch_pdl(bf16_mma_fp32_cols_kernel<2>, grid, dim3(kBf16MmaThreads), 0, st, xc, w, yc, (int) n_in,
+                       (int) n_out, nc);
+    }
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_mma_fp32_cols launch: ") + cudaGetErrorString(result));
+    return true;
 }
 
 }  // namespace basalt::kernels

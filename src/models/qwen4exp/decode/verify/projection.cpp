@@ -35,7 +35,9 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
 
 void dense_proj_w(int bit, const WeightRef* w, const float* x_f32, const void* xq, float* y, int n_in, int n_out, int n, void* s) {
     if (w->native_data == nullptr && w->kind == WeightKind::Bf16InF32 && w->data != nullptr) {
-        kernels::bf16_gemv_fp32_mmvf_cols(x_f32, (const uint16_t*) w->data, y, n_in, n_out, n, s);
+        if (!kernels::bf16_mma_fp32_cols(x_f32, (const uint16_t*) w->data, y, n_in, n_out, n, s)) {
+            kernels::bf16_gemv_fp32_mmvf_cols(x_f32, (const uint16_t*) w->data, y, n_in, n_out, n, s);
+        }
         return;
     }
     dense_proj(bit, w->native_type, w->native_data, xq, y, n_in, n_out, n, s);

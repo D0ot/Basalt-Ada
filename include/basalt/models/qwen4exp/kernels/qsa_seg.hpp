@@ -70,7 +70,8 @@ void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32
 /// fused gating and inline q8_1 rows in the merge).
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
+                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
+                      bool allow_tc = false);
 
 struct QsaSegCommitLayer {
     const QsaSegSlot* slots = nullptr;   ///< this layer's slots

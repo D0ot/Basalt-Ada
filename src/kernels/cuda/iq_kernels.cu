@@ -3412,7 +3412,7 @@ bool down_sub8(const NativeExpertLayout& L) {
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
 }
 
-inline unsigned sub8_max_gy512(unsigned req_gy) noexcept {
+inline unsigned sub8_max_gy512(unsigned gx, unsigned req_gy) noexcept {
     static const int cfg = []() -> int {
         if (const char* e = std::getenv("BASALT_SUB8_GY"); e != nullptr && *e != '\0') {
             if (std::strcmp(e, "auto") == 0) return -1;
@@ -3423,7 +3423,24 @@ inline unsigned sub8_max_gy512(unsigned req_gy) noexcept {
     }();
     if (cfg >= 0) return (unsigned) cfg;
     (void) req_gy;
-    return 8u;
+    static std::atomic<int> dev_sms[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    int sms = dev_sms[dev].load(std::memory_order_relaxed);
+    if (sms == 0) {
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+            (void) cudaGetLastError();
+            sms = 46;
+        }
+        dev_sms[dev].store(sms, std::memory_order_relaxed);
+    }
+    const unsigned safe_gx = gx > 0u ? gx : 64u;
+    const unsigned target_ctas = 6u * (unsigned) sms;
+    const unsigned gy = (target_ctas + safe_gx / 2u) / safe_gx;
+    return gy < 2u ? 2u : (gy > 8u ? 8u : gy);
 }
 
 template<int TD>
@@ -3433,7 +3450,8 @@ template<int TD>
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
-        const unsigned gy_cap = L.n_ff == 512 ? sub8_max_gy512(grid.y) : 0u;
+        const unsigned gx8 = (unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows);
+        const unsigned gy_cap = L.n_ff == 512 ? sub8_max_gy512(gx8, grid.y) : 0u;
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows),
                       gy_cap > 0u && grid.y > gy_cap ? gy_cap : grid.y);
         if (L.n_ff == 512) {

@@ -275,7 +275,7 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView& 
         attn_q8 = gated_merge && wo->native_data != nullptr;
         qsa_dec_attn_seg(v_.qcur_, seg_tab, qsa_kv_mode_code(st), v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_,
                          v_.attn_, n, cs, gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                         attn_q8 ? v_.xq_ : nullptr);
+                         attn_q8 ? v_.xq_ : nullptr, qsa_dec_tc_enabled());
     } else {
     {
         {
@@ -303,7 +303,8 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView& 
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
                      v_.attn_scratch_, v_.attn_, n, cs,
                      gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr);
+                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr,
+                     qsa_dec_tc_enabled());
     else
     qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
                           s, v_.attn_scratch_, v_.attn_, n, cs);

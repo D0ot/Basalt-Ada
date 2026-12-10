@@ -405,6 +405,37 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
                             dmode == 6 ? "nvfp4" : "int8 ", w, masked ? " masked" : "       ", max_ref, e_old, e_new,
                             e_new / std::max(max_ref, 1e-30), e_vs_old, ok ? "ok" : "FAIL");
             }
+        // Verify allow_tc=true at Qwen4-35B-A3B cap=2051 across n_q=1 and n_q=8 (with fused gating)
+        for (const int nq_tc : {1, 8}) {
+            std::vector<int32_t> hs_tc((size_t) nq_tc * k::kStepCount);
+            std::vector<int32_t> hid_tc((size_t) nq_tc * cap);
+            for (int qi = 0; qi < nq_tc; ++qi) {
+                k::qsa_step_fill(hs_tc.data() + qi * k::kStepCount, cap + 100 + qi, s);
+                hs_tc[qi * k::kStepCount + k::kStepWidth] = cap;
+                for (int c = 0; c < cap; ++c) hid_tc[(size_t) qi * cap + c] = 50 + qi + c;
+            }
+            int32_t* ids_tc = dalloc<int32_t>(hid_tc.size());
+            float* scr_tc = dalloc<float>(k::qsa_decode_attn_scratch_floats(cap, s) * (size_t) nq_tc);
+            up(ids_tc, hid_tc);
+            up(steps, hs_tc);
+            up(p.table, table);
+            k::qsa_dec_attn(q, a, ids_tc, steps, cap, s, scr_tc, out_ref, nq_tc, st, qfull, gated_ref, nullptr, nullptr, false);
+            k::qsa_dec_attn(q, a, ids_tc, steps, cap, s, scr_tc, out_new, nq_tc, st, qfull, gated_new, nullptr, nullptr, true);
+            ck(cudaStreamSynchronize(st), "sync allow_tc");
+            const size_t n_el = (size_t) nq_tc * NH * D;
+            const auto gr0 = down(gated_ref, n_el), gn0 = down(gated_new, n_el);
+            double mx = 0.0, df = 0.0;
+            for (size_t idx = 0; idx < n_el; ++idx) {
+                mx = std::max(mx, (double) std::fabs(gr0[idx]));
+                df = std::max(df, (double) std::fabs(gr0[idx] - gn0[idx]));
+            }
+            const bool tc_ok = df <= 4e-3 * std::max(mx, 1e-6);
+            if (!tc_ok) ++g_fail;
+            std::printf("allow_tc (%s) cap=%d nq=%d: max|gated| %.3g | max diff vs fp32 %.3g  %s\n",
+                        dmode == 6 ? "nvfp4" : "int8 ", cap, nq_tc, mx, df, tc_ok ? "ok" : "FAIL");
+            cudaFree(ids_tc);
+            cudaFree(scr_tc);
+        }
         cudaFree(scr);
         cudaFree(ids);
     }

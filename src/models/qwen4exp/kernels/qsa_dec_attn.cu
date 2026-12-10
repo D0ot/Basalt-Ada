@@ -417,20 +417,22 @@ __device__ __forceinline__ void attn_merge_dev(const AttnArgs& a, int h, int qi,
     }
 }
 
-// ---- Draft layer Tensor Core attention over a wide window of one row (INT8 or native NVFP4) ----
+// ---- Tensor Core QSA decode/verify/draft attention (INT8 or native NVFP4, m16n8k16 .f32.f16.f16.f32) ----
 constexpr int DCH = 256;
 constexpr int DTHREADS = 256;
-constexpr int DROW = HD + 16;
+template <bool NVFP4>
 struct DSmem {
-    alignas(16) unsigned char k[2][DT][DROW];
-    alignas(16) unsigned char v[2][DT][DROW];
-    alignas(16) uint16_t ks[2][DT][NSC];
-    alignas(16) uint16_t vs[2][DT][NSC];
+    static constexpr int ROW = NVFP4 ? (int) sizeof(row_nvfp4_256) : (HD + 16);
+    alignas(16) unsigned char k[2][DT][ROW];
+    alignas(16) unsigned char v[2][DT][ROW];
+    alignas(16) uint16_t ks[2][NVFP4 ? 1 : DT][NSC];
+    alignas(16) uint16_t vs[2][NVFP4 ? 1 : DT][NSC];
     alignas(16) float s[16][DT + 4];
     alignas(16) __half p[16][DT + 8];
     float alpha[16];
     int row[DCH];
 };
+static_assert(sizeof(DSmem<true>) <= 49152, "NVFP4 DSmem fits 2 CTAs/SM within 100 KiB sm_89 shared memory");
 
 __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     const __half2 h = __floats2half2_rn(a, b);
@@ -444,14 +446,14 @@ __device__ __forceinline__ void mma_16816(float* d, const uint32_t* a, uint32_t 
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
-template <int G = 12, bool NVFP4 = false>
+template <int G = 12, bool NVFP4 = false, bool SEG = false>
 __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    DSmem& sm = *reinterpret_cast<DSmem*>(smem_raw);
+    DSmem<NVFP4>& sm = *reinterpret_cast<DSmem<NVFP4>*>(smem_raw);
     pdl_launch_dependents();
     pdl_wait();
     const int chunk = blockIdx.x, kvh = blockIdx.y, qi = blockIdx.z;
-    const QsaAttnPools& pools = a.p;
+    const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[qi].slot].pools() : a.p;
     const float* q = a.q + (size_t) qi * (size_t) (a.n_kv_heads * G) * HD + (size_t) kvh * G * HD;
     const int32_t* ids = a.ids + (size_t) qi * (size_t) a.cap;
     const int32_t* step = a.steps + (size_t) qi * kStepCount;
@@ -578,7 +580,7 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
             const bool v1 = base + lane + 32 < n_here && sm.row[base + lane + 32] >= 0;
             const float m_new = fmaxf(m_run[j], warp_max(fmaxf(x0, x1)));
             const float p0 = v0 ? __expf(x0 - m_new) : 0.0f, p1 = v1 ? __expf(x1 - m_new) : 0.0f;
-            const float alpha = __expf(m_run[j] - m_new);
+            const float alpha = m_new == m_run[j] ? 1.0f : __expf(m_run[j] - m_new);
             l_run[j] = l_run[j] * alpha + warp_sum(p0 + p1);
             m_run[j] = m_new;
             sm.p[h][lane] = __float2half(p0);
@@ -758,13 +760,14 @@ bool qsa_g_supported(const QsaShapes& s) {
 
 template <int G>
 void launch_qsa_dec_attn_g(int mode, AttnArgs& a, const QsaShapes& s, int64_t n_q, int64_t cap, cudaStream_t st,
-                           void* merge_after) {
+                           void* merge_after, bool allow_tc) {
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (mode == 6 && n_q == 1 && cap >= 8192) {
+    const bool use_tc = (n_q == 1 && cap >= 8192) || (allow_tc && cap >= 512);
+    if (mode == 6 && use_tc) {
         a.chunk = 0;
-        constexpr size_t bytes = sizeof(DSmem);
+        constexpr size_t bytes = sizeof(DSmem<true>);
         opt_in<10, G>(draft_attn_chunk<G, true>, bytes);
-        launch_pdl(draft_attn_chunk<G, true>, dim3((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u), dim3(DTHREADS), bytes, st, a);
+        launch_pdl(draft_attn_chunk<G, true>, grid, dim3(DTHREADS), bytes, st, a);
     } else if (mode == 6) {
         constexpr size_t bytes = sizeof(ChunkSmem<6, G>);
         opt_in<6, G>(attn_chunk_v2<6, false, G>, bytes);
@@ -773,11 +776,11 @@ void launch_qsa_dec_attn_g(int mode, AttnArgs& a, const QsaShapes& s, int64_t n_
         constexpr size_t bytes = sizeof(ChunkSmem<5, G>);
         opt_in<5, G>(attn_chunk_v2<5, false, G>, bytes);
         launch_pdl(attn_chunk_v2<5, false, G>, grid, dim3(THREADS), bytes, st, a);
-    } else if (mode == 1 && n_q == 1 && cap >= 8192) {
+    } else if (mode == 1 && use_tc) {
         a.chunk = 0;
-        constexpr size_t bytes = sizeof(DSmem);
+        constexpr size_t bytes = sizeof(DSmem<false>);
         opt_in<9, G>(draft_attn_chunk<G, false>, bytes);
-        launch_pdl(draft_attn_chunk<G, false>, dim3((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u), dim3(DTHREADS), bytes, st, a);
+        launch_pdl(draft_attn_chunk<G, false>, grid, dim3(DTHREADS), bytes, st, a);
     } else if (mode == 1) {
         constexpr size_t bytes = sizeof(ChunkSmem<1, G>);
         opt_in<1, G>(attn_chunk_v2<1, false, G>, bytes);
@@ -794,9 +797,21 @@ void launch_qsa_dec_attn_g(int mode, AttnArgs& a, const QsaShapes& s, int64_t n_
 }
 
 template <int G>
-void launch_qsa_dec_attn_seg_g(int kv_mode, const AttnArgs& a, const QsaShapes& s, int64_t n_q, cudaStream_t st) {
+void launch_qsa_dec_attn_seg_g(int kv_mode, AttnArgs& a, const QsaShapes& s, int64_t n_q, int64_t cap,
+                               cudaStream_t st, bool allow_tc) {
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (kv_mode == 1) {
+    const bool use_tc = allow_tc && cap >= 512;
+    if (kv_mode == 6 && use_tc) {
+        a.chunk = 0;
+        constexpr size_t bytes = sizeof(DSmem<true>);
+        opt_in<12, G>(draft_attn_chunk<G, true, true>, bytes);
+        launch_pdl(draft_attn_chunk<G, true, true>, grid, dim3(DTHREADS), bytes, st, a);
+    } else if (kv_mode == 1 && use_tc) {
+        a.chunk = 0;
+        constexpr size_t bytes = sizeof(DSmem<false>);
+        opt_in<11, G>(draft_attn_chunk<G, false, true>, bytes);
+        launch_pdl(draft_attn_chunk<G, false, true>, grid, dim3(DTHREADS), bytes, st, a);
+    } else if (kv_mode == 1) {
         constexpr size_t bytes = sizeof(ChunkSmem<1, G>);
         opt_in<2, G>(attn_chunk_v2<1, true, G>, bytes);
         launch_pdl(attn_chunk_v2<1, true, G>, grid, dim3(THREADS), bytes, st, a);
@@ -810,10 +825,21 @@ void launch_qsa_dec_attn_seg_g(int kv_mode, const AttnArgs& a, const QsaShapes& 
         launch_pdl(attn_chunk_v2<0, true, G>, grid, dim3(THREADS), bytes, st, a);
     }
     const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);
-    launch_pdl(attn_merge_v2<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+    if (a.chunk == 0) launch_pdl(draft_merge<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+    else launch_pdl(attn_merge_v2<G>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
 }
 
 }  // namespace
+
+bool qsa_dec_tc_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("BASALT_QSA_DEC_TC")) {
+            if (*e != '\0') return std::atoi(e) != 0;
+        }
+        return false;   // opt-in via BASALT_QSA_DEC_TC=1 to preserve bitwise FP32 decode/verify contract by default
+    }();
+    return on;
+}
 
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
     return s.head_dim == HD && qsa_g_supported(s) && kv_mode_of(pools) >= 0 &&
@@ -822,7 +848,7 @@ bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full,
-                  float* attn_gated, void* xq, void* merge_after) {
+                  float* attn_gated, void* xq, void* merge_after, bool allow_tc) {
     if (n_q <= 0) return;
     if (!qsa_dec_attn_supported(pools, s) || cap <= 0 || !scratch || !ids || !steps || n_q > 65535) {
         basalt::log::error("basalt", "qsa_dec_attn: unsupported geometry, pools or buffers");
@@ -841,8 +867,8 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.v_h16_mul = kv_nvfp4_v_h16_mul();
-    if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_g<8>(mode, a, s, n_q, cap, st, merge_after);
-    else launch_qsa_dec_attn_g<12>(mode, a, s, n_q, cap, st, merge_after);
+    if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_g<8>(mode, a, s, n_q, cap, st, merge_after, allow_tc);
+    else launch_qsa_dec_attn_g<12>(mode, a, s, n_q, cap, st, merge_after, allow_tc);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_dec_attn: %s", cudaGetErrorString(e));
@@ -852,7 +878,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
 
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full, float* attn_gated, void* xq) {
+                      const float* q_full, float* attn_gated, void* xq, bool allow_tc) {
     if (n_q <= 0) return;
     if (s.head_dim != HD || !qsa_g_supported(s) || cap <= 0 || !scratch || !ids || !steps ||
         n_q > 65535 || t.n_rows < n_q) {
@@ -875,8 +901,8 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const i
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.v_h16_mul = kv_nvfp4_v_h16_mul();
-    if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_seg_g<8>(kv_mode, a, s, n_q, st);
-    else launch_qsa_dec_attn_seg_g<12>(kv_mode, a, s, n_q, st);
+    if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_seg_g<8>(kv_mode, a, s, n_q, cap, st, allow_tc);
+    else launch_qsa_dec_attn_seg_g<12>(kv_mode, a, s, n_q, cap, st, allow_tc);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: %s", cudaGetErrorString(e));

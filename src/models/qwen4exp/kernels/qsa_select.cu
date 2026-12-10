@@ -278,11 +278,14 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
 __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __restrict__ dead,
                                                                const float* __restrict__ q_idx,
                                                                const int32_t* __restrict__ steps,
-                                                               int64_t max_blocks, float* __restrict__ out) {
+                                                               int64_t max_blocks, float* __restrict__ out,
+                                                               int skip_identity = 0) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
-    if (n_bid >= max_blocks) return;
+    if ((skip_identity && n_kv <= st[kStepWidth]) || n_bid >= max_blocks) return;
     const int lane = threadIdx.x & 31;
     const float4 k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
     const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
@@ -335,8 +338,10 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                                                                    const float* __restrict__ q_idx,
                                                                    const int32_t* __restrict__ steps, int64_t nq,
                                                                    int64_t max_blocks, int64_t reach,
-                                                                   float* __restrict__ out) {
+                                                                   float* __restrict__ out, int skip_identity = 0) {
     extern __shared__ __align__(16) float bsm[];
+    pdl_wait();
+    pdl_launch_dependents();
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
     // the key range: blocks below the tile's largest n_bid (each query writes below its own)
@@ -345,9 +350,13 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     if (t == 0) s_hi = 0;
     __syncthreads();
     if (t < BF_QT) {
-        const int nb = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+        int nb = 0;
+        if (q0 + t < nq) {
+            const int32_t* st = steps + (q0 + t) * kStepCount;
+            if (!skip_identity || st[kStepNKv] > st[kStepWidth]) nb = st[kStepNBid];
+        }
         s_nbid[t] = nb;
-        atomicMax(&s_hi, nb);
+        if (nb > 0) atomicMax(&s_hi, nb);
     }
     __syncthreads();
     const int64_t hi = s_hi < reach ? s_hi : reach;
@@ -1233,8 +1242,18 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
         basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
         std::exit(1);
     }
-    launch_pdl(block_scores_seg_kernel, dim3(256), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
-               (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+    static std::atomic<int> seg_grid[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+    int grid_x = seg_grid[dev].load(std::memory_order_relaxed);
+    if (grid_x == 0) {
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        grid_x = 2 * (sms > 0 ? sms : 64);
+        seg_grid[dev].store(grid_x, std::memory_order_relaxed);
+    }
+    launch_pdl(block_scores_seg_kernel, dim3((unsigned) grid_x), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream,
+               t, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -1243,18 +1262,18 @@ namespace {
 // This card runs block_scores_tc_kernel: TF32 MMA needs a recent card (an older one keeps the warp kernel), and the
 // kernel's shared memory is opted in per device (a layer split runs it on several).
 bool tc_device_ok() {
-    static int cc_major[64] = {};
+    static std::atomic<int> cc_major[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (cc_major[dev] == 0) {
-        int major = 0;
+    int major = cc_major[dev].load(std::memory_order_relaxed);
+    if (major == 0) {
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        cc_major[dev] = major;
+        cc_major[dev].store(major, std::memory_order_relaxed);
     }
-    if (cc_major[dev] < 8) return false;
+    if (major < 8) return false;
     static std::atomic<bool> attr[64];
     if (!attr[dev].load(std::memory_order_acquire)) {
         const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
@@ -1306,7 +1325,7 @@ bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
 
 bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
-                           bool idx_fp8) {
+                           bool idx_fp8, bool skip_identity) {
     if (nq <= 0) return true;
     if (idx_fp8 || nq > 65535 * BF_QT || !qsa_block_scores_bf16_ready(s)) return false;
     int dev = 0;
@@ -1316,12 +1335,15 @@ bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* 
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     // stripes of key stages per query tile: about four CTAs an SM over the call (NInfer's worker count)
     const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
-    int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
+    int64_t stripes = (4 * (int64_t) (sms > 0 ? sms : 46) + tiles - 1) / tiles;
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
-    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
-        pooled, q_idx, steps, nq, max_blocks, reach, scores);
-    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+    const int sk = skip_identity ? 1 : 0;
+    cudaStream_t st = (cudaStream_t) stream;
+    launch_pdl(block_scores_bf16_kernel, dim3((unsigned) stripes, (unsigned) tiles), dim3(256), (size_t) BF_SMEM, st,
+               pooled, q_idx, steps, nq, max_blocks, reach, scores, sk);
+    launch_pdl(block_scores_tail_kernel, dim3((unsigned) nq), dim3(32), (size_t) 0, st, dead, q_idx, steps, max_blocks,
+               scores, sk);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
     return true;

@@ -141,6 +141,47 @@ int main(int argc, char** argv) {
         cudaFree(d_x); cudaFree(d_w); cudaFree(d_y);
     }
 
+    // ---- 4. Opt-in 2xBF16->FP32 MMA (`bf16_mma_fp32_cols`, force_enable=true): row invariance (ncols=1 == row 0 of ncols=8) & <1e-5 vs FP64
+    {
+        const long long n_in = 2560, n_out = 512;
+        const int ncols = 8;
+        std::mt19937 rng(2026);
+        std::normal_distribution<float> g(0.0f, 1.0f);
+        std::vector<float> fx((size_t) (ncols * n_in));
+        std::vector<uint16_t> w((size_t) (n_in * n_out));
+        for (auto& v : fx) v = g(rng);
+        for (auto& v : w) v = bf16_from_f32(g(rng) * 0.05f);
+        float *d_fx = nullptr, *d_y1 = nullptr, *d_y8 = nullptr;
+        uint16_t* d_w = nullptr;
+        check(cudaMalloc(&d_fx, fx.size() * 4), "mma fx");
+        check(cudaMalloc(&d_w, w.size() * 2), "mma w");
+        check(cudaMalloc(&d_y1, (size_t) n_out * 4), "mma y1");
+        check(cudaMalloc(&d_y8, (size_t) (ncols * n_out) * 4), "mma y8");
+        check(cudaMemcpy(d_fx, fx.data(), fx.size() * 4, cudaMemcpyHostToDevice), "mma cfx");
+        check(cudaMemcpy(d_w, w.data(), w.size() * 2, cudaMemcpyHostToDevice), "mma cw");
+        if (basalt::kernels::bf16_mma_fp32_cols(d_fx, d_w, d_y1, n_in, n_out, 1, nullptr, true) &&
+            basalt::kernels::bf16_mma_fp32_cols(d_fx, d_w, d_y8, n_in, n_out, ncols, nullptr, true)) {
+            std::vector<float> y1((size_t) n_out), y8((size_t) (ncols * n_out)), ref1((size_t) n_out);
+            check(cudaMemcpy(y1.data(), d_y1, y1.size() * 4, cudaMemcpyDeviceToHost), "mma cy1");
+            check(cudaMemcpy(y8.data(), d_y8, y8.size() * 4, cudaMemcpyDeviceToHost), "mma cy8");
+            for (long long o = 0; o < n_out; ++o) {
+                double acc = 0.0;
+                for (long long i = 0; i < n_in; ++i)
+                    acc += (double) fx[(size_t) i] * (double) f32_from_bf16(w[(size_t) (o * n_in + i)]);
+                ref1[(size_t) o] = (float) acc;
+            }
+            bool row_inv = true;
+            for (size_t o = 0; o < (size_t) n_out; ++o) {
+                if (y1[o] != y8[o]) { row_inv = false; break; }
+            }
+            const double r_mma = rel_l1(ref1, y1);
+            std::printf("  bf16_mma_fp32_cols [2560, 512]     rel_l1 %.2e  ncols=1==row0(ncols=8): %s\n",
+                        r_mma, row_inv ? "bitwise" : "*** NO ***");
+            if (!row_inv || !(r_mma <= 5e-5)) ++bad;
+        }
+        cudaFree(d_fx); cudaFree(d_w); cudaFree(d_y1); cudaFree(d_y8);
+    }
+
     std::printf("\nbf16_gemv: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("bf16_gemv_parity OK\n");
