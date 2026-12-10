@@ -341,32 +341,18 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
     // the key range: blocks below the tile's largest n_bid (each query writes below its own)
     __shared__ int s_hi;
+    __shared__ int s_nbid[BF_QT];
     if (t == 0) s_hi = 0;
     __syncthreads();
-    if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
+    if (t < BF_QT) {
+        const int nb = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+        s_nbid[t] = nb;
+        atomicMax(&s_hi, nb);
+    }
     __syncthreads();
     const int64_t hi = s_hi < reach ? s_hi : reach;
     const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
     if (first >= hi) return;
-    // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
-    uint32_t qa[IDX_DIM / 16][4];
-    int nbid[2];
-    int64_t qrow[2];
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int r = warp * 16 + gid + half * 8;
-        qrow[half] = q0 + r / 4;
-        nbid[half] = qrow[half] < nq ? steps[qrow[half] * kStepCount + kStepNBid] : 0;
-        const float* qp = q_idx + (qrow[half] < nq ? qrow[half] : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM;
-#pragma unroll
-        for (int k = 0; k < IDX_DIM / 16; ++k)
-#pragma unroll
-            for (int col = 0; col < 2; ++col) {
-                float2 v = make_float2(0.f, 0.f);
-                if (qrow[half] < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
-                qa[k][half + 2 * col] = bf2(v.x, v.y);
-            }
-    }
     // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
     // under this stage's MMAs, then go to the other buffer
     uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
@@ -388,8 +374,30 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
             *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
         }
     };
+    // Stage the first key tile before loading A fragments so pf[PF] and the temporary FP32 query loads never
+    // overlap in register lifetime (keeps block_scores_bf16_kernel at 0 B stack under __launch_bounds__(256, 2)).
     load(first);
     store(0);
+    __syncwarp();
+    // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
+    uint32_t qa[IDX_DIM / 16][4];
+    const int qr0 = warp * 4 + (gid >> 2);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int64_t qr = q0 + qr0 + half * 2;
+        const float* qp = q_idx + (qr < nq ? qr : 0) * IDX_HEADS * IDX_DIM + (gid & 3) * IDX_DIM;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k) {
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float2 v = make_float2(0.f, 0.f);
+                if (qr < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                qa[k][half + 2 * col] = bf2(v.x, v.y);
+            }
+            if (k == 3) __syncwarp();
+        }
+        __syncwarp();
+    }
     __syncthreads();
     int buf = 0;
     for (int64_t b0 = first; b0 < hi; b0 += stride) {
@@ -407,6 +415,7 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
             }
         }
+        const int nb0 = s_nbid[qr0], nb1 = s_nbid[qr0 + 2];
         // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
 #pragma unroll
         for (int n = 0; n < BF_NB / 8; ++n) {
@@ -416,9 +425,11 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 v += __shfl_xor_sync(0xffffffffu, v, 4);
                 v += __shfl_xor_sync(0xffffffffu, v, 8);
                 const int half = j / 2;
+                const int64_t qr = q0 + qr0 + half * 2;
+                const int nb = half == 0 ? nb0 : nb1;
                 const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
-                if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
-                    out[qrow[half] * max_blocks + b] = v;
+                if ((gid & 3) == 0 && qr < nq && b < nb && b < max_blocks)
+                    out[qr * max_blocks + b] = v;
             }
         }
         if (more) store(1 - buf);

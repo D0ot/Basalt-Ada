@@ -342,7 +342,12 @@ __global__ void point_group_kernel(PointArgs pa, int first, int n, size_t up_off
                                    size_t tail_off, uint8_t* tail_dst) {
     const int q = first + (int) threadIdx.x;
     if (q >= n) return;
-    const uint8_t* b = pa.blob[q];
+    // Select by compile-time constant index so ptxas loads directly from c[0x0] instead of spilling PointArgs to .local.
+    const uint8_t* b = nullptr;
+#pragma unroll
+    for (int i = 0; i < kGatherGroupMax; ++i) {
+        if (i == q) b = pa.blob[i];
+    }
     ptrs[q] = b;
     ptrs[kGatherGroupMax + q] = b + up_off;
     ptrs[2 * kGatherGroupMax + q] = b + down_off;
