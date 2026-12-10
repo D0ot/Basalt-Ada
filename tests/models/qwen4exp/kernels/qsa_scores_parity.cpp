@@ -42,6 +42,16 @@ const int IQ = (int) S_.idx_n_head, ID = (int) S_.idx_dim, R = (int) S_.idx_bloc
 int g_fail = 0;
 const int64_t MAXB = 32769;   // 131,076 cells
 
+double round_bf16_f64(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffU) > 0x7f800000U) return 0.0;
+    const uint32_t b = (u + 0x7fffU + ((u >> 16) & 1U)) & 0xffff0000U;
+    float out = 0.0f;
+    std::memcpy(&out, &b, sizeof(out));
+    return (double) out;
+}
+
 double time_us(cudaStream_t st, int iters, char* flush, size_t flush_n, const std::function<void()>& call) {
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
@@ -138,9 +148,13 @@ int main(int argc, char** argv) {
         g_fail += !fp8_refused;
         std::printf("%-30s BF16 MMA idx_fp8=true fallback guard: %s\n", "qsa_block_scores_bf16",
                     fp8_refused ? "refused ok" : "FAIL");
+        std::vector<double> pooled_bf16(pooled.size());
+        for (size_t idx = 0; idx < pooled.size(); ++idx) pooled_bf16[idx] = round_bf16_f64(pooled[idx]);
         for (const Case& c : cases) {
             std::vector<float> q((size_t) c.nq * IQ * ID);
             for (auto& x : q) x = nd(rng);
+            std::vector<double> q_bf16(q.size());
+            for (size_t idx = 0; idx < q.size(); ++idx) q_bf16[idx] = round_bf16_f64(q[idx]);
             std::vector<int32_t> steps((size_t) c.nq * k::kStepCount, 0);
             for (int i = 0; i < c.nq; ++i) {
                 steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
@@ -156,7 +170,7 @@ int main(int argc, char** argv) {
             k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active, false, false);
             ck(cudaStreamSynchronize(st), "sync bf16");
             const auto got = down(d_a, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB);
-            double max_rel = 0;
+            double max_bf16_rel = 0.0, err2_fp32 = 0.0, ref2_fp32 = 0.0;
             bool tail_exact = ran, finite_ok = ran;
             for (int i = 0; ran && i < c.nq; ++i) {
                 for (int b = 0; b <= c.nbid[i]; ++b) {
@@ -165,14 +179,26 @@ int main(int argc, char** argv) {
                     if (b == c.nbid[i]) {
                         tail_exact = tail_exact && (gv == rv);
                     } else {
-                        max_rel = std::max(max_rel, std::fabs((double) gv - (double) rv) / std::max(1.0, std::fabs((double) rv)));
+                        const double* kb = pooled_bf16.data() + (size_t) b * ID;
+                        double bf_sc = 0.0;
+                        for (int h = 0; h < IQ; ++h) {
+                            const double* qb = q_bf16.data() + ((size_t) i * IQ + h) * ID;
+                            double d = 0.0;
+                            for (int j = 0; j < ID; ++j) d += kb[j] * qb[j];
+                            if (d > 0.0) bf_sc += d;
+                        }
+                        max_bf16_rel = std::max(max_bf16_rel, std::fabs((double) gv - bf_sc) / std::max(1.0, std::fabs(bf_sc)));
+                        const double df = (double) gv - (double) rv;
+                        err2_fp32 += df * df;
+                        ref2_fp32 += (double) rv * (double) rv;
                     }
                 }
             }
-            const bool ok = ran && finite_ok && tail_exact && max_rel < 2.0e-2;
+            const double fp32_rms_rel = ref2_fp32 > 0.0 ? std::sqrt(err2_fp32 / ref2_fp32) : 0.0;
+            const bool ok = ran && finite_ok && tail_exact && max_bf16_rel < 1.0e-4 && fp32_rms_rel < 5.0e-3;
             g_fail += !ok;
-            std::printf("[BF16] %-23s tail=%s, max rel vs FP32 %.3g  %s\n", c.label,
-                        tail_exact ? "bitwise" : "DIFFERS", max_rel, ok ? "ok" : "FAIL");
+            std::printf("[BF16] %-23s tail=%s, vs BF16-double rel %.3g, vs FP32 RMS rel %.3g  %s\n", c.label,
+                        tail_exact ? "bitwise" : "DIFFERS", max_bf16_rel, fp32_rms_rel, ok ? "ok" : "FAIL");
         }
     }
 
@@ -383,6 +409,33 @@ int main(int argc, char** argv) {
                 std::printf("bench scores 3 rows @ 131K (%s, %-4s): %7.2f us/call, keys %.2f MB = %.0f GB/s\n",
                             fp8 ? "FP8 E4M3" : "FP32    ", cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
             }
+        }
+        if (k::qsa_block_scores_bf16_ready(S_)) {
+            constexpr int nq_p = 256;
+            const int64_t nb_p = 131072 / R;
+            std::vector<float> qp_h((size_t) nq_p * IQ * ID);
+            for (auto& x : qp_h) x = nd(rng);
+            std::vector<int32_t> st_p((size_t) nq_p * k::kStepCount, 0);
+            for (int i = 0; i < nq_p; ++i) {
+                const int64_t nkv = 131072 - nq_p + 1 + i;
+                st_p[(size_t) i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
+                st_p[(size_t) i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / R);
+                st_p[(size_t) i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(nkv, S_);
+            }
+            float* d_qp = dalloc<float>(qp_h.size());
+            int32_t* d_stp = dalloc<int32_t>(st_p.size());
+            float* d_sp = dalloc<float>((size_t) nq_p * mb);
+            up(d_qp, qp_h);
+            up(d_stp, st_p);
+            const double flops = 2.0 * (double) nq_p * (double) IQ * (double) nb_p * (double) ID;
+            for (int cold = 0; cold < 2; ++cold) {
+                const double us = time_us(st, iters, cold ? flush : nullptr, flush_n, [&] {
+                    k::qsa_block_scores_bf16(d_k, d_dead, d_qp, d_stp, nq_p, mb, S_, d_sp, st, nb_p + 1, false);
+                });
+                std::printf("bench prompt BF16 MMA 256 rows @ 131K (%-4s): %7.2f us/call (%.2f TFLOPS)\n",
+                            cold ? "cold" : "warm", us, flops / (us * 1e-6) / 1e12);
+            }
+            cudaFree(d_qp); cudaFree(d_stp); cudaFree(d_sp);
         }
         cudaFree(d_k); cudaFree(d_k8); cudaFree(d_s); cudaFree(flush);
     }
