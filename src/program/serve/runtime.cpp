@@ -62,6 +62,7 @@ std::pair<long long, long long> Runtime::trim(bool deep, const char* why) {
     }
     // between requests the live conversation also goes to the disk tier, so a restart resumes it from there
     if (deep && disk.enabled()) live = spill_to_disk(false, SIZE_MAX);
+    if (disk.enabled()) disk.flush();
     const long long got = trim_ram();
     const long long after = (long long) (basalt::platform::available_memory() >> 20);
     basalt::log::info("basalt serve", "trim (%s): %zu parked conversations (%zu MiB) left RAM, %zu to disk, %zu live "

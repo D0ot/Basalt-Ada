@@ -783,6 +783,37 @@ int main() {
         }
         remove_dir(dir5);
     }
+    {
+        // Synchronous flush contract used by Runtime::trim (POST /v1/trim): queuing two >=8192-token dual-slot
+        // conversations and calling flush() must materialize both top-level <id>-<key>.bcs conversation files on disk
+        // immediately before flush() returns (no remaining queued bytes or unrenamed .tmp files).
+        const std::string dir6 = dir + "-dual-trim";
+        std::string err;
+        ConversationStore st;
+        st.set_row_cells(4);
+        CHECK(st.open(dir6, id, 1ull << 30, err));
+        std::vector<int32_t> s0(8400), s1(8600);
+        for (size_t i = 0; i < s0.size(); ++i) s0[i] = 40000 + (int32_t) i;
+        for (size_t i = 0; i < s1.size(); ++i) s1[i] = 60000 + (int32_t) i;
+        SavedConversation c0 = chat(s0, {{4096, Src::kRoot}, {8400, Src::kTurnEnd}});
+        SavedConversation c1 = chat(s1, {{4096, Src::kRoot}, {8600, Src::kTurnEnd}});
+        CHECK(st.put(std::move(c0), 4ull << 30));
+        st.flush();
+        CHECK(st.put(std::move(c1), 4ull << 30));
+        st.flush();
+        CHECK(st.queued_bytes() == 0);
+        CHECK(st.stats().files == 2 && st.stats().written == 2);
+        std::vector<basalt::platform::DirFile> files;
+        CHECK(basalt::platform::list_files(dir6, files));
+        int top_bcs = 0, tmp_left = 0;
+        for (const auto& f : files) {
+            if (f.name.find(".tmp") != std::string::npos) ++tmp_left;
+            // Top-level conversation files are <16-hex>-<16-hex>.bcs (37 chars); block/state files are 38 chars (-b/-s).
+            if (f.name.size() == 37 && f.name[16] == '-' && f.name.substr(33) == ".bcs") ++top_bcs;
+        }
+        CHECK(tmp_left == 0 && top_bcs == 2);
+        remove_dir(dir6);
+    }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);

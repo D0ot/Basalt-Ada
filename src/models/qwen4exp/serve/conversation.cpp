@@ -289,7 +289,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
             basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
             return;
         }
-        if (at_exit) disk.flush();   // one image in RAM at a time
+        if (at_exit || limit > 1) disk.flush();   // one image in RAM at a time
         if (!admit_parking(bytes, floor, "disk write", ids.size(), bytes)) return;
         try {
             const auto t0 = Clock::now();

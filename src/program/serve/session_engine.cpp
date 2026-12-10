@@ -204,7 +204,7 @@ public:
             }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
         const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
-            if (at_exit) disk.flush();   // one image in RAM at a time
+            if (at_exit || limit > 1) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
             if (!disk.fits(session().running_bytes() + session().cells_bytes(positions))) return;   // no copy the writer drops
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
