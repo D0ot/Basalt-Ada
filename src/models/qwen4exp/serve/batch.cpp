@@ -78,7 +78,7 @@ bool QfnRuntime::next_batch_window() {
                         }
                     acted = true;
                 }
-            } else if (ba_win % o.adapt_every == 0) {
+            } else if (ba_win % o.adapt_every == 0 && !loan_return_.state.active()) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();

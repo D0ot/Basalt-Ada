@@ -249,9 +249,13 @@ inline void QfnRequest::tier_before(int T, int e0, bool from_sfx) {
     // window then holds that draft and the ones the chain made after it
         try_pair = pair_req && pair_hint && !held.on && !first_window && !from_sfx && e0 == 0 &&
                               p + T + runtime_.S_mtp + 64 < runtime_.o.max_context;
-        // the window's adaptive step, decided before it runs (the window changes none of its inputs)
+        // the window's adaptive step, decided before it runs (the window changes none of its inputs).
+        // Defer starting a new adaptive round while async loan return is streaming lent slots back so
+        // adapt_stream's H2D copies and landed_words signals do not contend with loan-return transfers
+        // on the copy engine and stall a decode window waiting on landed_need.
         adapt_ok = true;
         do_adapt = !runtime_.drive.d.usage.empty() && ((runtime_.rounds + 1) % runtime_.o.adapt_every) == 0 &&
+                              !runtime_.loan_return_.state.active() &&
                               (runtime_.adapt_fast ? runtime_.xq_stage == 0
                                           : (runtime_.pending.empty() && !copy_live && !runtime_.src.exchanges_staged()));
     adapt_early = false;

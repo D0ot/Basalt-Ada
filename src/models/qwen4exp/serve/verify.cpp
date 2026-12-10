@@ -5,6 +5,9 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
 
+#include <cstdlib>
+#include <string_view>
+
 namespace basalt::models::qwen4exp::serve {
 
 basalt::core::Verifier & QfnRuntime::stage_ver(int st) {
@@ -281,7 +284,17 @@ int QfnRuntime::capture_windows() {
 
     kv_short = false;   // the last kv_fit refused: the cells would take the cache below its floor
     kv_keep_routed = false;
-    loan_return_ready_ = o.serve && !o.diag_batch_check;
+    // BASALT_ASYNC_LOAN_RETURN (default 1): stream lent prompt-workspace slots back asynchronously during
+    // early decode windows; set to 0/false/off/no to force synchronous refill before decode begins.
+    bool async_loan_env = true;
+    if (const char* e = std::getenv("BASALT_ASYNC_LOAN_RETURN"); e != nullptr && *e != '\0') {
+        const std::string_view v(e);
+        async_loan_env = !(v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" || v == "no" || v == "NO");
+    }
+    loan_return_ready_ = o.serve && !o.diag_batch_check && async_loan_env;
+    if (o.serve && !o.diag_batch_check && !async_loan_env) {
+        basalt::log::info("basalt batch", "async loan return: disabled via BASALT_ASYNC_LOAN_RETURN (using sync refill)");
+    }
     return 0;
 }
 
