@@ -152,6 +152,8 @@ private:
     std::string df_early_err_{};
     int last_keep_{1};
     int df_drafts_avail_{};
+    int df_prev_avail_{};
+    float df_prev_prob_[16]{};
     using PfPart = QfnRuntime::PfPart;
     basalt::core::SessionState* rview{};
     int64_t kv_need{};

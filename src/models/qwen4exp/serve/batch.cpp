@@ -171,7 +171,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
         s.r0_ = R;
         s.rows_ = r.n_tokens;
         s.pos0_ = r.pos;
-        s.own_ = r.drawn_drafts;
+        s.own_ = r.drawn_drafts && !s.want_capped_;
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
         R += r.n_tokens;
         if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);

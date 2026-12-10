@@ -852,14 +852,17 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         // v1, or the bitwise-equal v2 / v3 this card's check accepted
         launch_multi(m, fused_gr_variant(), st, stamp_buf, stamp_i0);
     }
-    if (a[0].xq != nullptr) {
+    bool any_xq = false;
+    for (int t = 0; t < n_tok; ++t) any_xq = any_xq || (a[t].xq != nullptr);
+    if (any_xq) {
         const size_t xq_row = (size_t) (cur_n / 32) * 36;
-        bool contig = (cur_n % 32 == 0);
+        bool contig = (a[0].xq != nullptr) && (cur_n % 32 == 0);
         for (int t = 1; contig && t < n_tok; ++t) {
             contig = (a[t].mixed == a[0].mixed + (size_t) t * cur_n) &&
-                     (reinterpret_cast<const uint8_t*>(a[t].xq) == reinterpret_cast<const uint8_t*>(a[0].xq) + (size_t) t * xq_row);
+                     (reinterpret_cast<const uint8_t*>(a[t].xq) == reinterpret_cast<const uint8_t*>(a[0].xq) + (size_t) t * xq_row) &&
+                     (a[t].xq_ieee == a[0].xq_ieee);
         }
-        if (contig && a[0].xq_ieee == a[n_tok - 1].xq_ieee) {
+        if (contig) {
             if (a[0].xq_ieee) quantize_q8_1_rows(a[0].mixed, n_tok, cur_n, a[0].xq, stream);
             else native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
         } else {

@@ -91,6 +91,8 @@ void QfnRequest::decode_state_begin() {
     pair_holds = 0;
     df_window_committed_ = false;
     df_drafts_avail_ = runtime_.dflash2_on ? std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()) : 0;
+    df_prev_avail_ = 0;
+    std::fill(std::begin(df_prev_prob_), std::end(df_prev_prob_), 0.0f);
 }
 
 void QfnRequest::decode_stats_begin() {
@@ -453,8 +455,11 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
 }
 
 inline void QfnRequest::note_draft_probs(bool from_sfx, int n_neural) {
+    df_prev_avail_ = (!first_window && !from_sfx && runtime_.dflash2_on) ? std::clamp(df_drafts_avail_, 0, 16) : 0;
+    for (int i = 0; i < df_prev_avail_; ++i) df_prev_prob_[i] = dprob[(size_t) i];
+    const int n_prev = std::min({runtime_.S_mtp, 16, std::max({0, n_neural, df_prev_avail_})});
+    for (int i = 0; i < n_prev; ++i) dprob_prev_[i] = dprob[(size_t) i];
     wprob_n = std::min({runtime_.S_mtp, 16, std::max(0, n_neural)});
-    for (int i = 0; i < wprob_n; ++i) dprob_prev_[i] = dprob[(size_t) i];
     if (draft_log != nullptr) {
         const int log_n = std::min(runtime_.S_mtp, 16);
         for (int i = 0; i < log_n; ++i) wprob[i] = first_window || from_sfx || i >= n_neural ? -1.0f : dprob[(size_t) i];
@@ -516,7 +521,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
             int n_req = max_df;
             if (df2_dyn_head_enabled() && max_df >= 7 && windows > 1 && e0 == 0 && !from_sfx &&
-                full_ema < 0.15 && T <= 3 && a <= 1 && (wprob_n < 3 || dprob_prev_[2] < 0.35f)) {
+                full_ema < 0.15 && T <= 3 && a <= 1 && df_prev_avail_ >= 3 && df_prev_prob_[2] < 0.35f) {
                 n_req = 4;
             }
             drafted = committed &&

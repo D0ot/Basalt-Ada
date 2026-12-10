@@ -123,8 +123,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             long long r = -1;
             if (t < nh) {
                 const int cell = ids[c0 + t];
-                const long long page = (long long) p.page_table[cell / page_size];
-                r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (cell >= 0) {
+                    const long long page = (long long) p.page_table[cell / page_size];
+                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
             }
             S.row[t] = r;
         }
@@ -1077,20 +1079,27 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
 template <int G>
 bool dispatch_prompt_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+    auto aligned16 = [](const void* ptr) { return ((uintptr_t) ptr & 15u) == 0u; };
+    auto aligned8 = [](const void* ptr) { return ((uintptr_t) ptr & 7u) == 0u; };
+    if (!aligned16(q) || !aligned16(attn)) return false;
     if (pools.k_q4 != nullptr) {
-        if (pools.v_q4 == nullptr) return false;
-        if (pools.nvfp4) return launch_warp<2, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (pools.v_q4 == nullptr || !aligned16(pools.k_q4) || !aligned16(pools.v_q4)) return false;
+        if (pools.nvfp4) {
+            return launch_warp<2, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        }
         return launch<4, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
-        if (!pools.k_scale) return false;
+        if (!pools.k_scale || !aligned16(pools.k_q) || !aligned16(pools.v_q4) || !aligned8(pools.k_scale)) return false;
         return launch<3, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr) {
-        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale ||
+            !aligned16(pools.k_q) || !aligned16(pools.v_q) || !aligned8(pools.k_scale) || !aligned8(pools.v_scale))
+            return false;
         return launch_warp<0, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
-    if (!pools.k_pool || !pools.v_pool) return false;
+    if (!pools.k_pool || !pools.v_pool || !aligned16(pools.k_pool) || !aligned16(pools.v_pool)) return false;
     return launch_warp<1, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
 

@@ -81,6 +81,7 @@ void QfnSlotSession::reset() {
     eff_th_ = -1.0f;
     acc_ = 0.6;
     since_draft_ = 0;
+    want_capped_ = false;
     n_dr_ = 0;
 }
 
@@ -221,7 +222,10 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
     if (rt.dflash2_on) {
         const int max_dr = std::min(rt.S_mtp - 1, rt.dflash2.max_drafts());
         if (max_dr <= 0 || count > basalt::core::QfnDflash2::kMaxBatchSlots) {
-            for (int i = 0; i < count; ++i) ss[i]->n_dr_ = 0;
+            for (int i = 0; i < count; ++i) {
+                ss[i]->n_dr_ = 0;
+                ss[i]->want_capped_ = false;
+            }
             if (!rt.commit_settle(err)) return {Status::Error, err};
             return {};
         }
@@ -253,6 +257,7 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
             const int nd = req_df[i];
             std::copy(out_ids + i * kOutStride, out_ids + i * kOutStride + nd, s.dr_);
             std::copy(out_probs + i * kOutStride, out_probs + i * kOutStride + nd, s.dp_);
+            s.want_capped_ = (want != nullptr && want[i] > 0 && want[i] < max_dr);
             s.n_dr_ = nd;
             s.since_draft_ = 0;
         }
@@ -272,12 +277,20 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
+    struct MtpStateGuard {
+        QfnRuntime& rt;
+        ~MtpStateGuard() {
+            rt.mtp.set_cum_th(-1.0f);
+            rt.mtp.set_ple_session(rt.rsp);
+        }
+    } mtp_guard{rt};
     for (int ci = 0; ci < count; ++ci) {
         QfnSlotSession& s = *ss[ord[ci]];
         const float* rows = Rw + (size_t) s.r0_ * HCN;
         const int32_t* picks = rt.win_out + s.r0_;
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;
+        s.want_capped_ = false;
         if (ci < nfull) {
             const int idx = ord[ci];
             const float eff_th = slot_effective_cum_th(s.cum_.th(), s.acc_, count);
@@ -285,10 +298,12 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
             rt.mtp.set_cum_th(eff_th);
             int nd = 0;
             if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd)) {
-                rt.mtp.set_cum_th(-1.0f);
                 return {Status::Error, err};
             }
-            if (want != nullptr && want[idx] > 0 && nd > want[idx]) nd = want[idx];
+            if (want != nullptr && want[idx] > 0 && nd > want[idx]) {
+                nd = want[idx];
+                s.want_capped_ = true;
+            }
             s.n_dr_ = nd;
             s.since_draft_ = 0;
         } else {
@@ -297,8 +312,6 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
             if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};
         }
     }
-    rt.mtp.set_cum_th(-1.0f);
-    rt.mtp.set_ple_session(rt.rsp);
     if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
     rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (!rt.commit_settle(err)) return {Status::Error, err};

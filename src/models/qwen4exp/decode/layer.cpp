@@ -509,7 +509,12 @@ int32_t* identity_page_table(int64_t pages) {
         t = nullptr;
         return nullptr;
     }
-    basalt::core::device_copy(t, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+    if (basalt::core::device_copy(t, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(t);
+        t = nullptr;
+        return nullptr;
+    }
     return t;
 }
 }  // namespace

@@ -1022,12 +1022,19 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const int lt = second ? tile - nt0 : tile;
         const int row_bytes = (n_in / 256) * pair_sb<LQ>(mtype);
         const int rows = min(16, mnout - lt * 16);
-        const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
-        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * slot_bytes);
+        const uint32_t total_b = (uint32_t) (rows * row_bytes);
+        const uint32_t bytes = total_b & ~15u;
+        uint8_t* dst = slots + (size_t) (i & 1) * slot_bytes;
+        const uint8_t* src = mw + (size_t) lt * 16 * row_bytes;
+        for (uint32_t o = bytes; o < total_b; o += 4u)
+            *reinterpret_cast<uint32_t*>(dst + o) = *reinterpret_cast<const uint32_t*>(src + o);
+        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(dst);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
-        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                     ::"r"(sb), "l"(mw + (size_t) lt * 16 * row_bytes), "r"(bytes), "r"(bb) : "memory");
+        if (bytes > 0u) {
+            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                         ::"r"(sb), "l"(src), "r"(bytes), "r"(bb) : "memory");
+        }
     };
     if (tid == 0) {
         for (int q = 0; q < 2; ++q)
@@ -1046,13 +1053,21 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const int lt = second ? tile - nt0 : tile;
         const int row_bytes = (n_in / 256) * pair_sb<LQ>(mtype);
         const int rows = min(16, mnout - lt * 16);
-        const uint32_t n16 = (uint32_t) ((rows * row_bytes + 15) & ~15) >> 4;
+        const uint32_t total_b = (uint32_t) (rows * row_bytes);
+        const uint32_t n16 = total_b >> 4;
         uint8_t* dst = slots + (size_t) (i & 1) * slot_bytes;
         const uint8_t* src = mw + (size_t) lt * 16 * row_bytes;
         for (uint32_t q = (uint32_t) tid; q < n16; q += 256u) {
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                          ::"r"((uint32_t) __cvta_generic_to_shared(dst + (q << 4))),
                            "l"(src + ((size_t) q << 4)) : "memory");
+        }
+        const uint32_t rem4 = (total_b & 15u) >> 2;
+        if ((uint32_t) tid < rem4) {
+            const size_t off = ((size_t) n16 << 4) + ((size_t) tid << 2);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
+                         ::"r"((uint32_t) __cvta_generic_to_shared(dst + off)),
+                           "l"(src + off) : "memory");
         }
     };
     if (0 < mine) issue(0);

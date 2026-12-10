@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -271,6 +272,7 @@ void QfnDflash2::invalidate_all() {
         commit_pending_ = false;
         commit_next_l_ = 0;
     }
+    graphs_on_ = env_graphs_on();
     for (StoreState& st : stores_) {
         st.kv_valid = false;
         st.kv_pos = 0;
@@ -284,6 +286,7 @@ void QfnDflash2::reset(int64_t resume_pos, int store) {
         commit_pending_ = false;
         commit_next_l_ = 0;
     }
+    if (resume_pos <= 0) graphs_on_ = env_graphs_on();
     if (stores_.empty()) return;
     StoreState& st = stores_[(size_t) resolve_store(store)];
     const int64_t pos = std::max<int64_t>(0, resume_pos);
@@ -851,6 +854,8 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     rope_ = basalt::kernels::RopeSpec{};
     rope_.rot = head_dim_;
     rope_.theta = rope_theta_;
+    rope_.scaling = basalt::kernels::rope_scaling();
+    rope_.scaling.freq_base = rope_theta_;
 
     invalidate_all();
     return true;
@@ -1077,6 +1082,7 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
     commit_pos0_ = pos0;
     commit_next_l_ = 0;
     commit_pending_ = true;
+    if (!flush_commit_tail(n_layers_, commit_stream_, true, err)) return false;
     if (!st.kv_valid || pos0 > st.kv_pos || pos0 + n_accepted < st.kv_start) {
         st.kv_start = pos0;
     }
