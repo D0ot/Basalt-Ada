@@ -4,7 +4,7 @@
 //
 // Random GGUF blocks (fp16 scales rewritten as normal values) and normal activations, one q8_1 quantization shared
 // by both paths, at the model's projection shapes.  Checks:
-//   - every column of a T-column dense_tc call is bitwise equal to the same column of the 8-column call (T = 1..8);
+//   - every column of a T-column dense_tc call is bitwise equal to the same column of the 16-column call (T = 1..16);
 //   - the error against native_mmvq's single-column outputs (the current numerics): max |diff| / max |ref| and the
 //     RMS of the diff over the RMS of ref, per case; it fails above 1e-3 RMS.
 // --bench: native_mmvq and dense_tc timed per T as CUDA graphs over enough weight copies that the L2 holds none
@@ -177,7 +177,7 @@ std::vector<double> cpu_iq4_nl(const Case& c, const std::vector<uint8_t>& w, con
 }
 
 bool parity(const Case& c, cudaStream_t s) {
-    constexpr int TM = 8;
+    constexpr int TM = 16;
     std::mt19937 rng(777u + (unsigned) c.type * 31u + (unsigned) c.n_out);
     const std::vector<uint8_t> w = make_weights(c, rng);
     std::vector<float> x((std::size_t) TM * c.n_in);
@@ -264,7 +264,7 @@ bool parity(const Case& c, cudaStream_t s) {
 // dense_tc_pair of a qkv and a z case: each output's T columns bitwise equal to the 8-column call, and its error
 // against native_mmvq
 bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
-    constexpr int TM = 8;
+    constexpr int TM = 16;
     std::mt19937 rng(4242u + (unsigned) a.type * 7u + (unsigned) b.type);
     const std::vector<uint8_t> wa = make_weights(a, rng), wb = make_weights(b, rng);
     std::vector<float> x((std::size_t) TM * a.n_in);
@@ -393,19 +393,19 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
         float *dx = nullptr, *y = nullptr;
         cudaMalloc(&dw, wb * NL);
         for (int l = 0; l < (warm ? 1 : NL); ++l) cudaMemcpy(dw + wb * l, w.data(), wb, cudaMemcpyHostToDevice);
-        cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(c->n_in, 8));
-        cudaMalloc(&dx, (std::size_t) 8 * c->n_in * 4);
-        cudaMalloc(&y, (std::size_t) 8 * c->n_out * 4);
-        std::vector<float> x((std::size_t) 8 * c->n_in);
+        cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(c->n_in, 16));
+        cudaMalloc(&dx, (std::size_t) 16 * c->n_in * 4);
+        cudaMalloc(&y, (std::size_t) 16 * c->n_out * 4);
+        std::vector<float> x((std::size_t) 16 * c->n_in);
         std::normal_distribution<float> nd(0.f, 1.f);
         for (auto& v : x) v = nd(rng);
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
-        basalt::kernels::native_quantize_q8_1(dx, xq, c->n_in, 8, s);
+        basalt::kernels::native_quantize_q8_1(dx, xq, c->n_in, 16, s);
         std::printf("%-12s %5d x %5d  %.1f MB  floor %.2f us at 1.79 TB/s\n", c->name, c->n_in, c->n_out, wb / 1e6,
                     wb / 1.79e6);
         std::printf("   T   native us   GB/s   dtc us   GB/s   speedup\n");
-        for (int T = 1; T <= 8; ++T) {
+        for (int T = 1; T <= 16; ++T) {
             const double tn = time_graph([&](int l) {
                 basalt::kernels::native_mmvq(c->type, dw + wb * (warm ? 0 : l), xq, y, c->n_in, c->n_out, T, s);
             }, NL, s);
@@ -439,19 +439,19 @@ void bench_pair(cudaStream_t s, bool warm) {
             cudaMemcpy(dw + wb * l, w0.data(), wba, cudaMemcpyHostToDevice);
             cudaMemcpy(dw + wb * l + off1, w1.data(), wbb, cudaMemcpyHostToDevice);
         }
-        cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(a.n_in, 8));
-        cudaMalloc(&dx, (std::size_t) 8 * a.n_in * 4);
-        cudaMalloc(&y0, (std::size_t) 8 * a.n_out * 4);
-        cudaMalloc(&y1, (std::size_t) 8 * b.n_out * 4);
-        std::vector<float> x((std::size_t) 8 * a.n_in);
+        cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(a.n_in, 16));
+        cudaMalloc(&dx, (std::size_t) 16 * a.n_in * 4);
+        cudaMalloc(&y0, (std::size_t) 16 * a.n_out * 4);
+        cudaMalloc(&y1, (std::size_t) 16 * b.n_out * 4);
+        std::vector<float> x((std::size_t) 16 * a.n_in);
         std::normal_distribution<float> nd(0.f, 1.f);
         for (auto& v : x) v = nd(rng);
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         cudaDeviceSynchronize();
-        basalt::kernels::native_quantize_q8_1(dx, xq, a.n_in, 8, s);
+        basalt::kernels::native_quantize_q8_1(dx, xq, a.n_in, 16, s);
         std::printf("%-10s + %-10s %.1f MB  floor %.2f us at 1.79 TB/s\n   T   serial us   pair us   GB/s\n", a.name,
                     b.name, (wba + wbb) / 1e6, (wba + wbb) / 1.79e6);
-        for (int T = 1; T <= 4; ++T) {
+        for (int T : {1, 2, 4, 8, 12, 16}) {
             const double ts = time_graph([&](int l0) {
                 const int l = warm ? 0 : l0;
                 basalt::kernels::dense_tc(a.type, dw + wb * l, xq, y0, a.n_in, a.n_out, T, s);
