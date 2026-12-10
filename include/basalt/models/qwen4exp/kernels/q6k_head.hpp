@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/kernels/q6k_head.hpp - the Q6_K x q8_1 GEMV of a wide head (the output projection) for 1..8
+// include/basalt/models/qwen4exp/kernels/q6k_head.hpp - the Q6_K x q8_1 GEMV of a wide head (the output projection) for 1..16
 // columns with n_in 2048 or 2560, bitwise equal to native_mmvq (type 14, the exact layout): one warp per row holds what four
 // warps did, a block reads the columns' activations once into shared memory for all its rows, and a warp loads its
 // next row's weights while it computes this one.
@@ -12,7 +12,7 @@ namespace basalt::kernels {
 bool q6k_head_supported(int n_in, int ncols);
 /// y[j * n_out + r] = row r of `weights` (Q6_K, n_in / 256 blocks per row) . column j of `x_q8_1`
 void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-/// Multi-column mapped rows over a Q6_K head (n_in 2048 or 2560, ncols 1..8): y[j * n_rows + r] = weight row rows[r]
+/// Multi-column mapped rows over a Q6_K head (n_in 2048 or 2560, ncols 1..16): y[j * n_rows + r] = weight row rows[r]
 /// times column j of x_q8_1 (bitwise equal to q6k_head_mmvq on that row); rows[r] < 0 writes -inf.
 bool q6k_head_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
                               int n_rows, int ncols, void* stream);
@@ -42,13 +42,13 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
 size_t q6k_vproxy_bytes(int64_t n, int n_in = 2560);
 void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream, int n_in = 2560);
 
-/// The two-stage verify head for 1..8 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
+/// The two-stage verify head for 1..16 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
 /// for the rows within a margin of column j's 64th largest approximate logit, which are rescored exactly (the bits of
 /// q6k_head_mmvq), however many there are, so a column's logits do not depend on the other columns.  The sampler's
 /// top-k list and the argmax come from the exact rows; the other rows keep their approximate logits, so
 /// log-probabilities stay finite.  `scratch`: q6k_vhead_scratch_bytes(), zeroed once before
 /// first use (each call leaves it zeroed).
-size_t q6k_vhead_scratch_bytes();
+size_t q6k_vhead_scratch_bytes(int max_cols = 16);
 bool q6k_vhead_supported(int n_in, int n_out, int ncols);
 /// `col_from` (device-readable, may be null: 0): the columns below it have their picks discarded, so they are left
 /// approximate (no rescoring); at `ncols` or more nothing is scored and `y` is left as it was.

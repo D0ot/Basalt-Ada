@@ -1,5 +1,5 @@
 // tests/models/qwen4exp/kernels/q6k_head_parity.cpp - q6k_head_mmvq against native_mmvq (Q6_K, the exact layout), bitwise, on random
-// Q6_K rows and quantized random columns, 1..8 columns; then a microbench of both at the head's shape.  Last, the draft
+// Q6_K rows and quantized random columns, 1..16 columns; then a microbench of both at the head's shape.  Last, the draft
 // head read through a row map (rows of the whole head) against the same rows gathered into a copy, bitwise: the 2-bit
 // copy, the two-stage argmax, the one-column head, and the copy's 2..8-column head against the row map one column at a
 // time.
@@ -30,7 +30,7 @@ void ck(cudaError_t e, const char* w) {
 }  // namespace
 
 int run_width(int n_in, int rows, int iters) {
-    const int MT = 8, blk = 210, bpr = n_in / 256;
+    const int MT = 16, blk = 210, bpr = n_in / 256;
     std::printf("=== q6k_head_parity n_in=%d (bpr=%d) rows=%d ===\n", n_in, bpr, rows);
     const size_t wbytes = (size_t) rows * bpr * blk;
     std::mt19937 rng(5);
@@ -457,7 +457,7 @@ int run_width(int n_in, int rows, int iters) {
             ck(cudaMemcpy(b.data(), yb, (size_t) nsub * 4, cudaMemcpyDeviceToHost), "yb");
             one_bad += std::memcmp(a.data(), b.data(), (size_t) nsub * 4) != 0;
             // 2..8 columns: the copy's head over T columns against the row map one column at a time
-            const int T = 2 + tr % 7;
+            const int T = 2 + tr % 15;
             k::native_mmvq(14, wg, xqm, ya, n_in, nsub, T, s);
             for (int t = 0; t < T; ++t)
                 k::native_q6_k_mmvq_rows(w, d_map, (const char*) xqm + (size_t) t * k::native_q8_1_bytes(n_in, 1),
@@ -492,12 +492,12 @@ int run_width(int n_in, int rows, int iters) {
         }
         const double gb = (double) nsub * rb / 1e3;
         std::printf("draft head by row map, %d of %d rows: 2-bit copy %s, two-stage argmax %d of 24 differ, one column %d of 24 "
-                    "differ, 2..8 columns %d of 24 differ | one column: copy %.1f us (%.0f GB/s), row map shuffled %.1f us "
+                    "differ, 2..16 columns %d of 24 differ | one column: copy %.1f us (%.0f GB/s), row map shuffled %.1f us "
                     "(%.0f GB/s), row map in draft vocabulary order (%d + %d ascending) %.1f us (%.0f GB/s)\n",
                     nsub, rows, pack_eq ? "bitwise" : "DIFFERS", top_bad, one_bad, multi_bad, t_v[0], gb / t_v[0], t_v[1],
                     gb / t_v[1], nb2, nsub - nb2, t_v[2], gb / t_v[2]);
         if (!pack_eq || top_bad || one_bad || multi_bad) fail = 1;
-        // q6k_head_mmvq_rows_multi (DFlash2 Listed mode for Q6_K heads, with -1 sentinels, ncols 1..8)
+        // q6k_head_mmvq_rows_multi (DFlash2 Listed mode for Q6_K heads, with -1 sentinels, ncols 1..16)
         {
             const int nsub_m = std::min(rows, 4096);
             std::vector<int32_t> hmap_m((size_t) nsub_m);

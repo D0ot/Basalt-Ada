@@ -732,7 +732,7 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     d_head_xq_ = dev_alloc(basalt::kernels::native_q8_1_bytes(hidden_size_, B_all), err);
     d_vhead_scratch_ = nullptr;
     if (head_mode_ == Dflash2Head::Whole && head_->vproxy() != nullptr) {
-        const size_t vsc = basalt::kernels::q6k_vhead_scratch_bytes();
+        const size_t vsc = basalt::kernels::q6k_vhead_scratch_bytes(std::max(1, block_size_ - 1));
         d_vhead_scratch_ = dev_alloc(vsc, err);
         if (!d_vhead_scratch_) return false;
         cudaMemset(d_vhead_scratch_, 0, vsc);

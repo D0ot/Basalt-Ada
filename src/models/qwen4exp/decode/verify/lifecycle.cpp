@@ -166,7 +166,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
     head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
     if (head_ != nullptr && head_->vproxy() != nullptr) {
-        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
+        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes((int) T));
         head_from_d_ = b.take<int32_t>(4);
     }
     if (head_ != nullptr && head_->planes_planned()) {

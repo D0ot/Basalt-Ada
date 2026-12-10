@@ -1,5 +1,5 @@
 // tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp - the two-stage verify head (q6k_vhead) against q6k_head_mmvq and a CPU reference,
-// on random Q6_K rows scaled to a head's logit spread and quantized random columns, 1..8 columns:
+// on random Q6_K rows scaled to a head's logit spread and quantized random columns, 1..16 columns:
 //   - the copy: a CPU fit of the dequantized rows gives the same levels and scales (a few boundary levels may differ
 //     under fast math);
 //   - the rows near each column's top are exact (the bits of q6k_head_mmvq), every other row is the CPU score of the
@@ -109,7 +109,7 @@ struct Copy {
 static int run_width(int kNin, int rows, int iters, const std::string& only) {
     const int kBpr = kNin / 256, kG32 = kBpr * 8, kVq = kBpr * 2;
     std::printf("=== q6k_vhead_parity n_in=%d (bpr=%d, vq=%d) rows=%d ===\n", kNin, kBpr, kVq, rows);
-    const int MT = 8;
+    const int MT = 16;
     const size_t wbytes = (size_t) rows * kBpr * kBlk;
     std::mt19937 rng(11);
     std::vector<uint8_t> hw(wbytes);
@@ -280,7 +280,7 @@ static int run_width(int kNin, int rows, int iters, const std::string& only) {
             }
             exact_rows[nc] = (double) n_exact / nc;
             long skip_bad = 0;   // the discarded-columns contract, at two widths
-            if (nc == 4 || nc == 8) {
+            if (nc == 4 || nc == 8 || nc == 12 || nc == 16) {
                 const int kk = nc / 2, all = nc;
                 ck(cudaMemcpy(d_cf, &kk, sizeof(int), cudaMemcpyHostToDevice), "col_from k");
                 k::q6k_vhead(proxy, w, xq, y1, kNin, rows, nc, scratch, s, d_cf);
@@ -330,10 +330,10 @@ static int run_width(int kNin, int rows, int iters, const std::string& only) {
             if (bad) fail = 1;
         }
     };
-    const float spread[MT] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const float spread[MT] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     // flat columns first and among the others: alone, one of them lists more rows than a list of every column's
     // usual near-top rows holds
-    const float flat[MT] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1};
+    const float flat[MT] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1, 0.05f, 1, 0.02f, 1, 0.2f, 1, 0.02f, 1};
     if (only.empty() || only == "spread") run_set("spread", spread);
     if (only.empty() || only == "flat") run_set("flat", flat);
     cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1);
