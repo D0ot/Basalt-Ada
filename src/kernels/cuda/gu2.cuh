@@ -377,7 +377,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
     static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
-    if constexpr (KC == 64 && NC <= 3) {
+    if constexpr (KC == 64 && (TY == 29 ? NC == 1 : NC <= 3)) {
         // 2048-dim narrow-window MoE groups (n = 1..3): issue both half-row global weight loads up front for 2x warp
         // memory-level parallelism while preserving the exact sequential IEEE-754 __fmaf_rn accumulation chain.
         const typename F::W wa0 = F::load(rowA, lane, grid);
@@ -546,7 +546,11 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 __device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
 
 [[maybe_unused]] __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#else
+    (void) p; (void) bytes; (void) tid;
+#endif
 }
 
 // swiglu_q8_1_entries_kernel's body after the wait

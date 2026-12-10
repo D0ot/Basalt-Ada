@@ -127,14 +127,21 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         h.mixed = v_.mixed_; h.xn = v_.xn_;
         return h;
     };
-    const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
-    const bool gr0_q8 = !dec_hc && (N % 32 == 0) && v_.xq_ != nullptr && hc8_inline_q8_enabled();
-    const bool have_xq = read_q8 || gr0_q8;
-    const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-    const bool router_multi = w_router != nullptr && (NE == 512 || NE == 256) && (K == 10 || K == 8);
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
+    const auto has_nat = [&](const char* suffix) {
+        const WeightRef* w = v.get(suffix);
+        return w != nullptr && w->native_data != nullptr;
+    };
+    const bool half0_need_q8 = gs_ring || (is_qsa_layer(g, l)
+                                               ? (has_nat("attn_q.weight") || has_nat("attn_k.weight") || has_nat("attn_v.weight"))
+                                               : (has_nat("attn_qkv.weight") || has_nat("attn_gate.weight")));
+    const bool read_q8 = dec_hc && half0_need_q8 && hc_fused_q8_rows_ok();
+    const bool gr0_q8 = !dec_hc && half0_need_q8 && (N % 32 == 0) && v_.xq_ != nullptr && hc8_inline_q8_enabled();
+    const bool have_xq = read_q8 || gr0_q8;
+    const WeightRef* w_router = v.get("ffn_gate_inp.weight");
+    const bool router_multi = w_router != nullptr && (NE == 512 || NE == 256) && (K == 10 || K == 8);
     const bool gs_split = gs_ring && !v_.batch_rec_;
     // a GDN layer's middle as one persistent kernel (mid_chain.hpp) between the layer's two hc reads: the qkv + z pair,
     // the recurrence and the output projection, bitwise the kernels it replaces

@@ -74,7 +74,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
-        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
+        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta;
+        ra.yq = wout->native_data != nullptr ? v_.xq_ : nullptr;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
         ra.y = v_.y_; ra.o = v_.y_; ra.single_in_place = true;
         if (!read_q8 && (wqkv->native_data != nullptr || wg->native_data != nullptr))
@@ -106,8 +107,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // 2/3 the z projection runs on the side stream beside the recurrence (gdn_window.hpp)
     {
     const bool seg_split_ok = v_.batch_rec_ && v_.seg_gates_ != nullptr && n <= kDecMaxT;
-    const int gdnf = (wout->native_data != nullptr &&
-                      (!v_.batch_rec_ || seg_split_ok || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
+    const int gdnf = ((!v_.batch_rec_ || seg_split_ok || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
                       dec_gdn_rec_supported((int) N) && ab_aligned && n <= kVerifyMaxT)
                          ? dec_gdnf_mode()
                          : 0;
@@ -163,15 +163,17 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
-        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
+        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta;
+        ra.y = wout->native_data == nullptr ? v_.y_ : nullptr;
+        ra.yq = wout->native_data != nullptr ? v_.xq_ : nullptr;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
-        ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
+        ra.early_trigger = pdl && wout->native_data != nullptr;
         {
             PdlScope pr(pdl);
             rec(ra);
         }
         stamp(cur_step, 6);
-        dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+        dense_proj_w(4, wout, v_.y_, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
         return true;
     }
     const bool pk_z = (BASALT_CUDA_CC >= 90) && gdnf_fork && v_.sh_hi_ != nullptr && n <= 2;
@@ -189,7 +191,9 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
-        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
+        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta;
+        ra.y = wout->native_data == nullptr ? v_.y_ : nullptr;
+        ra.yq = wout->native_data != nullptr ? v_.xq_ : nullptr;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
@@ -198,7 +202,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dec_gdn_rec(ra, n, cs);
         }
         stamp(cur_step, 6);
-        dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+        dense_proj_w(4, wout, v_.y_, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
         return true;
     }
     if (gdnf_fork && gdnf == 3) gdnf_z_side();
@@ -209,9 +213,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
-        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
+        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta;
+        ra.y = wout->native_data == nullptr ? v_.y_ : nullptr;
+        ra.yq = wout->native_data != nullptr ? v_.xq_ : nullptr;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
-        ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
+        ra.early_trigger = pdl && wout->native_data != nullptr;
         if (gdnf_fork) {
             if (gdnf == 2) gdnf_z_side();
             ra.o = v_.y_;
@@ -226,13 +232,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             PdlScope pn(pdl, true);   // the norm follows the join
             dec_gdn_rec_norm(ra, n, cs);
             stamp(cur_step, 6);
-            dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+            dense_proj_w(4, wout, v_.y_, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
         } else {
             dense_proj_w(2, wg, xm, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
             for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
             rec(ra);
             stamp(cur_step, 6);
-            dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+            dense_proj_w(4, wout, v_.y_, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
         }
         return true;
     }

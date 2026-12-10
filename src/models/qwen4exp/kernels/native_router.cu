@@ -107,7 +107,7 @@ template <int ITEMS, int TOPK = 10>
 #if BASALT_CUDA_CC >= 90
 __launch_bounds__(256, 8)
 #else
-__launch_bounds__(256)
+__launch_bounds__(256, 2)
 #endif
 __global__ void route_warps(const float* __restrict__ logits, int32_t* __restrict__ ids,
                             float* __restrict__ weights, int n_tok) {
@@ -320,7 +320,7 @@ namespace {
 // keeps x[n_tok, 2048] (<= 64 KiB) in the 128 KiB L1 cache via float4 __ldg, and uses fixed per-token reduction order
 // so every token's logit is bit-identical regardless of window width T=1..8.
 template <int NT>
-__launch_bounds__(128, 8)
+__launch_bounds__(128, NT <= 8 ? 8 : 4)
 __global__ void router_bf16_256_gemv_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
                                                   float* __restrict__ logits, int n_tok) {
     pdl_wait();
@@ -397,8 +397,8 @@ void fused_router_bf16_256_top8_multi(const float* x, const uint16_t* w_bf16, fl
         !valid(ids, (size_t) n_tok * 8 * 4) || !valid(weights, (size_t) n_tok * 8 * 4))
         throw std::invalid_argument("fused_router_bf16_256_top8_multi: invalid arguments or alignment");
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    for (int t0 = 0; t0 < n_tok; t0 += 8) {
-        const int nc = n_tok - t0 < 8 ? n_tok - t0 : 8;
+    for (int t0 = 0; t0 < n_tok; t0 += 16) {
+        const int nc = n_tok - t0 < 16 ? n_tok - t0 : 16;
         const float* xt = x + (size_t) t0 * 2048;
         float* lt = logits + (size_t) t0 * 256;
         if (nc == 1)
@@ -407,8 +407,10 @@ void fused_router_bf16_256_top8_multi(const float* x, const uint16_t* w_bf16, fl
             launch_pdl(router_bf16_256_gemv_multi_kernel<2>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, 2);
         else if (nc <= 4)
             launch_pdl(router_bf16_256_gemv_multi_kernel<4>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, nc);
-        else
+        else if (nc <= 8)
             launch_pdl(router_bf16_256_gemv_multi_kernel<8>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, nc);
+        else
+            launch_pdl(router_bf16_256_gemv_multi_kernel<16>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, nc);
     }
     const unsigned warps_cta = (unsigned) n_tok < kRouteWarpsPerCta ? (unsigned) n_tok : kRouteWarpsPerCta;
     launch_pdl(route_warps<8, 8>, dim3(((unsigned) n_tok + warps_cta - 1u) / warps_cta), dim3(32u, warps_cta), 0, st,

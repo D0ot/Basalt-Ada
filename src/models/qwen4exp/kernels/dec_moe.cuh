@@ -776,6 +776,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 const int off1[1] = { b };
                 float s1[1];
                 if (L.n_ff == 640) row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                else if (L.n_ff == 512) row_dot_sub8<TD, 1, true, kDownCalls512<TD>, STAGE_GRID>(wr, s_hq, off1, 1, kDownCalls512<TD>, t, s1, s_grid);
                 else row_dot_sub8<TD, 1, true, 0, STAGE_GRID>(wr, s_hq, off1, 1, K, t, s1, s_grid);
                 tail_scale<TD>(s1, sc);
                 if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
@@ -783,6 +784,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 const int off2[2] = { b, b + hb };
                 float s2[2];
                 if (L.n_ff == 640) row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                else if (L.n_ff == 512) row_dot_sub8<TD, 2, true, kDownCalls512<TD>, STAGE_GRID>(wr, s_hq, off2, 2, kDownCalls512<TD>, t, s2, s_grid);
                 else row_dot_sub8<TD, 2, true, 0, STAGE_GRID>(wr, s_hq, off2, 2, K, t, s2, s_grid);
                 tail_scale<TD>(s2, sc);
                 if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
@@ -792,6 +794,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
                 if (L.n_ff == 640) row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                else if (L.n_ff == 512) row_dot_sub8<TD, GRP_NC, false, kDownCalls512<TD>, STAGE_GRID>(wr, s_hq, off, n, kDownCalls512<TD>, t, s, s_grid);
                 else row_dot_sub8<TD, GRP_NC, false, 0, STAGE_GRID>(wr, s_hq, off, n, K, t, s, s_grid);
                 tail_scale<TD>(s, sc);
 #pragma unroll
@@ -1089,7 +1092,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
-    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8) X(23, 12) X(23, 13) X(12, 12) \
+    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8) X(23, 12) X(23, 13) X(23, 14) X(12, 12) \
     X(16, 16) X(16, 17) X(16, 18) X(16, 19) X(16, 21) X(16, 22) \
     X(17, 17) X(17, 18) X(17, 21) X(17, 22) \
     X(18, 17) X(18, 18) X(18, 21) \

@@ -2330,11 +2330,13 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TD, kStageIqGrid<TD>>::value];
     const uint32_t* s_grid = stage_iq_grid<TD, kStageIqGrid<TD>>(s_grid_buf, threadIdx.x, 256);
     if constexpr (DEP) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         const int rows = L.n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
         pdl_wait();
         pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
     }
@@ -2555,6 +2557,33 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
                 a[3][c] += S::apply(w3, x + off[c] + kbx3 * (F::qk / 32), iqs3);
             }
         }
+    } else if constexpr (KC == 64 && NC <= 2) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int base = pass * 32;
+            const int k0 = base + t, k1 = base + t + 8, k2 = base + t + 16, k3 = base + t + 24;
+            const int kbx0 = k0 / F::ipb, iqs0 = F::step * (k0 % F::ipb);
+            const int kbx1 = k1 / F::ipb, iqs1 = F::step * (k1 % F::ipb);
+            const int kbx2 = k2 / F::ipb, iqs2 = F::step * (k2 % F::ipb);
+            const int kbx3 = k3 / F::ipb, iqs3 = F::step * (k3 % F::ipb);
+            const typename S::W w0 = S::template load<STAGE_GRID>(row, kbx0, iqs0, s_grid);
+            const typename S::W w1 = S::template load<STAGE_GRID>(row, kbx1, iqs1, s_grid);
+            const typename S::W w2 = S::template load<STAGE_GRID>(row, kbx2, iqs2, s_grid);
+            const typename S::W w3 = S::template load<STAGE_GRID>(row, kbx3, iqs3, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (EXACT_N || c < n) {
+                    a[0][c] += S::apply(w0, x + off[c] + kbx0 * (F::qk / 32), iqs0);
+                    a[1][c] += S::apply(w1, x + off[c] + kbx1 * (F::qk / 32), iqs1);
+                    a[2][c] += S::apply(w2, x + off[c] + kbx2 * (F::qk / 32), iqs2);
+                    a[3][c] += S::apply(w3, x + off[c] + kbx3 * (F::qk / 32), iqs3);
+                }
+            }
+        }
     } else {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -2603,10 +2632,12 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TD, SG>::value];
     const uint32_t* s_grid = stage_iq_grid<TD, SG>(s_grid_buf, threadIdx.x, 256);
     if constexpr (DEP) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
         pdl_wait();
         pdl_launch_dependents();
     }

@@ -100,10 +100,11 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView& 
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
     // the indexer appends gate the scores, the K/V appends the attention chunks: each on its own branch,
     // joined after the query post, which runs beside them
+    const bool need_in_q8 = wq->native_data != nullptr || wk->native_data != nullptr || wv->native_data != nullptr;
     if (qsaf_wide) {
         {
             PdlScope ps(pdl);   // after the hc read
-            if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+            if (!read_q8 && need_in_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
@@ -166,7 +167,7 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView& 
     } else {
     {
         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
-        if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+        if (!read_q8 && need_in_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
@@ -271,10 +272,10 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView& 
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         stamp(cur_step, 12);
         gated_merge = !st.kv_rot && !st.kv_hybrid;
-        attn_q8 = gated_merge;
+        attn_q8 = gated_merge && wo->native_data != nullptr;
         qsa_dec_attn_seg(v_.qcur_, seg_tab, qsa_kv_mode_code(st), v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_,
                          v_.attn_, n, cs, gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                         gated_merge ? v_.xq_ : nullptr);
+                         attn_q8 ? v_.xq_ : nullptr);
     } else {
     {
         {
@@ -296,7 +297,7 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView& 
     // directly with inline q8_1 quantization and zero FWHT launches.
     gated_merge = !st.kv_rot && !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
     chunk_attn = gated_merge || (fused_4b && qsa_dec_attn_supported(pools, s));
-    attn_q8 = gated_merge;
+    attn_q8 = gated_merge && wo->native_data != nullptr;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (chunk_attn)
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
