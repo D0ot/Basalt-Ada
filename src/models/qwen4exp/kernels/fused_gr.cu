@@ -154,6 +154,7 @@ struct GrMulti {
     float* xn;
     int T;
 };
+static_assert(sizeof(GrMulti) <= 4096, "GrMulti fits CUDA constant parameter bank");
 
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
 __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
@@ -604,31 +605,36 @@ int down_chunk(bool staged, int* tile_out) {
             // whose opt-in is below that (or that reports none) slices the tokens; the down kernel's outputs (lo,
             // inject_out) are strictly per-token, so the chunk boundaries are safe, and the up kernel below still sees
             // every token of the batch in one launch.
-            const int tv = 2560;
-            tile[dev] = tv;
-            int want = (int) (kFusedGrMaxT * tv * sizeof(float));
-            if (optin > 0 && want > optin) want = optin;
-            gr_opt_in(gr_down_multi_kernel<2560>, want, optin);
-            int want_staged = (int) (2 * kFusedGrMaxT * H_TILE * sizeof(float));
-            if (optin > 0 && want_staged > optin) want_staged = optin;
-            gr_opt_in(gr_down_staged_kernel<>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 2>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 3>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 4>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 5>, want_staged, optin);
-            gr_opt_in(gr_down_staged_kernel<6>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<6, 2>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<6, 3>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<6, 4>, want_staged, optin);
-            gr_opt_in(gr_down_staged_deep_kernel<6, 5>, want_staged, optin);
-            cudaGetLastError();      // drop any error of a card that reports no opt-in
             int per_block = 0;
             cudaDeviceGetAttribute(&per_block, cudaDevAttrMaxSharedMemoryPerBlock, dev);
-            const int usable = optin > 0 ? optin : per_block;
+            const int raw_usable = optin > 0 ? optin : per_block;
+            const int usable = raw_usable > 4096 ? (raw_usable - 1024) : raw_usable;
+            const int tv = 2560;
+            tile[dev] = tv;
             const int capacity = usable / (int) (tv * sizeof(float));
             chunk[dev] = capacity < 1 ? 1 : (capacity > kFusedGrMaxT ? kFusedGrMaxT : capacity);
             const int capacity_staged = usable / (int) (2 * H_TILE * sizeof(float));
             chunk_staged[dev] = capacity_staged < 1 ? 1 : (capacity_staged > kFusedGrMaxT ? kFusedGrMaxT : capacity_staged);
+            const int want_8 = (int) (8 * tv * sizeof(float));
+            const int want = chunk[dev] * (int) (tv * sizeof(float));
+            const int want_1280 = (int) (kFusedGrMaxT * 1280 * sizeof(float));
+            gr_opt_in(gr_down_multi_kernel<2560, 8>, optin > 0 && want_8 > usable ? usable : want_8, optin);
+            gr_opt_in(gr_down_multi_kernel<2560, kFusedGrMaxT>, want, optin);
+            if (want_1280 <= usable) gr_opt_in(gr_down_multi_kernel<1280, kFusedGrMaxT>, want_1280, optin);
+            const int want_staged_8 = (int) (2 * 8 * H_TILE * sizeof(float));
+            const int want_staged = chunk_staged[dev] * (int) (2 * H_TILE * sizeof(float));
+            const int ws8 = optin > 0 && want_staged_8 > usable ? usable : want_staged_8;
+            gr_opt_in(gr_down_staged_kernel<kFusedGrMaxT>, want_staged, optin);
+            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 2>, want_staged, optin);
+            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 3>, want_staged, optin);
+            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 4>, want_staged, optin);
+            gr_opt_in(gr_down_staged_deep_kernel<kFusedGrMaxT, 5>, want_staged, optin);
+            gr_opt_in(gr_down_staged_kernel<8>, ws8, optin);
+            gr_opt_in(gr_down_staged_deep_kernel<8, 2>, ws8, optin);
+            gr_opt_in(gr_down_staged_deep_kernel<8, 3>, ws8, optin);
+            gr_opt_in(gr_down_staged_deep_kernel<8, 4>, ws8, optin);
+            gr_opt_in(gr_down_staged_deep_kernel<8, 5>, ws8, optin);
+            cudaGetLastError();      // drop any error of a card that reports no opt-in
             attr[dev].store(true, std::memory_order_release);
         }
     }
@@ -646,23 +652,31 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     const bool staged = variant >= kHcStaged;
     int tv = 2560;
     const int chunk_tok = down_chunk(staged, &tv);
-    const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
-    for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
-        const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
-        GrMulti c{};
-        if (ct == n_tok) {
-            c = m;
-        } else {
-            c.xn = m.xn + (size_t) c0 * D;
-            c.T = ct;
-            for (int k = 0; k < ct; ++k) c.a[k] = m.a[c0 + k];
-        }
-        const size_t smem = (size_t) ct * per_tok;
-        const dim3 dg(DOWN_BLOCKS + 1), db(THREADS);
-        if (staged) {
-            launch_staged<kFusedGrMaxT>(3, c, dg, smem, st);   // three weight tiles in flight per warp
-        } else {
-            launch_pdl(gr_down_multi_kernel<2560>, dg, db, smem, st, c);
+    const dim3 dg(DOWN_BLOCKS + 1), db(THREADS);
+    if (!staged && n_tok > chunk_tok && chunk_tok >= 8) {
+        // TILEV=1280 fits all 9..16 tokens in <= 80 KiB (one single weight read, bitwise equal to gr_down_kernel)
+        const size_t smem1280 = (size_t) n_tok * 1280 * sizeof(float);
+        launch_pdl(gr_down_multi_kernel<1280, kFusedGrMaxT>, dg, db, smem1280, st, m);
+    } else {
+        const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
+        for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
+            const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
+            GrMulti c{};
+            if (ct == n_tok) {
+                c = m;
+            } else {
+                c.xn = m.xn + (size_t) c0 * D;
+                c.T = ct;
+                for (int k = 0; k < ct; ++k) c.a[k] = m.a[c0 + k];
+            }
+            const size_t smem = (size_t) ct * per_tok;
+            if (staged) {
+                if (ct <= 8) launch_staged<8>(3, c, dg, smem, st);
+                else launch_staged<kFusedGrMaxT>(3, c, dg, smem, st);
+            } else {
+                if (ct <= 8) launch_pdl(gr_down_multi_kernel<2560, 8>, dg, db, smem, st, c);
+                else launch_pdl(gr_down_multi_kernel<2560, kFusedGrMaxT>, dg, db, smem, st, c);
+            }
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
@@ -731,9 +745,13 @@ __global__ void __launch_bounds__(THREADS) gr_down_gen_kernel(GrMulti m, int n, 
     for (int t = 0; t < kFusedGrMaxT; ++t) acc[t] = 0.0f;
     for (int j = lane; j < d_tot / 8; j += 32) {
         const uint4 w = __ldg(w4 + j);
-        for (int t = 0; t < m.T; ++t) acc[t] += dot8(w, m.xn + (size_t) t * d_tot + j * 8);
+#pragma unroll
+        for (int t = 0; t < kFusedGrMaxT; ++t)
+            if (t < m.T) acc[t] += dot8(w, m.xn + (size_t) t * d_tot + j * 8);
     }
-    for (int t = 0; t < m.T; ++t) {
+#pragma unroll
+    for (int t = 0; t < kFusedGrMaxT; ++t) {
+        if (t >= m.T) break;
         const float v = warp_sum(acc[t]);
         if (lane == 0) {
             if (inject_block) {
@@ -761,9 +779,13 @@ __global__ void __launch_bounds__(THREADS) gr_up_gen_kernel(GrMulti m, int n, in
         for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
         for (int j = lane; j < lr / 8; j += 32) {
             const uint4 w = __ldg(w4 + j);
-            for (int k = 0; k < m.T; ++k) acc[k] += dot8(w, m.a[k].lo + j * 8);
+#pragma unroll
+            for (int k = 0; k < kFusedGrMaxT; ++k)
+                if (k < m.T) acc[k] += dot8(w, m.a[k].lo + j * 8);
         }
-        for (int k = 0; k < m.T; ++k) {
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            if (k >= m.T) break;
             const float v = warp_sum(acc[k]);
             if (lane == 0) {
                 const float x = m.xn[(size_t) k * d_tot + i];
@@ -793,17 +815,7 @@ std::atomic<int> g_variant[64];
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
-    if (n_tok > kFusedGrMaxT && n_tok <= 2 * kFusedGrMaxT && a != nullptr && xn_scratch != nullptr) {
-        const auto& geo = basalt::core::active_geometry();
-        const size_t xn_stride = (size_t) geo.hc * (size_t) geo.n_embd;
-        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
-            const int chunk = std::min(kFusedGrMaxT, n_tok - t0);
-            fused_gr_read_multi(a + t0, chunk, xn_scratch + (size_t) t0 * xn_stride, stream,
-                                t0 == 0 ? stamp_buf : nullptr, stamp_i0);
-        }
-        return;
-    }
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
+    if (n_tok < 1 || n_tok > kFusedGrMaxT || a == nullptr || xn_scratch == nullptr) {
         basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments");
         std::exit(1);
     }

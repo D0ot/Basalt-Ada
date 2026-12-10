@@ -43,11 +43,11 @@ struct FusedGrArgs {
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 void fused_gr_read(const FusedGrArgs& a, void* stream);
 
-/// The same read for up to 8 tokens that share the weights (a verify window): the weights are read
+/// The same read for up to 16 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
 /// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
 /// token's outputs are bitwise `fused_gr_read(a[t])`.
-constexpr int kFusedGrMaxT = 8;
+constexpr int kFusedGrMaxT = 16;
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
@@ -61,7 +61,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
 /// one block per token and stream, then the plain down projection) and staged (split's norm, and the down
 /// projection's activations staged ahead by cp.async, two half-stream tiles in flight, bank-conflict-free).
 /// `fused_gr_check` runs all of them and the single-token read on the current card with random weights and inputs
-/// (1..8 tokens, with and without the pending write) and from then on uses there the newest one that agrees with the
+/// (1..16 tokens, with and without the pending write) and from then on uses there the newest one that agrees with the
 /// plain read bit for bit.  It runs once per card (Verifier::init calls it) and prints which one runs.  On a card it
 /// has not checked, `fused_gr_variant` is the plain read.
 void fused_gr_check();

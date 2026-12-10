@@ -100,7 +100,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     }
     const size_t xq_row_bytes = (size_t) (N / 32) * 36;
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr, bool xq_ieee = false) {
-        static_assert(kBatchVerifyMaxT <= 2 * kFusedGrMaxT, "batch verify window fits 2-beat fused_gr_read_multi");
+        static_assert(kBatchVerifyMaxT <= kFusedGrMaxT, "batch verify window fits single-beat fused_gr_read_multi");
         FusedGrArgs fa[kBatchVerifyMaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];

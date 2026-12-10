@@ -3,7 +3,7 @@
 //
 //   1. hc8_gr_read_multi (what fused_gr_read, fused_gr_read_multi and gr_read run for such matrices) against
 //      fused_gr_read_multi on the bf16 matrices (the error the copies add) and on the copies dequantized to bf16 (the
-//      kernels' own error), 1..8 tokens, with and without the pending write and the injection; every token's outputs
+//      kernels' own error), 1..16 tokens, with and without the pending write and the injection; every token's outputs
 //      bitwise the same whatever the token count and column; gr_read bitwise the one-token read.
 //   2. Gemm::bf16_w (the prompt path's product on a copy) against Gemm::bf16 on the bf16 matrix and against a
 //      double-precision product with the copy's exact values, on the prompt path's hc shapes, with a scratch that holds
@@ -71,7 +71,7 @@ void expect(bool ok, const char* what) {
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = 8;
+    const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = K::kFusedGrMaxT;
     const float EPS = 1e-6f;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < n[k]; ++i) { e[0][k].add(h0[k][i], h1[k][i]); e[1][k].add(h0[k][i], h2[k][i]); }
             }
             (void) dev;
-            std::printf("read, 8 tokens, %s, %s:\n", apply ? "pending write" : "no write", inject ? "injection" : "no injection");
+            std::printf("read, %d tokens, %s, %s:\n", TM, apply ? "pending write" : "no write", inject ? "injection" : "no injection");
             for (int k = 0; k < 5; ++k) {
                 if (k == 2 && !inject) continue;
                 std::printf("  %-6s vs bf16: max abs %.3e (rel to max %.3e) | vs dequantized copy: max abs %.3e (rel %.3e)\n",
@@ -176,7 +176,9 @@ int main(int argc, char** argv) {
                 expect(e[0][k].rel() < 5e-2, "the 8-bit read against bf16");
             }
             // every token's outputs the same bits whatever the token count and column
-            const std::vector<std::vector<int>> sets = {{0}, {5}, {7, 2, 4}, {3, 1}, {6, 0, 2, 5, 1, 7, 4}};
+            const std::vector<std::vector<int>> sets = {{0}, {5}, {7, 2, 4}, {3, 1}, {6, 0, 2, 5, 1, 7, 4},
+                                                        {11, 3, 15, 0, 8, 12, 1, 14, 6, 9},
+                                                        {15, 13, 11, 9, 7, 5, 3, 1, 14, 12, 10, 8, 6, 4, 2}};
             bool same = true;
             for (const auto& s : sets) {
                 run(0, o[2], s, apply, inject);
@@ -223,13 +225,15 @@ int main(int argc, char** argv) {
         run2048(o[0], all, true, o[0].xn);
         const std::vector<float> ref_mix = get(o[0].mix, (size_t) TM * N2);
         const std::vector<float> ref_lo = get(o[0].lo, (size_t) TM * LR2);
-        run2048(o[2], {5, 1, 7, 0}, true, o[2].xn);
-        const std::vector<float> sub_mix = get(o[2].mix, (size_t) TM * N2);
-        const std::vector<float> sub_lo = get(o[2].lo, (size_t) TM * LR2);
         bool ok2 = true;
-        for (int t : {5, 1, 7, 0}) {
-            ok2 = ok2 && std::memcmp(sub_mix.data() + t * N2, ref_mix.data() + t * N2, N2 * 4) == 0;
-            ok2 = ok2 && std::memcmp(sub_lo.data() + t * LR2, ref_lo.data() + t * LR2, LR2 * 4) == 0;
+        for (const auto& sub2048 : std::vector<std::vector<int>>{{5, 1, 7, 0}, {14, 5, 11, 1, 15, 7, 9, 0, 12, 3, 8, 10}}) {
+            run2048(o[2], sub2048, true, o[2].xn);
+            const std::vector<float> sub_mix = get(o[2].mix, (size_t) TM * N2);
+            const std::vector<float> sub_lo = get(o[2].lo, (size_t) TM * LR2);
+            for (int t : sub2048) {
+                ok2 = ok2 && std::memcmp(sub_mix.data() + t * N2, ref_mix.data() + t * N2, N2 * 4) == 0;
+                ok2 = ok2 && std::memcmp(sub_lo.data() + t * LR2, ref_lo.data() + t * LR2, LR2 * 4) == 0;
+            }
         }
         run2048(o[2], {3}, true, nullptr);
         const std::vector<float> noxn_mix = get(o[2].mix + 3 * N2, N2);
@@ -281,7 +285,7 @@ int main(int argc, char** argv) {
                 cudaMemcpy(hq_r.data(), dxq_ref, hq_r.size(), cudaMemcpyDeviceToHost);
                 flag = flag && std::memcmp(hq_f.data(), hq_r.data(), hq_f.size()) == 0;
 
-                for (const auto& sub : std::vector<std::vector<int>>{{0}, {6, 2}, {5, 1, 7, 0}}) {
+                for (const auto& sub : std::vector<std::vector<int>>{{0}, {6, 2}, {5, 1, 7, 0}, {13, 2, 15, 8, 0, 11, 4, 9, 14, 1, 12}}) {
                     run2048_q8(o[2], dxq_fused, sub, true, (sub.size() == 1 ? nullptr : o[2].xn), inject != 0, ieee);
                     std::vector<uint8_t> hq_sub((size_t) TM * xq_row);
                     cudaMemcpy(hq_sub.data(), dxq_fused, hq_sub.size(), cudaMemcpyDeviceToHost);
@@ -405,7 +409,7 @@ int main(int argc, char** argv) {
             return total * 1e3 / iters;
         };
         const double b8 = (double) (vd.bytes + vu.bytes + vi.bytes), b16 = (double) (wd.size() + wu.size() + wi.size()) * 2;
-        for (int T : {1, 3, 8}) {
+        for (int T : {1, 3, 8, 12, 16}) {
             K::FusedGrArgs a[2][K::kFusedGrMaxT];
             for (int w = 0; w < 2; ++w)
                 for (int t = 0; t < T; ++t) {
@@ -441,7 +445,7 @@ int main(int argc, char** argv) {
             const size_t xq_row = K::native_q8_1_bytes(N2, 1);
             uint8_t* dxq2 = nullptr;
             cudaMalloc((void**) &dxq2, (size_t) TM * xq_row);
-            for (int T : {1, 2, 4, 8}) {
+            for (int T : {1, 2, 4, 8, 12, 16}) {
                 K::FusedGrArgs a2[K::kFusedGrMaxT], a2_q8[K::kFusedGrMaxT];
                 for (int t = 0; t < T; ++t) {
                     K::FusedGrArgs& x = a2[t];
