@@ -151,23 +151,23 @@ int main() {
 
     // 9. Startup active overrides summary (silent when clean, deterministic when set).
     unset_env(kVar);
-    unset_env("BASALT_HC8_ATTN_Q8");
+    unset_env("BASALT_DEC_MOE_GLUE");
     unset_env("BASALT_HC8_FFN_Q8");
     env_bump_epoch_for_testing();
     const std::string clean = active_engine_env_overrides();
-    set_env("BASALT_HC8_ATTN_Q8", "0");
+    set_env("BASALT_DEC_MOE_GLUE", "0");
     set_env("BASALT_HC8_FFN_Q8", "false");
     set_env("BASALT_BF16_MMA", "1");
     set_env("BASALT_QSA_DEC_TC", "1");
     set_env("BASALT_NVFP4_VBIAS", "0");
     const std::string active = active_engine_env_overrides();
-    check(active.find("BASALT_HC8_ATTN_Q8=0") != std::string::npos &&
+    check(active.find("BASALT_DEC_MOE_GLUE=0") != std::string::npos &&
           active.find("BASALT_HC8_FFN_Q8=false") != std::string::npos &&
           active.find("BASALT_BF16_MMA=1") != std::string::npos &&
           active.find("BASALT_QSA_DEC_TC=1") != std::string::npos &&
           active.find("BASALT_NVFP4_VBIAS=0") != std::string::npos,
           "active_engine_env_overrides lists user-set engine variables");
-    unset_env("BASALT_HC8_ATTN_Q8");
+    unset_env("BASALT_DEC_MOE_GLUE");
     unset_env("BASALT_HC8_FFN_Q8");
     unset_env("BASALT_BF16_MMA");
     unset_env("BASALT_QSA_DEC_TC");

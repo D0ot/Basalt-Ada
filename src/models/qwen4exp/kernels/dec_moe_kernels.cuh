@@ -114,11 +114,10 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     } else {
         const long long i = (long long) (blockIdx.x - 1) * kDmThreads + tid;
         const long long nv = (long long) a.n_tok * a.n_embd;
-        void* xq = plan ? a.xq : a.xq_pub;
+        void* xq = (plan || a.skip_xq) ? a.xq : a.xq_pub;
         if (i < nv) {   // n_embd is a multiple of 256: whole warps
-            const float xi = a.x[i];
-            if (plan || npeers > 0 || a.rows) q8_1_store(xi, (block_q8_1*) xq, i);
-            if (pub && s_ncpu > 0) a.x_m[i] = xi;
+            if (!a.skip_xq && (plan || npeers > 0 || a.rows)) q8_1_store(a.x[i], (block_q8_1*) xq, i);
+            if (pub && s_ncpu > 0) a.x_m[i] = a.x[i];
         }
         if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
             __shared__ float s_gp[kDmThreads / 32];

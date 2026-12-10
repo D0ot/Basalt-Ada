@@ -92,12 +92,21 @@ inline bool hc8_inline_q8_enabled() {
     return latch.get();
 }
 
-// BASALT_HC8_FFN_Q8 (default 1): fuse inline IEEE block_q8_1 quantization into hc8_up on Half-1 (MoE FFN, writing
-// v_.nat_xq_) and unlock 40-layer dec_moe_glue on NE=256 (eliminating 2 dm_route_kernel launches + 2 inter-stream
-// event waits per layer); set BASALT_HC8_FFN_Q8=0 for zero-rebuild A/B ablation against the v11 route+grouped path.
+// BASALT_HC8_FFN_Q8 (default 1): fuse inline IEEE block_q8_1 quantization into the Half-1 MoE FFN read (hc8_up_q8
+// or hc_fused_a3b, writing v_.nat_xq_). Set BASALT_HC8_FFN_Q8=0 to fall back to FP32 mixed + dm_route q8_1.
 inline bool hc8_ffn_q8_enabled() {
     static basalt::platform::EnvLatch latch([] {
         return basalt::platform::env_bool("BASALT_HC8_FFN_Q8", true);
+    });
+    return latch.get();
+}
+
+// BASALT_DEC_MOE_GLUE (default 1): fuse CUDA0 VRAM group planning and peer/CPU ring publication into dec_moe_glue
+// when Half-1 writes inline IEEE block_q8_1 rows; set BASALT_DEC_MOE_GLUE=0 to ablate dec_moe_glue independently
+// while preserving Half-1 inline IEEE q8_1 (dm_route skips redundant re-quantization via DmRouteArgs::skip_xq).
+inline bool dec_moe_glue_enabled() {
+    static basalt::platform::EnvLatch latch([] {
+        return basalt::platform::env_bool("BASALT_DEC_MOE_GLUE", true);
     });
     return latch.get();
 }

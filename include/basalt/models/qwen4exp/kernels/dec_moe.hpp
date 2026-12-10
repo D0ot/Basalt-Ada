@@ -65,6 +65,9 @@ struct DmRouteArgs {
     /// the ring (header, mapped rows through `xq_pub`, doorbells), e.g. on a side stream beside a mode-1 launch
     int mode = 0;
     void* xq_pub = nullptr;          ///< device scratch like xq (mode 2)
+    /// True when `xq` already holds IEEE block_q8_1 rows from the Half-1 HC read: mode 1 launches 1 CTA (plan
+    /// only), and mode 0/2 copies mapped `xq_m` directly from `xq` without re-quantizing `x`.
+    bool skip_xq = false;
     const uint16_t* sh_gw = nullptr; ///< device: the shared expert's BF16 gate row (n_embd), or null
     float* sh_part = nullptr;        ///< device: its gate's partial sums, n_embd / 256 per token in order
     unsigned long long* stats = nullptr;   ///< DM_WAIT_STATS (kDmStatWords, device) or null: the doorbell's time

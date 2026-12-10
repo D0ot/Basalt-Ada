@@ -252,18 +252,20 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     // the ring on its own stream, forked after the router, joined where the side branch is
     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
     ring_fork = pk_ring;
-    const bool can_gr1_q8 = !dec_hc_ffn && (N % 32 == 0) && v_.nat_xq_ != nullptr && hc8_ffn_q8_enabled();
-    const bool can_hcf1_q8 = dec_hc_ffn && NE == 256 && v_.nat_xq_ != nullptr && hc_fused_q8_rows_ok();
+    const bool ffn_inline_q8 = hc8_ffn_q8_enabled();
+    const bool can_gr1_q8 = !dec_hc_ffn && (N % 32 == 0) && v_.nat_xq_ != nullptr && ffn_inline_q8;
+    const bool can_hcf1_q8 = dec_hc_ffn && NE == 256 && v_.nat_xq_ != nullptr && hc_fused_q8_rows_ok() && ffn_inline_q8;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
-    if (pk_ring && v_.dm_->ptab0 != nullptr && router_multi &&
+    if (dec_moe_glue_enabled() && pk_ring && v_.dm_->ptab0 != nullptr && router_multi &&
         ((dec_hc_ffn && NE == 512 && hc_fused_q8_rows_ok()) || ((can_hcf1_q8 || can_gr1_q8) && NE == 256))) {
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
-    const bool gr1_q8 = can_gr1_q8 && (glue_on || (!dm && basalt::kernels::cpu::expert_layout().native));
-    const bool hcf1_q8 = can_hcf1_q8 && (glue_on || (!dm && basalt::kernels::cpu::expert_layout().native));
+    const bool native_pack = basalt::kernels::cpu::expert_layout().native;
+    const bool gr1_q8 = can_gr1_q8 && (dm || native_pack);
+    const bool hcf1_q8 = can_hcf1_q8 && (dm || native_pack);
     // the read's router items also dot the shared expert's gate input and write its q8_1 rows (hc_fused_read only):
     // on !dec_hc_ffn, shared_expert_multi runs concurrently on sh_stream using its own disjoint v_.sh_xq_ scratch.
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
@@ -365,6 +367,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
+        ra.skip_xq = gr1_q8 || hcf1_q8;
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // counted when hc_fused_read runs the 512-expert router concurrently; direct after standalone router
             const bool counted_pub = routed;
