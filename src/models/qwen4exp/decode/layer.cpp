@@ -218,7 +218,8 @@ const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = 
 const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    basalt::kernels::SForm f_qkv, f_gate, f_out;    Planes p_qkv, p_gate, p_out;
     if (!prep_proj(*w_qkv, f_qkv, p_qkv, v.name("attn_qkv.weight"), err)) return false;
     if (!prep_proj(*w_gate, f_gate, p_gate, v.name("attn_gate.weight"), err)) return false;
-    if (!prep_proj(*w_out, f_out, p_out, v.name("ssm_out.weight"), err)) return false;    using namespace basalt::kernels;
+    if (!prep_proj(*w_out, f_out, p_out, v.name("ssm_out.weight"), err)) return false;
+    using namespace basalt::kernels;
 // ---- 1. the activation, in EVERY format a weight on this layer might ask for.  BOTH quantized images are
 //         produced, because which one is wanted is a property of the TENSOR and the pack mixes them by
 //         layer - producing only the "right" one is how the per-role assumption gets baked back in.

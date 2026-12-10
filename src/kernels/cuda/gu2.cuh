@@ -545,7 +545,7 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 // Before its wait a kernel reads only the plan (written before the gate/up kernel) and the weights.
 __device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
 
-__device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
+[[maybe_unused]] __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
     for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
 }
 

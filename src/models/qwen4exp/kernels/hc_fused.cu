@@ -64,8 +64,8 @@ constexpr int CN_SWB = 4 * CN_SB;              // scale bytes per warp's four ro
 constexpr int CN_SWT = 384;                    // tensor copies: a warp's scales on their own 128-byte aligned run
 constexpr int CN_XOFF = CN_WB + WARPS * CN_SWT; // x after the weights and scales
 constexpr int CN_MIN_NU = N / 32;              // up slices of 32 columns at most
-constexpr int CN_PART = MAXT * CN_HS * CN_ROWS;   // floats of the dot products
-constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squares
+[[maybe_unused]] constexpr int CN_PART = MAXT * CN_HS * CN_ROWS;   // floats of the dot products
+[[maybe_unused]] constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squares
 static_assert(LR % CN_RG == 0 && CN_W % 256 == 0 && CN_XOFF % 16 == 0 && CN_SWT >= CN_SWB && CN_SWT % 128 == 0 &&
               CN_WB % 128 == 0 && (4 * CN_W) % 128 == 0, "cn geometry");
 static_assert(CN_XOFF + MAXT * CN_W * 4 <= SMEM, "cn item fits");
@@ -196,7 +196,7 @@ static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on
 
 // ---------------------------------------------------------------- primitives
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
-__device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
+[[maybe_unused]] __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -204,14 +204,14 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
     (void) bar; (void) count;
 #endif
 }
-__device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
+[[maybe_unused]] __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
 #else
     (void) bar; (void) bytes;
 #endif
 }
-__device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
+[[maybe_unused]] __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned done = 0;
     while (!done) {
@@ -222,14 +222,14 @@ __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
     (void) bar; (void) ph;
 #endif
 }
-__device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
+[[maybe_unused]] __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(bar)) : "memory");
 #else
     (void) bar;
 #endif
 }
-__device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
+[[maybe_unused]] __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
@@ -238,7 +238,7 @@ __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned by
 #endif
 }
 // A 2D tensor copy (box of the map) at element coordinates (x, y) into shared memory, completing on bar.
-__device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* map, int x, int y, uint64_t* bar) {
+[[maybe_unused]] __device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* map, int x, int y, uint64_t* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(smem_u32(bar))
@@ -247,7 +247,7 @@ __device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* map, int x,
     (void) dst; (void) map; (void) x; (void) y; (void) bar;
 #endif
 }
-__device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, int x, int y, int z, uint64_t* bar) {
+[[maybe_unused]] __device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, int x, int y, int z, uint64_t* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(smem_u32(bar))
@@ -256,7 +256,7 @@ __device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, int x,
     (void) dst; (void) map; (void) x; (void) y; (void) z; (void) bar;
 #endif
 }
-__device__ __forceinline__ void tma_4d(void* dst, const CUtensorMap* map, int x, int y, int z, int w, uint64_t* bar) {
+[[maybe_unused]] __device__ __forceinline__ void tma_4d(void* dst, const CUtensorMap* map, int x, int y, int z, int w, uint64_t* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(w), "r"(smem_u32(bar))
@@ -322,7 +322,7 @@ __device__ __forceinline__ void cta_signal(unsigned* ctr, int tid) {
     if (tid == 0) asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(ctr) : "memory");
 }
 // fence false: the acquire load and the barrier order the CTA's later accesses (no full fence)
-__device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, int tid, bool fence = true) {
+[[maybe_unused]] __device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, int tid, bool fence = true) {
     if (tid == 0) {
         while (ld_acquire(ctr) < target) {}
         if (fence) __threadfence();
@@ -690,7 +690,7 @@ __device__ __forceinline__ int up_smem_bytes(int nc) {
 
 // Thread 0: the slice's 8-bit rows (32 slots per stream from column c0; slots past the slice hold other columns or
 // zeros) and their scales in up_smem's chunk layout, completing on bar.
-__device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm, uint64_t* bar) {
+[[maybe_unused]] __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm, uint64_t* bar) {
     mbar_expect_tx(bar, UPCM + HC * UPCM_SL * SU8 * 2);
     tma_4d(smem, &tm[0], 0, sl.c0, 0, 0, bar);
     tma_3d(sc, &tm[1], 0, sl.c0, 0, bar);
@@ -879,7 +879,7 @@ __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
 // and 24 zeros - for every row and token at once; the xor trees run 16 values at a time (warp_sum16_ftz).
 // `sh`: one row more at wsm, the shared expert's gate input, whose dot gives gate_sh (shared_expert_multi's sigmoid).
 template <int T, int RMAX = RT_MAX_ROWS>
-__device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
+[[maybe_unused]] __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
                                float* partials /* [RMAX * T][WARPS] */, unsigned long long* lg64, unsigned tag,
                                bool sh) {
     const int lane = tid & 31, warp = tid >> 5, ne = e1 - e0, nr = ne + (sh ? 1 : 0);
@@ -1063,7 +1063,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
 
 // One copy of the top-10's code for the item and its dry run, so the dry run loads the code the item runs.
 template <bool DBG>
-__device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
+[[maybe_unused]] __device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
                                            unsigned long long* dbg, int b, const unsigned long long* tg,
                                            unsigned tag) {
     hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag);
@@ -1086,7 +1086,7 @@ struct Items {
     }
 };
 
-constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per warp
+[[maybe_unused]] constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per warp
 
 template <int T, bool DBG>
 __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {

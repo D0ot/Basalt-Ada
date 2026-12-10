@@ -1949,7 +1949,7 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
 }
 
 template<typename Weight, int Qi>
-void small_f32(const void* weights, const float* x, void* scratch_q8_1,
+[[maybe_unused]] void small_f32(const void* weights, const float* x, void* scratch_q8_1,
                float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 32);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");

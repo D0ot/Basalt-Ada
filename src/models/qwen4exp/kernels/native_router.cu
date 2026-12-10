@@ -104,7 +104,11 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
 // and warp butterfly reductions of `route<ITEMS, TOPK>` so every token's ids and weights are bit-identical.
 constexpr unsigned kRouteWarpsPerCta = 8;
 template <int ITEMS, int TOPK = 10>
+#if BASALT_CUDA_CC >= 90
 __launch_bounds__(256, 8)
+#else
+__launch_bounds__(256)
+#endif
 __global__ void route_warps(const float* __restrict__ logits, int32_t* __restrict__ ids,
                             float* __restrict__ weights, int n_tok) {
     pdl_wait();

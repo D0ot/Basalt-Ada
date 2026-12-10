@@ -31,7 +31,7 @@
 namespace basalt::kernels {
 namespace {
 
-void check(const char* what) {
+[[maybe_unused]] void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
@@ -1487,7 +1487,7 @@ template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; appl
 // Down formats whose row is K = 40 calls (n_ff 640): IQ4_NL, Q5_1 and Q5_0 (32-value blocks, two calls) and NVFP4
 // (64-value blocks, four): eight lanes a row.  MXFP4 takes the generic down path.
 template<int TD> inline constexpr bool kDown40 = TD == 20 || TD == 40 || TD == 7 || TD == 6;
-__host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6; }
+[[maybe_unused]] __host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6; }
 
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
@@ -3131,12 +3131,12 @@ __global__ void dequant_gu_kernel(int ty, int ty_u, const void* __restrict__ gat
 
 // the types dq_dispatch dequantizes; every host entry point accepts them for every role, and a down-only format
 // (e.g. Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
-bool is_iq(int t) {
+[[maybe_unused]] bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 19 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 8 || t == 39 || t == 40 || t == 46;
 }
 // values per block of the types the grouped expert kernels take (0 = none)
-int gu_qk(int t) {
+[[maybe_unused]] int gu_qk(int t) {
     switch (t) {
 #define QK_CASE(T) case T: return Fmt<T>::qk;
         GU_FMTS(QK_CASE)
@@ -3144,7 +3144,7 @@ int gu_qk(int t) {
         default: return 0;
     }
 }
-int d_qk(int t) {
+[[maybe_unused]] int d_qk(int t) {
     switch (t) {
 #define QK_CASE(T) case T: return Fmt<T>::qk;
         D_FMTS(QK_CASE)
@@ -3154,28 +3154,28 @@ int d_qk(int t) {
 }
 
 // The per-column kernels instead of the ones that decode a weight part once for every column (the same bits; tests)
-bool g_old_kernels = false;
+[[maybe_unused]] bool g_old_kernels = false;
 // native_expert_grouped's launches before the group stride and the fused SwiGLU (native_grouped_set_v1; tests): also
 // the warp-a-row down kernel instead of native_down_sub8_kernel (the same bits)
-bool g_grouped_v1 = false;
+[[maybe_unused]] bool g_grouped_v1 = false;
 // 64-bit i-quant codebook tables staged into shared memory
-constexpr bool g_stage_grid = true;
+[[maybe_unused]] constexpr bool g_stage_grid = true;
 // five or six columns in one pass of six rather than of eight (the same bits)
-constexpr bool g_nc6 = true;
+[[maybe_unused]] constexpr bool g_nc6 = true;
 // the grouped gate/up kernel reads the group's activations from global memory (the same bits as staging them)
-constexpr bool g_gu_stage = false;
+[[maybe_unused]] constexpr bool g_gu_stage = false;
 // the grid formats' gate/up rows two a warp (native_gu2_kernel), and the SwiGLU pass inside the down kernel
 // (native_down2_kernel); native_grouped_set_gu2 sets it for tests.  The same bits.
-int g_gu2 = 2;
+[[maybe_unused]] int g_gu2 = 2;
 // the most block rows a grouped call launches when its caller leaves grid_groups to it (more groups take the stride;
 // the same bits)
-constexpr int g_dec_gy = 24;
+[[maybe_unused]] constexpr int g_dec_gy = 24;
 // IQ3_XXS gate/up on int8 tensor cores (1), or only for the calls whose caller asks (2): off (0)
-constexpr int g_gu_mma = 0;
-thread_local int t_gu_mma_hint = 0;
+[[maybe_unused]] constexpr int g_gu_mma = 0;
+[[maybe_unused]] thread_local int t_gu_mma_hint = 0;
 // Whether native_gu_mma_kernel runs on the current device at L's shapes: int8 MMA with device code for it in this
 // build, n_embd in whole chunks (rows 4-byte aligned), the shared memory without opt-in
-bool gu_mma_usable(const NativeExpertLayout& L) {
+[[maybe_unused]] bool gu_mma_usable(const NativeExpertLayout& L) {
     if (L.n_embd <= 0 || L.n_embd % 512 != 0 || L.n_ff % kGmRows != 0 || gu_mma_smem(L.n_embd) > 48 * 1024)
         return false;
     static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
@@ -3193,13 +3193,13 @@ bool gu_mma_usable(const NativeExpertLayout& L) {
 }
 // iq_mmvq's IQ3_S calls of 2..8 columns with n_in % 512 == 0 on mmvq_iq3s_mma_kernel where the device runs it (the
 // same bits); iq_set_mmvq_mma turns it on for tests.
-bool g_mmvq_mma = false;
+[[maybe_unused]] bool g_mmvq_mma = false;
 // the fewest columns that take it
-int g_mmvq_mma_min_t = 4;
-std::atomic<long> g_mmvq_mma_launches{0};
+[[maybe_unused]] int g_mmvq_mma_min_t = 4;
+[[maybe_unused]] std::atomic<long> g_mmvq_mma_launches{0};
 // The current device's SM count if it runs mmvq_iq3s_mma_kernel (int8 MMA with device code for it in this build),
 // else 0; per device
-int mmvq_mma_sms() {
+[[maybe_unused]] int mmvq_mma_sms() {
     static int known[64] = {};   // 0 unknown, -1 no, else the SM count
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
@@ -3218,10 +3218,10 @@ int mmvq_mma_sms() {
 }
 // The single-matrix mmvq (128-thread blocks, one per 4 rows) does not stage the tables: the 2-8 KB per block cost
 // more than it saved there, while the grouped expert kernels gain (bitwise the same either way).
-constexpr bool g_stage_grid_mmvq = false;
+[[maybe_unused]] constexpr bool g_stage_grid_mmvq = false;
 
 template<int TY>
-void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
+[[maybe_unused]] void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                  cudaStream_t s) {
     if constexpr (TY == 21) {
         if (g_mmvq_mma && !g_old_kernels && ncols >= std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) && ncols <= kGmCols &&
@@ -3268,7 +3268,7 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
 #include "gu2.cuh"
 
 template<int TG>
-void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+[[maybe_unused]] void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                float* gate, float* up, bool allow_mma) {
     if constexpr (TG == 18) {
@@ -3396,7 +3396,7 @@ inline unsigned sub8_max_gy512(unsigned req_gy) noexcept {
 }
 
 template<int TD>
-void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+[[maybe_unused]] void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out, bool dep = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -3420,6 +3420,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 }  // namespace
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
+#if BASALT_CUDA_CC >= 90
 #include "nvfp4_grouped_mma.cuh"
 
 namespace {
@@ -3514,6 +3515,7 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
     else launch_down_stream<TY, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 }  // namespace
+#endif  // BASALT_CUDA_CC >= 90
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 int native_grouped_gu2() { return g_gu2; }

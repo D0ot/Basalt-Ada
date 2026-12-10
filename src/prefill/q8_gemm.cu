@@ -22,7 +22,7 @@ constexpr int BK = 128, ST = 2;
 constexpr int MAX_SEG = 3;
 
 template <int BT, int BR>
-constexpr int smem_bytes() {
+[[maybe_unused]] constexpr int smem_bytes() {
     return ST * BT * BK + ST * BR * BK + ST * 4 * BT * (int) sizeof(float) + ST * 4 * BR * (int) sizeof(__half) + 3 * ST * 8;
 }
 

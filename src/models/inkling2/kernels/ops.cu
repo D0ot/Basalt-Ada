@@ -30,7 +30,7 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
 }
 
-__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+[[maybe_unused]] __device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

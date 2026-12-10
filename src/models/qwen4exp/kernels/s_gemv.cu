@@ -31,7 +31,7 @@ __constant__ signed char kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                        1,   13,   25,  38,  53,  69,  89,  113};
 
 template <int CODE_BITS>
-__device__ __forceinline__ float decode(int code, int bias, int codebook) {
+[[maybe_unused]] __device__ __forceinline__ float decode(int code, int bias, int codebook) {
     if (codebook == (int) Codebook::Iq4Nl) return (float) kIq4Nl[code & 0x0F];
     return (float) (code + bias);       // the bias is applied to the CODE, in the integer domain
 }

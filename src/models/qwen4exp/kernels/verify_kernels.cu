@@ -30,7 +30,7 @@ constexpr int S = 128;          // GDN state size
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
 
-__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+[[maybe_unused]] __device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -397,8 +397,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
 // The lazy layers' items (layer-major), claimed from the epoch's lazy counter (line 10, reset by the begin kernel): every
 // item of the first `must_layers`, then more while *stop != stop_value.  A block claims only after that check, and
 // commits every item it claims.
-constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
-constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
+[[maybe_unused]] constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
+[[maybe_unused]] constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
 __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                   int must_layers, const uint32_t* stop,
                                                                   uint32_t stop_value, GdnLazyPf pf) {

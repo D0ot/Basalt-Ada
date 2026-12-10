@@ -20,7 +20,7 @@ __device__ __forceinline__ unsigned long long dm_clock() {
 
 // DM_WAIT_STATS: one layer's times (S[0] doorbell, S[1] CUDA0's work done, S[2] the peer landed, S[3] every
 // tier landed, S[4] the CPU pool landed) into the counters; one thread, after every time is stored
-__device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int layer) {
+[[maybe_unused]] __device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int layer) {
     const int np = plan->counts[2], nc = plan->counts[3];
     const unsigned long long tr = S[0], tc = S[1];
     const unsigned long long tp = np > 0 ? S[2] : tr, tl = (np > 0 || nc > 0) ? S[3] : tc;
@@ -43,7 +43,7 @@ __device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int la
 // ---------------------------------------------------------------- tier plan
 // Entry i (tid < n) of kind `want`: its group (distinct ids in routing order) and position.  s_* are block arrays.
 // Writes start[0..ng], and per entry pos[i] (its place in the entry list) for entries of kind `want`, -1 else.
-__device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_kind, int n, int want, int tid,
+[[maybe_unused]] __device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_kind, int n, int want, int tid,
                                          int32_t* s_first, int32_t* s_cnt, int32_t* s_gstart, int32_t* s_gidx,
                                          int32_t* s_pos, int32_t* start, int32_t* s_ng, int32_t* s_ne) {
     int first = tid, rank = 0, cnt = 0;
@@ -83,7 +83,7 @@ __device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_
 
 // dm_group's plan from a key array (the id of a device entry, -1 else; padded to a multiple of four) read four
 // entries at a time.  Leaves s_pos to the caller (no closing barrier): entry tid's place is s_gstart[first] + rank.
-__device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int tid, int32_t* s_first, int32_t* s_cnt,
+[[maybe_unused]] __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int tid, int32_t* s_first, int32_t* s_cnt,
                                               int32_t* s_gstart, int32_t* s_gidx, int32_t* start, int32_t* s_ng,
                                               int32_t* s_ne, int& first_out, int& rank_out) {
     static_assert(kDmCap == 128, "the scan takes four entries a lane");
@@ -155,7 +155,7 @@ __device__ __forceinline__ int dm_tier_rows(const DmRouteArgs& a, const int32_t*
         if (a.xres[q][e] >= 0) return 3 + q;
     return -1;
 }
-__device__ __forceinline__ int dm_tier(const DmRouteArgs& a, int32_t e) { return dm_tier_rows(a, a.res0, a.res1, e); }
+[[maybe_unused]] __device__ __forceinline__ int dm_tier(const DmRouteArgs& a, int32_t e) { return dm_tier_rows(a, a.res0, a.res1, e); }
 
 // The further peers' ring headers: each holds its own entries as kind 2 and every other GPU's as 0.
 __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const int32_t* kind, int n, int tid,
@@ -184,7 +184,7 @@ __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
 }
 
 // both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
-__device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
+[[maybe_unused]] __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
                               uint32_t ring, unsigned long long* S) {
     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
     while (!pd || !cd) {
@@ -366,7 +366,7 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
 // reads its rank, its group's size and whether it opens the group off that mask.  Group indices and starts come from
 // warp scans and the warp totals.  Entry order, group order and places are those of dm_group_keys.
 constexpr int kDmGlueExperts = 1024;   // expert ids the mask table covers
-constexpr int kDmGlueTokens = 16;      // tokens a mask holds
+[[maybe_unused]] constexpr int kDmGlueTokens = 16;      // tokens a mask holds
 
 template<int TG, int TU = TG>
 __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, NativeExpertLayout L,
@@ -487,7 +487,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
 }
 
 // co-resident blocks on the current device, an eighth of the SMs left to the side streams (shared expert, ring)
-template<int TG, int TU = TG> int dm_glue_blocks() {
+template<int TG, int TU = TG> [[maybe_unused]] int dm_glue_blocks() {
     static int b[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
@@ -723,7 +723,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     finish();
 }
 
-template<int TG> int dm_glue1_blocks() {
+template<int TG> [[maybe_unused]] int dm_glue1_blocks() {
     static int b[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
@@ -1123,7 +1123,7 @@ __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
 // dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
 // then the down phase of its down format.
 template<bool Q2 = false>
-__device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
+[[maybe_unused]] __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                                const DmWatch* watch = nullptr) {
     if (!dm_formats_built(L)) return;
@@ -1170,7 +1170,7 @@ __device__ __forceinline__ bool dm_arrive(unsigned int* arrive, unsigned int tar
 // The peer's grid barrier (the k-th waits for k * nb arrivals on `bar`): false when the window was aborted or released
 // meanwhile (block 0 watches the host's word, as in dm_wait_ge).  A block that gets false leaves the kernel; the
 // others follow at their next wait.
-__device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar, unsigned int target, int32_t* s_ok) {
+[[maybe_unused]] __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar, unsigned int target, int32_t* s_ok) {
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
@@ -1197,8 +1197,8 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
 
 // The peer's warm-up words (DmPeerArgs::arrive, zeroed per launch): the ring whose doorbell block 0 has seen, the
 // predictor's arrivals, the ring whose expert list is ready, its length, a sink for the touch loads.
-constexpr int kDmWarmGo = 3, kDmWarmArr = 4, kDmWarmRing = 5, kDmWarmN = 6, kDmWarmSink = 7;
-constexpr int kDmWarmTok = 5;   // tokens of a ring the predictor reads
+[[maybe_unused]] constexpr int kDmWarmGo = 3, kDmWarmArr = 4, kDmWarmRing = 5, kDmWarmN = 6, kDmWarmSink = 7;
+[[maybe_unused]] constexpr int kDmWarmTok = 5;   // tokens of a ring the predictor reads
 
 __device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(const volatile unsigned int*) p; }
 
@@ -1209,7 +1209,7 @@ __device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(
 // them in the L2.  Each part is skipped or cut short once the doorbell is in (kDmWarmGo).  Writes nothing the rings
 // read.  Not inlined: the rings' expert loop keeps its own register allocation.  `a` is taken by value: a reference to
 // the kernel parameter makes ptxas build a local copy that the non-inlined callee reads through an unset base.
-__device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_1* xq, int n_tok, int layer,
+[[maybe_unused]] __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_1* xq, int n_tok, int layer,
                                      uint32_t next, float* logits, unsigned long long* list, unsigned int ring_arrivals) {
     __shared__ int32_t s_last, s_go;   // block-uniform decisions (go moves while the block reads it)
     __shared__ unsigned int s_n;
@@ -1376,7 +1376,7 @@ __device__ __forceinline__ void dm_mix_rows_t(const uint8_t* w, size_t rb, int r
     }
 }
 
-__device__ __forceinline__ void dm_mix_rows(int type, const void* w, int rows, int n_in, const block_q8_1* x, int nt,
+[[maybe_unused]] __device__ __forceinline__ void dm_mix_rows(int type, const void* w, int rows, int n_in, const block_q8_1* x, int nt,
                                             float* out, int ld, int gw, int nw, int lane) {
     const int xs = n_in / 32;
     switch (type) {
@@ -1414,7 +1414,7 @@ __device__ __forceinline__ void dm_mix_rows_m_t(const uint8_t* w, size_t rb, int
     }
 }
 
-__device__ __forceinline__ void dm_mix_rows_m(int type, const void* w, int rows, int n_in, const block_q8_1* x, int nt,
+[[maybe_unused]] __device__ __forceinline__ void dm_mix_rows_m(int type, const void* w, int rows, int n_in, const block_q8_1* x, int nt,
                                               float* out, int ld, float (*sp)[kDmThreads / 32]) {
     const int xs = n_in / 32;
     switch (type) {
@@ -1453,8 +1453,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
 // item's weight rows brought into shared memory by a bulk copy issued kTmaStages - 1 items ahead, so a block keeps
 // several items in flight whatever its warps are doing; the rows are then read from shared memory by the same row
 // dots (the same bits).  A down item waits for its group's gate/up items (counters, as dm_experts).
-constexpr int kTmaStages = 3;
-constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL down rows, 8 IQ4_XS gate/up rows)
+[[maybe_unused]] constexpr int kTmaStages = 3;
+[[maybe_unused]] constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL down rows, 8 IQ4_XS gate/up rows)
 // The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an
 // older peer card compiles none of it, and the host side must not choose kind 1 there (the plain kernel
 // path below covers the same formats).
@@ -1734,7 +1734,7 @@ int dm_vram_tma_blocks() {
 #endif  // the TMA kernel exists on this build
 
 template<int TG, int TD>
-int dm_vram_blocks() {
+[[maybe_unused]] int dm_vram_blocks() {
     static int known[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }

@@ -153,7 +153,7 @@ __device__ __forceinline__ void row_scales(const uint8_t* row, float (&s)[2]) {
     s[1] = __high2float(h);
 }
 // An NVFP4 row's eight E4M3 scale bytes (after its kHeadDim / 2 code bytes) and the two scales for quarter i (32 values).
-__device__ __forceinline__ uint2 nvfp4_scales(const uint8_t* row) {
+[[maybe_unused]] __device__ __forceinline__ uint2 nvfp4_scales(const uint8_t* row) {
     return *reinterpret_cast<const uint2*>(row + kHeadDim / 2);
 }
 __device__ __forceinline__ uint32_t nvfp4_sc2(uint2 s8, int i) {
@@ -1450,8 +1450,8 @@ __global__ void __launch_bounds__(32) attn_combine_kernel(AttnArgs a, int z, int
 // attn_split_kernel, and blocks 0..2 of the cluster merge one head each from the slices' shared memory as
 // attn_combine_kernel does: the same arithmetic in the same order as the three kernels. A longer window keeps the three:
 // each block would prepare up to all of its rows, and a cluster holds its idle slices' blocks.
-constexpr int kClusterSplits = 8;
-constexpr int kFusedRows = 3;
+[[maybe_unused]] constexpr int kClusterSplits = 8;
+[[maybe_unused]] constexpr int kFusedRows = 3;
 
 // ROWS: the window rows a block may prepare (2 for windows of 1-2 rows, 3 for 3)
 template <int ROWS>

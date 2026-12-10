@@ -33,6 +33,9 @@ namespace basalt::prefill::fp4_dense {
 namespace {
 
 constexpr int kBT = 256;                  // tokens per block
+
+// ------------------------------------------------------------------------------------------------- device
+#if BASALT_CUDA_CC >= 100
 constexpr int kBR = 128;                  // weight rows per block (SwiGLU: 64 gate rows and the same 64 up rows)
 constexpr int kStages = 3;
 constexpr int kConsumerWarps = 8;         // 4 token quarters x 2 row halves
@@ -50,9 +53,6 @@ void ck(cudaError_t e, const char* what) {
         std::exit(1);
     }
 }
-
-// ------------------------------------------------------------------------------------------------- device
-#if BASALT_CUDA_CC >= 100
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {

@@ -33,20 +33,20 @@
 namespace basalt::prefill::fp8 {
 namespace {
 
-constexpr int BT = 128, BR = 256, BK = 128, ST = 2;     // tokens, weight rows, K per stage, stages
-constexpr int WT = 2, WR = 4;                           // consumer warps over tokens, rows
-constexpr int NCONS = WT * WR * 32, NT = NCONS + 32;    // consumer threads; plus the producer warp
-constexpr int WTOK = BT / WT, WROW = BR / WR;           // a warp's 64 tokens x 64 rows
-constexpr int MT = WTOK / 16, MR = WROW / 8;            // its mma tiles: 4 x 8
-constexpr int ACT_BYTES = ST * BT * BK, W_BYTES = ST * BR * BK;
+[[maybe_unused]] constexpr int BT = 128, BR = 256, BK = 128, ST = 2;     // tokens, weight rows, K per stage, stages
+[[maybe_unused]] constexpr int WT = 2, WR = 4;                           // consumer warps over tokens, rows
+[[maybe_unused]] constexpr int NCONS = WT * WR * 32, NT = NCONS + 32;    // consumer threads; plus the producer warp
+[[maybe_unused]] constexpr int WTOK = BT / WT, WROW = BR / WR;           // a warp's 64 tokens x 64 rows
+[[maybe_unused]] constexpr int MT = WTOK / 16, MR = WROW / 8;            // its mma tiles: 4 x 8
+[[maybe_unused]] constexpr int ACT_BYTES = ST * BT * BK, W_BYTES = ST * BR * BK;
 // A block's BF16 output tile takes the weight stages' memory: slabs of SLAB_ROWS rows (128 bytes a token)
-constexpr int SLAB_ROWS = 64, SLABS = BR / SLAB_ROWS, SLAB_BYTES = BT * SLAB_ROWS * 2;
-constexpr int OUT_BYTES = SLABS * SLAB_BYTES;
-constexpr int FETCH_STAGES = 6;                         // stages before the K loop's end an Add asks for its residual lines
+[[maybe_unused]] constexpr int SLAB_ROWS = 64, SLABS = BR / SLAB_ROWS, SLAB_BYTES = BT * SLAB_ROWS * 2;
+[[maybe_unused]] constexpr int OUT_BYTES = SLABS * SLAB_BYTES;
+[[maybe_unused]] constexpr int FETCH_STAGES = 6;                         // stages before the K loop's end an Add asks for its residual lines
 static_assert(OUT_BYTES <= W_BYTES && WROW == SLAB_ROWS && MR == 8, "a warp's rows are one slab, its fragments the slab's 16-byte pieces");
 // the stages, the barriers (full and empty per stage, the output tile's two), the tile's token scales
-constexpr int SMEM = ACT_BYTES + W_BYTES + (2 * ST + 2) * 8 + BT * 4;
-constexpr int MAX_SEG = 3;
+[[maybe_unused]] constexpr int SMEM = ACT_BYTES + W_BYTES + (2 * ST + 2) * 8 + BT * 4;
+[[maybe_unused]] constexpr int MAX_SEG = 3;
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();

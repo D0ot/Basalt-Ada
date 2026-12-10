@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(256) qproj_half_kernel(const uint8_t* __restri
 #endif
 }
 
-int sb_of(int type) {
+[[maybe_unused]] int sb_of(int type) {
     switch (type) {
         case 8: return Fmt<8>::SB;
         case 12: return Fmt<12>::SB;

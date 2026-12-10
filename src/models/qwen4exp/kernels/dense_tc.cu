@@ -33,7 +33,7 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kMaxCols = 8;
-constexpr int kMaxBatchCols = 16;
+[[maybe_unused]] constexpr int kMaxBatchCols = 16;
 constexpr int kQ81 = 36;   // bytes of a q8_1 block: half2 (d, d * sum), 32 codes
 
 template<int TYPE> struct Fmt;
@@ -55,7 +55,7 @@ __host__ __device__ constexpr int row_stride(int sb) {
 }
 
 // a row's bytes rounded up to an odd number of 16-byte units (row_bytes is a multiple of 16)
-__host__ __device__ constexpr int one_row_stride(int row_bytes) {
+[[maybe_unused]] __host__ __device__ constexpr int one_row_stride(int row_bytes) {
     return ((row_bytes / 16) & 1) ? row_bytes : row_bytes + 16;
 }
 
@@ -916,7 +916,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_one_kernel(const uint8_t* __
 }
 
 template<int TYPE, int NW, int NB = 1>
-constexpr int one_smem_bytes(int n_in) {
+[[maybe_unused]] constexpr int one_smem_bytes(int n_in) {
     return 128 + std::max(NW * 16 * (kMaxCols * NB) * 4, 16 * one_row_stride((n_in / 256) * Fmt<TYPE>::SB)) +
            (TYPE == 21 ? 2048 : 0);
 }
@@ -1206,12 +1206,12 @@ __global__ void __launch_bounds__(32) dense_tc_l2_kernel(const uint8_t* __restri
 }
 
 template<int TYPE, int S, int MT, int KS, int NB = 1>
-size_t smem_bytes() {
+[[maybe_unused]] size_t smem_bytes() {
     return (size_t) S * 16 * MT * row_stride(KS * Fmt<TYPE>::SB) + (size_t) MT * KS * 4 * 16 * (kMaxCols * NB) * 4 +
            (size_t) (TYPE == 21 ? 2048 : 0);
 }
 
-int sm_count() {
+[[maybe_unused]] int sm_count() {
     static const int n = [] {
         int dev = 0, v = 0;
         cudaGetDevice(&dev);
@@ -1325,13 +1325,13 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
 // the one-tile path takes the shape: a tile per SM of the planning card (core::plan_sms), so a later stage on a smaller
 // card takes the main card's path (the two paths round differently); check NB=2 smem bound so path never depends on ncols
 template<int TYPE>
-bool one_ok(const void* w, int n_in, int n_out) {
+[[maybe_unused]] bool one_ok(const void* w, int n_in, int n_out) {
     return ((uintptr_t) w & 15) == 0 && (n_in / 256) * Fmt<TYPE>::SB % 16 == 0 &&
            (n_out + 15) / 16 <= basalt::core::plan_sms() && one_smem_bytes<TYPE, 24, 2>(n_in) <= 99 * 1024;
 }
 
 template<int TYPE, int NW, int NB = 1>
-void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+[[maybe_unused]] void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("dense_tc_one");
     if (!attr[dev].load(std::memory_order_acquire)) {
