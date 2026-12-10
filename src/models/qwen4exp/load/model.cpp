@@ -22,6 +22,13 @@ int model(Context& context) {
             try {
                 basalt::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
                 g = geometry_from_gguf(model_gguf);
+                if (o.native_shards.size() > 1) {
+                    const basalt::GgufModel shards_model(o.native_shards);
+                    if (const auto* te = shards_model.find("token_embd.weight"); te && te->shape.size() == 2 && te->shape[1] > 0)
+                        g.n_vocab = (int64_t) te->shape[1];
+                    else if (const auto* ow = shards_model.find("output.weight"); ow && ow->shape.size() == 2 && ow->shape[1] > 0)
+                        g.n_vocab = (int64_t) ow->shape[1];
+                }
                 K = g.n_expert_used;
                 basalt::core::set_active_geometry(g);
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.context_length"); v && v->is_num() && v->num() >= 1.0)
@@ -62,7 +69,7 @@ int model(Context& context) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, g.n_vocab, reads, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);

@@ -20,6 +20,7 @@
 //      Asserted as a property, not as a value, because that is what the source comment claims.
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cuda_runtime.h>
 
@@ -252,10 +253,18 @@ int scalar_activation_contract() {
     return bad;
 }
 
+template <int N, int LR>
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
                            const uint16_t* d_inject, float eps) {
     using namespace basalt::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    constexpr int HC = 4, D = N * HC, T = kFusedGrMaxT;
+    const basalt::core::ModelGeometry prev_geo = basalt::core::active_geometry();
+    basalt::core::ModelGeometry test_geo = prev_geo;
+    test_geo.n_embd = N;
+    test_geo.hc = HC;
+    test_geo.hc_lr = LR;
+    basalt::core::set_active_geometry(test_geo);
+    struct GeoGuard { basalt::core::ModelGeometry g; ~GeoGuard() { basalt::core::set_active_geometry(g); } } geo_guard{prev_geo};
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -706,7 +715,63 @@ int main(int argc, char** argv) {
             std::printf("\n  real dims 2560/4/320 %s (mixed %.3e, inject %.3e)\n", ok ? "pass" : "*** FAIL ***", rm, ri);
             if (!ok) ++bad;
         }
-        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
+        bad += fused_multi_lds_parity<2560, 320>(dN, dD, dU, dJ, eps);
+        cudaFree(rws_raw);
+        cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
+    }
+    // ---- QWEN4-35B-A3B REAL DIMENSIONS: n_embd=2048, hc=4, hc_lr=256.
+    {
+        const long long rn = 2048, rhc = 4, rlr = 256, rdim = rhc * rn;
+        std::mt19937 rrng(199);
+        std::normal_distribution<float> rg(0.0f, 1.0f);
+        auto rbf16 = [&](size_t n, float sigma) {
+            std::vector<float> v(n);
+            for (auto& x : v) x = to_bf16(rg(rrng) * sigma);
+            return v;
+        };
+        std::vector<float> rR((size_t) rdim);
+        for (auto& x : rR) x = rg(rrng);
+        for (long long c = 0; c < rhc; ++c)
+            for (long long d = 0; d < rn; ++d) rR[(size_t) (c * rn + d)] *= std::pow(4.0f, (float) c);
+        std::vector<float> rnorm((size_t) rdim);
+        for (auto& x : rnorm) x = 1.0f + 0.1f * rg(rrng);
+        std::vector<float> rdown = rbf16((size_t) (rlr * rdim), 0.2f);
+        std::vector<float> rup = rbf16((size_t) (rdim * rlr), 0.2f);
+        std::vector<float> rinj = rbf16((size_t) (rhc * rdim), 0.05f);
+        std::vector<uint16_t> qd(rdown.size()), qu(rup.size()), qi(rinj.size());
+        for (size_t i = 0; i < rdown.size(); ++i) qd[i] = bf16_bits(rdown[i]);
+        for (size_t i = 0; i < rup.size(); ++i) qu[i] = bf16_bits(rup[i]);
+        for (size_t i = 0; i < rinj.size(); ++i) qi[i] = bf16_bits(rinj[i]);
+        float *dR = nullptr, *dN = nullptr, *dM = nullptr, *dI = nullptr;
+        uint16_t *dD = nullptr, *dU = nullptr, *dJ = nullptr;
+        check(cudaMalloc(&dR, rR.size() * 4), "rR35");
+        check(cudaMalloc(&dN, rnorm.size() * 4), "rN35");
+        check(cudaMalloc(&dD, qd.size() * 2), "rD35");
+        check(cudaMalloc(&dU, qu.size() * 2), "rU35");
+        check(cudaMalloc(&dJ, qi.size() * 2), "rJ35");
+        check(cudaMalloc(&dM, (size_t) rn * 4), "rM35");
+        check(cudaMalloc(&dI, (size_t) rhc * 4), "rI35");
+        check(cudaMemcpy(dR, rR.data(), rR.size() * 4, cudaMemcpyHostToDevice), "crR35");
+        check(cudaMemcpy(dN, rnorm.data(), rnorm.size() * 4, cudaMemcpyHostToDevice), "crN35");
+        check(cudaMemcpy(dD, qd.data(), qd.size() * 2, cudaMemcpyHostToDevice), "crD35");
+        check(cudaMemcpy(dU, qu.data(), qu.size() * 2, cudaMemcpyHostToDevice), "crU35");
+        check(cudaMemcpy(dJ, qi.data(), qi.size() * 2, cudaMemcpyHostToDevice), "crJ35");
+        const basalt::kernels::GrShapes rsh{rn, rhc, rlr};
+        void* rws_raw = nullptr;
+        check(cudaMalloc(&rws_raw, basalt::kernels::gr_workspace_bytes(rsh)), "m rws35");
+        basalt::kernels::GrWorkspace rws;
+        basalt::kernels::gr_workspace_init(rsh, rws_raw, rws);
+        basalt::kernels::gr_read(dR, dN, dD, dU, dJ, eps, rsh, rws, dM, dI, nullptr);
+        std::vector<float> gm((size_t) rn), gi((size_t) rhc);
+        check(cudaMemcpy(gm.data(), dM, gm.size() * 4, cudaMemcpyDeviceToHost), "cgm35");
+        check(cudaMemcpy(gi.data(), dI, gi.size() * 4, cudaMemcpyDeviceToHost), "cgi35");
+        std::vector<float> wm, wi;
+        reference(rR, rnorm, rdown, rup, rinj, eps, rn, rhc, rlr, Opts(), wm, wi);
+        const double rm = rel_diff(wm, gm), ri = rel_diff(wi, gi);
+        const bool ok = rm <= 1e-4 && ri <= 1e-4;
+        std::printf("  real dims 2048/4/256 %s (mixed %.3e, inject %.3e)\n", ok ? "pass" : "*** FAIL ***", rm, ri);
+        if (!ok) ++bad;
+        bad += fused_multi_lds_parity<2048, 256>(dN, dD, dU, dJ, eps);
         cudaFree(rws_raw);
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
     }

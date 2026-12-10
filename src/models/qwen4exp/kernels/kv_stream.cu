@@ -44,7 +44,7 @@ __host__ __device__ Runs runs_int8(const QsaAttnPools& slots, const KvHostPools&
     return r;
 }
 
-Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
+__host__ __device__ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
     if (fmt == kKvQ4 || fmt == kKvNvfp4) {
@@ -264,7 +264,7 @@ __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     if (sg.slot < 0 || sg.len <= 0) return;
     const QsaSegSlot& sl = t.slots[sg.slot];
     if (sl.map.ctl == nullptr) return;
-    copy_misses(sl.map, runs_int8(sl.pools(), sl.host, s), blockIdx.x, gridDim.x);
+    copy_misses(sl.map, runs_of(sl.pools(), sl.host, sl.kv_fmt(), s), blockIdx.x, gridDim.x);
 }
 
 __global__ void reset_kernel(KvStreamMap m) {

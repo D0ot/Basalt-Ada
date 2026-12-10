@@ -53,8 +53,9 @@ struct ModelGeometry {
     int64_t n_expert_used = 10;
     int64_t n_ff = 640;
 
-    // PLE (Engram)
+    // PLE (Engram) & vocabulary
     int64_t ple_head_dim = 160;
+    int64_t n_vocab = 248320;
 
     int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.

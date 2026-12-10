@@ -285,7 +285,7 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
         a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.block_pos = x.bpos; a.tail_snap = x.snap;
         k::qsa_dec_kv_post(a, w.len[j], S_, sc, cs);
     };
-    auto solo_rest = [&](const Window& w, int j, int l, int mode) {
+    auto solo_rest = [&](const Window& w, int j, int l, int mode, bool allow_tc = false) {
         Slot& x = A[l][w.slot[j]];
         const int f = w.first[j], n = w.len[j];
         k::qsa_dec_q_post(q_args(O[0], f), n, S_, sc, cs);
@@ -295,7 +295,8 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
                           O[0].ids + (size_t) f * cap, cs);
         k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(x, mode), O[0].ids + (size_t) f * cap,
                         steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f, O[0].attn + (size_t) f * NH * HD, n, cs,
-                        qfull + (size_t) f * NH * 2 * HD, O[0].gated + (size_t) f * NH * HD, O[0].xq + f * q8row);
+                        qfull + (size_t) f * NH * 2 * HD, O[0].gated + (size_t) f * NH * HD, O[0].xq + f * q8row,
+                        nullptr, allow_tc);
     };
     auto seg_table = [&](const Window& w, int l) {
         k::QsaSegTable t;
@@ -308,13 +309,13 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
         if (mode == 6) { a.nvfp4 = true; a.kv_rot = false; }
         k::qsa_dec_kv_post_seg(a, seg_table(w, l), w.R, S_, sc, mode != 0, cs);
     };
-    auto seg_rest = [&](const Window& w, int l, int mode) {
+    auto seg_rest = [&](const Window& w, int l, int mode, bool allow_tc = false) {
         const k::QsaSegTable t = seg_table(w, l);
         k::qsa_dec_q_post(q_args(O[1], 0), w.R, S_, sc, cs);
         k::qsa_block_scores_seg(t, O[1].qidx, steps, w.R, MAXB, S_, O[1].scores, cs);
         k::qsa_block_topk(O[1].scores, steps, w.R, MAXB, cap, S_, O[1].ids, cs);
         k::qsa_dec_attn_seg(O[1].qcur, t, mode, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
-                            O[1].gated, O[1].xq);
+                            O[1].gated, O[1].xq, allow_tc);
     };
     auto commit_solo = [&](const Window& w, int j) {
         for (int l = 0; l < NL; ++l) {
@@ -364,7 +365,7 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
 
     // ---- parity: windows of random segments
     auto parity = [&](const char* label, int nseg, const std::vector<int>& start, int windows, int mode,
-                      int max_rows) {
+                      int max_rows, bool allow_tc = false) {
         upload_slots(mode);
         size_t tot = 0;
         std::vector<int> pos0(NSLOT, 0);
@@ -390,9 +391,9 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
             for (int l = 0; l < NL; ++l) {
                 for (Out& o : O) { cpy(o.kcur, kcur0, (size_t) R * NKV * HD); cpy(o.qidx, qidx0, (size_t) R * IQ * ID); }
                 // the indexer appends of a layer-0 window are the commit's to redo: the snapshot keeps the pre-window tail
-                for (int j = 0; j < w.S; ++j) { solo_kv(w, j, l, mode); solo_rest(w, j, l, mode); }
+                for (int j = 0; j < w.S; ++j) { solo_kv(w, j, l, mode); solo_rest(w, j, l, mode, allow_tc); }
                 seg_kv(w, l, mode);
-                seg_rest(w, l, mode);
+                seg_rest(w, l, mode, allow_tc);
                 ck(cudaStreamSynchronize(cs), "sync");
                 size_t d = 0;
                 cmp("kcur", bad(O[0].kcur, O[1].kcur, (size_t) R * NKV * HD), d);
@@ -429,6 +430,9 @@ void run_for_shapes(const k::QsaShapes& S_, int iters) {
         parity("two, one at cell 0", 2, {0, 3000}, 24, mode, 12);
         parity("five, around the width", 5, {5, 2040, 2049, 2300, 5000}, 24, mode, 14);
         parity("eight, mixed", 8, {0, 1, 2047, 2051, 3333, 4096, 5400, 100}, 24, mode, 16);
+        if (mode == 6 || mode == 1) {
+            parity("eight, mixed (allow_tc)", 8, {0, 1, 2047, 2051, 3333, 4096, 5400, 100}, 12, mode, 16, true);
+        }
     }
     upload_slots(1);
 

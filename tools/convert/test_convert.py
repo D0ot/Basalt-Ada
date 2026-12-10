@@ -518,6 +518,9 @@ class ConvertTest(unittest.TestCase):
         m = ModelFile(str(gsq_pack))
         meta = json.loads(m.read("meta"))
         self.assertEqual(meta["name"], "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS")
+        self.assertNotIn("split.count", meta["gguf_kv"])
+        self.assertNotIn("split.no", meta["gguf_kv"])
+        self.assertNotIn("split.tensors.count", meta["gguf_kv"])
         self.assertIn("dflash2/data", m.names())
         self.assertEqual(m.read("dflash2/data"), dflash_blob)
         self.assertEqual(meta.get("dflash2"), bmeta["dflash2"])
@@ -567,6 +570,7 @@ class ConvertTest(unittest.TestCase):
         m = ModelFile(str(out_pack))
         meta = json.loads(m.read("meta"))
         self.assertEqual(meta.get("ple"), {"embedded": False})
+        self.assertNotIn("split.count", meta["gguf_kv"])
         self.assertNotIn("per_layer_token_embd.weight", meta["tensors"])
         self.assertTrue(verify_pack.verify(str(out_pack), [str(trunk_path)], workers=1))
 

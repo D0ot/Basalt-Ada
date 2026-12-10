@@ -62,8 +62,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", cli::shipped_profiles(key));
             if (!miss.empty()) return fatal_start_error(miss);
             const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
+            uint64_t saved_bytes = 0;
+            const bool have_saved = o.serve && !o.expert_profile_save.empty() &&
+                                    basalt::platform::file_size(o.expert_profile_save, saved_bytes) && saved_bytes > 0;
             if (!key.empty() && basalt::platform::file_size(prof, prof_bytes) && prof_bytes > 0) o.expert_profile = prof;
-            else {
+            else if (!have_saved) {
                 basalt::log::info("basalt generate", "no expert profile for %s; using uniform round-robin initial placement",
                                   key.empty() ? "this model" : key.c_str());
             }

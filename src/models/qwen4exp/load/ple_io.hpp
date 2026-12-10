@@ -74,4 +74,37 @@ inline bool ple_consts_equal(const basalt::kernels::PleConsts& a, const basalt::
     return true;
 }
 
+/// Resolve and validate active PLE hash/layout constants across trunk (`--model`) and optional `--ple-model`.
+/// When the trunk lacks complete `qwen4exp.ple.*` metadata (e.g. stripped metadata) and `--ple-model` carries
+/// complete `qwen4exp.ple.*` arrays, adopts `--ple-model`'s constants instead of silently falling back to the
+/// 320M-row 122B defaults; always verifies the resolved constants fit `table_rows`.
+inline bool resolve_ple_consts(bool trunk_has_consts, const basalt::kernels::PleConsts& trunk_consts,
+                               bool external_ple, bool ple_has_consts, const basalt::kernels::PleConsts& ple_consts,
+                               uint64_t table_rows, uint64_t trunk_ple_tensor_rows,
+                               const std::string& model_path, const std::string& ple_src,
+                               basalt::kernels::PleConsts& out, std::string& err) {
+    if (external_ple && !trunk_has_consts && trunk_ple_tensor_rows > 0 && trunk_ple_tensor_rows != table_rows) {
+        err = "--ple-model " + ple_src + " has " + std::to_string(table_rows) + " rows, expected " +
+              std::to_string(trunk_ple_tensor_rows) + " rows to match " + model_path;
+        return false;
+    }
+    if (trunk_has_consts) {
+        if (external_ple && ple_has_consts && !ple_consts_equal(trunk_consts, ple_consts)) {
+            err = "--ple-model " + ple_src + " has qwen4exp.ple.* hash constants that do not match " + model_path;
+            return false;
+        }
+        out = trunk_consts;
+    } else if (external_ple && ple_has_consts) {
+        out = ple_consts;
+    } else {
+        out = trunk_consts;
+    }
+    if (!ple_rows_compatible(table_rows, out)) {
+        err = "PLE table " + ple_src + " has " + std::to_string(table_rows) + " rows, incompatible with " +
+              model_path + " (expected >= " + std::to_string(ple_min_rows(out)) + " rows)";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace basalt::models::qwen4exp::generate

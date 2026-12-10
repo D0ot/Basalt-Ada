@@ -40,6 +40,11 @@ inline core::ModelGeometry geometry_from_gguf(const GgufFile& g) {
     if (const MetaValue* v = g.get("qwen4exp.expert_feed_forward_length")) d.n_ff = (int64_t) v->u;
     if (const MetaValue* v = g.get("qwen4exp.embedding_length_per_layer_input")) d.ple_head_dim = (int64_t) v->u;
     else d.ple_head_dim = d.n_embd / 16;
+    if (const auto* te = g.find("token_embd.weight"); te && te->shape.size() == 2 && te->shape[1] > 0) d.n_vocab = (int64_t) te->shape[1];
+    else if (const auto* ow = g.find("output.weight"); ow && ow->shape.size() == 2 && ow->shape[1] > 0) d.n_vocab = (int64_t) ow->shape[1];
+    else if (const MetaValue* v = g.get("qwen4exp.vocab_size"); v && v->u > 0) d.n_vocab = (int64_t) v->u;
+    else if (const MetaValue* tok = g.get("tokenizer.ggml.tokens"); tok && (tok->count > 0 || !tok->items.empty()))
+        d.n_vocab = (int64_t) (tok->count > 0 ? tok->count : tok->items.size());
     return d;
 }
 
@@ -79,7 +84,7 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_expert = geo.n_expert;
     d.n_expert_used = geo.n_expert_used;
     d.n_ff_exp = geo.n_ff;
-    d.n_vocab = 248320;
+    d.n_vocab = geo.n_vocab;
     return d;
 }
 

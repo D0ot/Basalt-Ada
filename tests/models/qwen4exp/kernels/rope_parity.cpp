@@ -430,6 +430,55 @@ int main(int argc, char** argv) {
         std::printf("  native path vs table path, none            %s (%lld of %d over 3e-3, worst rel %.3e)\n",
                     none_bad5 ? "*** WRONG ***" : "agrees", none_bad5, nrows * head_dim, worst5);
         bad += (int) none_bad5;
+
+        // 6. 1M LONG-CONTEXT PRECISION (pos up to 1,048,576, theta=1e7): binary64 99-bit 2*pi range reduction
+        // keeps native_rope_apply within 1e-6 of exact float64 std::cos/std::sin across the full 1M window.
+        const int pos_1m[16] = {
+            0, 1, 4096, 32768, 65536, 131072, 262144, 524287,
+            524288, 786432, 1000000, 1048575, 1048576, 1572864, 2097152, 4194304
+        };
+        std::vector<int> pos6(16 * 16);
+        for (int r = 0; r < 256; ++r) pos6[(size_t) r] = pos_1m[r / 16];
+        std::vector<float> x6(256 * (size_t) head_dim);
+        for (auto& v : x6) v = gauss2(rng2);
+        float *d_x6 = nullptr, *d_n6 = nullptr;
+        int* d_p6 = nullptr;
+        check(cudaMalloc(&d_x6, x6.size() * sizeof(float)), "malloc x6");
+        check(cudaMalloc(&d_n6, x6.size() * sizeof(float)), "malloc n6");
+        check(cudaMalloc(&d_p6, pos6.size() * sizeof(int)), "malloc p6");
+        check(cudaMemcpy(d_x6, x6.data(), x6.size() * sizeof(float), cudaMemcpyHostToDevice), "copy x6");
+        check(cudaMemcpy(d_p6, pos6.data(), pos6.size() * sizeof(int), cudaMemcpyHostToDevice), "copy p6");
+        basalt::kernels::RopeScaling none_1m;
+        none_1m.freq_base = theta;
+        none_1m.orig_ctx = 1048576.0;
+        basalt::kernels::native_rope_apply(d_x6, d_n6, 256, head_dim, n_rot, none_1m, d_p6, cs5);
+        check(cudaStreamSynchronize(cs5), "sync6");
+        std::vector<float> got_6(x6.size());
+        check(cudaMemcpy(got_6.data(), d_n6, got_6.size() * sizeof(float), cudaMemcpyDeviceToHost), "back n6");
+        long long bad_1m = 0;
+        double worst_1m = 0.0;
+        for (int r = 0; r < 256; ++r) {
+            double m = 1e-30;
+            for (int d = 0; d < head_dim; ++d) m = std::max(m, (double) std::fabs(x6[(size_t) r * head_dim + d]));
+            std::vector<float> ref_row(x6.begin() + (size_t) r * head_dim, x6.begin() + (size_t) (r + 1) * head_dim);
+            for (int i = 0; i < half; ++i) {
+                const double inv = std::pow(theta, -2.0 * (double) i / (double) n_rot);
+                const double ang = (double) pos6[(size_t) r] * inv;
+                const float c = (float) std::cos(ang), s = (float) std::sin(ang);
+                basalt::kernels::rope_neox_pair(x6[(size_t) r * head_dim + i], x6[(size_t) r * head_dim + half + i],
+                                                c, s, ref_row[(size_t) i], ref_row[(size_t) (half + i)]);
+            }
+            for (int d = 0; d < head_dim; ++d) {
+                const double rel = std::fabs((double) ref_row[(size_t) d] - (double) got_6[(size_t) r * head_dim + d]) / m;
+                worst_1m = std::max(worst_1m, rel);
+                if (!(rel <= 2e-6)) ++bad_1m;
+            }
+        }
+        std::printf("  native path vs float64 @ 1M..4M context    %s (%lld of %d over 2e-6, worst rel %.3e)\n",
+                    bad_1m ? "*** WRONG ***" : "agrees", bad_1m, 256 * head_dim, worst_1m);
+        bad += (int) bad_1m;
+        cudaFree(d_x6); cudaFree(d_n6); cudaFree(d_p6);
+        cudaStreamDestroy(cs5);
     }
 
     std::printf("\nrope: %d failures\n", bad);

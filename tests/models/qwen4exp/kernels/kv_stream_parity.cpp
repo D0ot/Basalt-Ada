@@ -317,7 +317,10 @@ bool run_segments(const k::QsaShapes& s, bool bench) {
     };
     auto seg_slot = [](const Pools& p, int32_t* table) {
         k::QsaSegSlot e;
-        e.k_q = p.p.k_q; e.v_q = p.p.v_q; e.k_scale = p.p.k_scale; e.v_scale = p.p.v_scale; e.page_table = table;
+        e.k_pool = p.p.k_pool; e.v_pool = p.p.v_pool;
+        e.k_q = p.p.k_q; e.v_q = p.p.v_q; e.k_scale = p.p.k_scale; e.v_scale = p.p.v_scale;
+        e.k_q4 = p.p.k_q4; e.v_q4 = p.p.v_q4; e.nvfp4 = p.p.nvfp4;
+        e.page_table = table;
         return e;
     };
     std::vector<Pools> ref(NS), pool(NS), twin(NS), host(NS);

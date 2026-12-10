@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/load/ple_io_test.cpp - --ple-io auto & --ple-model source/compatibility helpers (host only)
 #include "basalt/models/qwen4exp/options.hpp"
 #include "models/qwen4exp/load/ple_io.hpp"
+#include "models/qwen4exp/meta.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -109,6 +110,73 @@ int main() {
     // the effective room unknown (a container limit whose usage cannot be read): direct, whatever the host shows
     check(!ple_auto_ram(true, false, 60 * GiB, reserve, table), "the RAM this process may use is unknown: direct");
     check(!ple_auto_ram(true, false, 0, reserve, table), "no reading at all: direct");
+
+    // resolve_ple_consts: --no-ple trunk + external --ple-model constant adoption & mismatch refusal
+    {
+        basalt::kernels::PleConsts c35b{}, c122b{}, out{};
+        c122b.mult[0] = c35b.mult[0] = 23703573157769ull;
+        c122b.mult[1] = c35b.mult[1] = 20109073645365ull;
+        c122b.mult[2] = c35b.mult[2] = 8052911324071ull;
+        uint64_t off122 = 0;
+        for (int h = 0; h < basalt::kernels::PLE_N_HEADS; ++h) {
+            c122b.offset[h] = off122;
+            c122b.vocab[h] = 20000003ull + (uint64_t) (h * 11);
+            off122 += c122b.vocab[h];
+        }
+        uint64_t off = 0;
+        for (int h = 0; h < basalt::kernels::PLE_N_HEADS; ++h) {
+            c35b.offset[h] = off;
+            c35b.vocab[h] = 10000224ull;
+            off += c35b.vocab[h];
+        }
+        std::string err;
+        check(resolve_ple_consts(true, c35b, true, false, c122b, off, 0, "trunk.basalt", "ngram-q8.gguf", out, err) &&
+              ple_consts_equal(out, c35b),
+              "trunk with qwen4exp.ple.* consts + raw 1-tensor Q8_0 sidecar keeps 35B consts");
+        check(resolve_ple_consts(false, c122b, true, true, c35b, off, 0, "no-ple.basalt", "gsq.basalt", out, err) &&
+              ple_consts_equal(out, c35b),
+              "trunk without consts adopts external --ple-model qwen4exp.ple.* consts instead of 320M 122B fallback");
+        check(!resolve_ple_consts(true, c35b, true, true, c122b, off, 0, "trunk35b.basalt", "ple122b.basalt", out, err),
+              "conflicting trunk vs --ple-model qwen4exp.ple.* consts are rejected");
+        check(!resolve_ple_consts(false, c122b, true, false, c122b, off, 0, "stripped.basalt", "raw160m.gguf", out, err),
+              "320M fallback consts against 160M-row table (when neither file carries consts) are rejected");
+    }
+
+    // geometry_from_gguf & describe_meta: MetaValue::items only keeps a 64-item sample while MetaValue::count holds
+    // the full array length, and padded token_embd.weight shape[1] (248320) wins over unpadded tokenizer count (248077).
+    {
+        auto vg = std::make_shared<basalt::VirtualGguf>();
+        basalt::MetaValue arch; arch.type = basalt::MetaType::STRING; arch.s = "qwen4exp";
+        vg->meta["general.architecture"] = arch;
+        basalt::MetaValue emb; emb.type = basalt::MetaType::U64; emb.u = 2048;
+        vg->meta["qwen4exp.embedding_length"] = emb;
+        basalt::MetaValue tok;
+        tok.type = basalt::MetaType::ARRAY;
+        tok.elem = basalt::MetaType::STRING;
+        tok.count = 248077;
+        tok.items.resize(64);
+        vg->meta["tokenizer.ggml.tokens"] = tok;
+        const auto tmp_f = std::filesystem::temp_directory_path() / "basalt_ple_io_meta_test.bin";
+        { std::ofstream out_f(tmp_f, std::ios::binary); out_f.put('\0'); }
+        const std::string vpath = tmp_f.string();
+        basalt::gguf_register_virtual(vpath, vg);
+        {
+            basalt::GgufFile gf_meta(vpath);
+            check(basalt::models::qwen4exp::geometry_from_gguf(gf_meta).n_vocab == 248077,
+                  "geometry_from_gguf reads MetaValue::count (248077), never the 64-item sample vector size");
+        }
+        auto vg_pad = std::make_shared<basalt::VirtualGguf>(*vg);
+        basalt::TensorInfo te;
+        te.name = "token_embd.weight";
+        te.shape = {2048, 248320};
+        vg_pad->tensors.push_back(te);
+        basalt::gguf_register_virtual(vpath, vg_pad);
+        basalt::GgufFile gf_pad(vpath);
+        check(basalt::models::qwen4exp::geometry_from_gguf(gf_pad).n_vocab == 248320 &&
+              basalt::models::qwen4exp::describe_meta(gf_pad).n_vocab == 248320,
+              "geometry_from_gguf & describe_meta prefer padded token_embd.weight shape[1] (248320) over unpadded tokenizer count");
+        std::error_code ec; std::filesystem::remove(tmp_f, ec);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

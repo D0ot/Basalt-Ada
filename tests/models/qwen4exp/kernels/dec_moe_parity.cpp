@@ -608,7 +608,12 @@ int main(int argc, char** argv) {
         fmt[5] = {16, 6}; fmt[6] = {22, 6}; fmt[7] = {18, 6}; fmt[8] = {23, 6};
         fmt[9] = {21, 8}; fmt[10] = {23, 8};
         fmt[11] = {22, 7}; fmt[12] = {18, 7}; fmt[13] = {21, 7};
-        auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}; stress_n = 0;
+        auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+        if (FF % 256 == 0) {
+            fmt[14] = {23, 12}; fmt[15] = {23, 13}; fmt[16] = {23, 14};
+            auto_layers.insert(auto_layers.end(), {14, 15, 16});
+        }
+        stress_n = 0;
     }
     if (gsq) {   // Qwen4-35B-A3B GSQ-RCO: 2048 x 512, 256 experts top-8, all 27 (TG, TD) pairs across IQ2_S..IQ3_S
         H = 2048; FF = 512; NE = 256; KK = 8; stress_n = 0;
@@ -751,8 +756,7 @@ int main(int argc, char** argv) {
                 report(d ? "peer math gu2 (device 1)" : "peer math gu2 (device 0)", l, ndiff_rows(a, b_gu2, rows),
                        rows.size() * H);
             }
-            if (d == 0 && kq && dt == GGML_TYPE_Q5_1 &&
-                (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S)) {
+            if (d == 0 && (kq || gsq)) {
                 const auto xq = down(static_cast<const uint8_t*>(dv[d].xq), (size_t) MT * H / 32 * 36);
                 check_iq_q5_reference(L, blobs, xq, G, b, l, dv[d].blob);
 

@@ -524,6 +524,8 @@ def convert(a) -> None:
                               size_of=lambda name, t: arch.own_section_bytes(name, t),
                               allow_missing_ple=no_ple)
         kv, tensors = source_tensors(model, arch.own_sections)
+        for sk in [k for k in kv if k.startswith("split.")]:
+            del kv[sk]
         if no_ple:
             tensors = [x for x in tensors if x[0] != "per_layer_token_embd.weight"]
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}

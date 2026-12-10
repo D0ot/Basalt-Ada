@@ -109,7 +109,6 @@ int vision(Context& context) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = basalt::kernels::ple_consts_from_gguf(o.native_shards.front());
         if (ple_table.head_dim() != basalt::kernels::ple_head_dim()) {
             basalt::log::error("basalt generate",
                                "PLE table %s has head_dim %d, expected %d for %s",
@@ -117,35 +116,23 @@ int vision(Context& context) {
             return 2;
         }
         const bool trunk_has_consts = basalt::kernels::ple_consts_present_in_gguf(o.native_shards.front());
-        if (trunk_has_consts && !ple_rows_compatible(ple_table.rows(), ss.ple.consts)) {
-            basalt::log::error("basalt generate",
-                               "PLE table %s has %llu rows, incompatible with %s (expected >= %llu rows)",
-                               ple_src.c_str(), (unsigned long long) ple_table.rows(), o.model.c_str(),
-                               (unsigned long long) ple_min_rows(ss.ple.consts));
-            return 2;
+        const auto trunk_consts = basalt::kernels::ple_consts_from_gguf(o.native_shards.front());
+        const bool ple_has_consts = external_ple && basalt::kernels::ple_consts_present_in_gguf(ple_src);
+        const auto ple_consts = ple_has_consts ? basalt::kernels::ple_consts_from_gguf(ple_src) : trunk_consts;
+        uint64_t trunk_ple_rows = 0;
+        if (external_ple && !trunk_has_consts) {
+            try {
+                basalt::GgufFile trunk_gguf(o.native_shards.front());
+                if (const auto* tt = trunk_gguf.find("per_layer_token_embd.weight"); tt != nullptr && tt->shape.size() == 2)
+                    trunk_ple_rows = tt->shape[1];
+            } catch (...) {
+            }
         }
-        if (external_ple) {
-            if (!trunk_has_consts) {
-                try {
-                    basalt::GgufFile trunk_gguf(o.native_shards.front());
-                    if (const auto* tt = trunk_gguf.find("per_layer_token_embd.weight");
-                        tt != nullptr && tt->shape.size() == 2 && tt->shape[1] != ple_table.rows()) {
-                        basalt::log::error("basalt generate",
-                                           "--ple-model %s has %llu rows, expected %llu rows to match %s",
-                                           ple_src.c_str(), (unsigned long long) ple_table.rows(),
-                                           (unsigned long long) tt->shape[1], o.model.c_str());
-                        return 2;
-                    }
-                } catch (...) {
-                }
-            }
-            if (basalt::kernels::ple_consts_present_in_gguf(ple_src) &&
-                !ple_consts_equal(ss.ple.consts, basalt::kernels::ple_consts_from_gguf(ple_src))) {
-                basalt::log::error("basalt generate",
-                                   "--ple-model %s has qwen4exp.ple.* hash constants that do not match %s",
-                                   ple_src.c_str(), o.model.c_str());
-                return 2;
-            }
+        std::string ple_err;
+        if (!resolve_ple_consts(trunk_has_consts, trunk_consts, external_ple, ple_has_consts, ple_consts,
+                                ple_table.rows(), trunk_ple_rows, o.model, ple_src, ss.ple.consts, ple_err)) {
+            basalt::log::error("basalt generate", "%s", ple_err.c_str());
+            return 2;
         }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;

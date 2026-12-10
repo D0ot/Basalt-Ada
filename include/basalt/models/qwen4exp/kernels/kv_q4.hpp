@@ -44,8 +44,15 @@ struct alignas(16) row_nvfp4_256 {
 static_assert(sizeof(row_nvfp4_256) == 144, "row_nvfp4_256 must be 144 bytes");
 
 /// Bytes per cell and KV head: 8 blocks of 32 for head_dim 256 -> 144.
-inline uint64_t kv_q4_bytes_per_head(int head_dim) { return (uint64_t) (head_dim / QK4_0) * sizeof(block_q4_0); }
-inline uint64_t kv_nvfp4_bytes_per_head(int head_dim) {
+#ifdef __CUDACC__
+#define BASALT_KV_Q4_HD __host__ __device__
+#else
+#define BASALT_KV_Q4_HD
+#endif
+BASALT_KV_Q4_HD constexpr uint64_t kv_q4_bytes_per_head(int head_dim) {
+    return (uint64_t) (head_dim / QK4_0) * sizeof(block_q4_0);
+}
+BASALT_KV_Q4_HD constexpr uint64_t kv_nvfp4_bytes_per_head(int head_dim) {
     return (uint64_t) (head_dim / 2) + (uint64_t) (head_dim / QK_NVFP4_KV);
 }
 

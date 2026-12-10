@@ -39,6 +39,12 @@ struct QsaSegSlot {
         p.page_table = page_table;
         return p;
     }
+
+    QSA_SEG_HD int kv_fmt() const {
+        if (k_q4 != nullptr) return nvfp4 ? kKvNvfp4 : kKvQ4;
+        if (k_q != nullptr) return kKvInt8;
+        return kKvF16;
+    }
 };
 
 struct QsaSeg {

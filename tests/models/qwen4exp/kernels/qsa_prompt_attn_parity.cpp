@@ -247,18 +247,46 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
     const bool fp16_tc = fmt != 2;
     const bool ok1 = fp16_tc ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
     const bool ok2 = (fp16_tc ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
+    bool guards_ok = true;
+    {
+        k::QsaAttnPools bad_pl = pl;
+        if (fmt == 2 || fmt == 3) bad_pl.k_q4 = pl.k_q4 + 4;
+        else if (fmt == 1) bad_pl.k_q = pl.k_q + 4;
+        else bad_pl.k_pool = pl.k_pool + 2;
+        if (k::qsa_prompt_attn_batch(d_q, bad_pl, d_ids, d_steps, cap, s, d_new, 1, nullptr)) {
+            std::printf("  FAIL: unaligned pool pointer was accepted\n");
+            guards_ok = false;
+        }
+        std::vector<int32_t> masked_tab = table;
+        if (!masked_tab.empty()) masked_tab[0] = -1;
+        int32_t* d_mtab = up(masked_tab);
+        k::QsaAttnPools mpl = pl;
+        mpl.page_table = d_mtab;
+        float* d_mout = nullptr;
+        ck(cudaMalloc(&d_mout, NH * HD * 4), "malloc");
+        if (!k::qsa_prompt_attn_batch(d_q, mpl, d_ids, d_steps, cap, s, d_mout, 1, nullptr)) {
+            std::printf("  FAIL: valid pool with masked page=-1 was refused\n");
+            guards_ok = false;
+        } else {
+            std::vector<float> hm((size_t) (NH * HD));
+            ck(cudaMemcpy(hm.data(), d_mout, hm.size() * 4, cudaMemcpyDeviceToHost), "down");
+            for (float v : hm) if (!std::isfinite(v)) { guards_ok = false; break; }
+        }
+        cudaFree(d_mout);
+        cudaFree(d_mtab);
+    }
     const char* fname = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s [G=%lld] %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
-                "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
-                ok1 && ok2 ? "PASS" : "FAIL", (long long) (NH / NKV), fname, (long long) ctx, (long long) nq, err_old,
-                err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new);
+                "scale); batch-independent %s; guards %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
+                (ok1 && ok2 && guards_ok) ? "PASS" : "FAIL", (long long) (NH / NKV), fname, (long long) ctx, (long long) nq, err_old,
+                err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", guards_ok ? "ok" : "FAIL", ms_old / reps, ms_new / reps, ms_old / ms_new);
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
-    return ok1 && ok2 ? 0 : 1;
+    return (ok1 && ok2 && guards_ok) ? 0 : 1;
 }
 }  // namespace
 

@@ -57,9 +57,12 @@ PleConsts ple_consts_from_gguf(const std::string& gguf_path) {
 bool ple_consts_present_in_gguf(const std::string& gguf_path) {
     try {
         GgufFile f(gguf_path);
-        return f.get("qwen4exp.ple.layer_multipliers") != nullptr ||
-               f.get("qwen4exp.ple.head_vocab_sizes") != nullptr ||
-               f.get("qwen4exp.ple.head_offsets") != nullptr;
+        const MetaValue* vm = f.get("qwen4exp.ple.layer_multipliers");
+        const MetaValue* vv = f.get("qwen4exp.ple.head_vocab_sizes");
+        const MetaValue* vo = f.get("qwen4exp.ple.head_offsets");
+        return vm != nullptr && vm->items.size() == (size_t) NGRAM_SIZE &&
+               vv != nullptr && vv->items.size() == (size_t) PLE_N_HEADS &&
+               vo != nullptr && vo->items.size() == (size_t) PLE_N_HEADS;
     } catch (...) {
         return false;
     }
