@@ -51,7 +51,12 @@ def available_ram_mib() -> int | None:
 EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
                       "conclusion without unnecessary elaboration.",
                "medium": "Reasoning effort is set to medium. Think as much as the task needs, without unnecessary "
-                         "elaboration."}
+                         "elaboration.",
+               "high": "Reasoning effort is set to high. Think thoroughly through the task and verify key steps "
+                       "before concluding.",
+               "xhigh": "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
+                        "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and "
+                        "clarity in the final answer."}
 # the Qwen dialect's closer of thinking; other dialects carry their own
 REASONING_CLOSE = "\n</think>\n\n"
 # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
@@ -1156,7 +1161,7 @@ class Service:
         kwargs = self.dialect.template_kwargs(kwargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
-        if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
+        if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh")):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
@@ -1540,9 +1545,12 @@ class Service:
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
-        if self.sampling_defaults:     # the request's own fields win
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**self.sampling_defaults, **req_values}
+        req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+        mode_defaults = self.dialect.adapt_mode_sampling(
+            self.sampling_defaults, thinking=bool(thinking), explicit_keys=set(req_values)
+        )
+        if mode_defaults:              # the request's own fields win
+            sampling = {**mode_defaults, **req_values}
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -1802,14 +1810,23 @@ class Service:
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
-                                evs = cut(parser.feed(piece))
-                                think_after = getattr(parser, "in_thinking", parser.state == "reasoning")
+                                if hasattr(parser, "feed_cursor"):
+                                    cur0, cur1, raw_evs = parser.feed_cursor(piece)
+                                    evs = cut(raw_evs)
+                                    think_after = cur1.think_scope
+                                else:
+                                    cur0 = cur1 = None
+                                    evs = cut(parser.feed(piece))
+                                    think_after = getattr(parser, "in_thinking", parser.state == "reasoning")
                                 if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                     answered = True
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs,
-                                                                  think0=think_before, think1=think_after):
+                                    lp_items = (lp_channels.token_cursor(lp, cur0, cur1, evs)
+                                                if cur0 is not None else
+                                                lp_channels.token(lp, state0, parser.state, evs,
+                                                                  think0=think_before, think1=think_after))
+                                    for item in lp_items:
                                         yield "logprobs", item
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
@@ -2027,14 +2044,23 @@ class Service:
                             raw_ids.append(t)
                             think0_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
                             thinking_n += think0_extra
-                            state0 = parser.state
-                            evs = cut(parser.feed(detok.push(t)))
-                            think1_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
+                            if hasattr(parser, "feed_cursor"):
+                                cur0_ex, cur1_ex, raw_evs = parser.feed_cursor(detok.push(t))
+                                evs = cut(raw_evs)
+                                think1_extra = cur1_ex.think_scope
+                            else:
+                                cur0_ex = cur1_ex = None
+                                state0 = parser.state
+                                evs = cut(parser.feed(detok.push(t)))
+                                think1_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                 answered = True
                             if lp_channels is not None:       # written by the server: no entry of its own
-                                for item in lp_channels.token(None, state0, parser.state, evs,
-                                                              think0=think0_extra, think1=think1_extra):
+                                lp_items = (lp_channels.token_cursor(None, cur0_ex, cur1_ex, evs)
+                                            if cur0_ex is not None else
+                                            lp_channels.token(None, state0, parser.state, evs,
+                                                              think0=think0_extra, think1=think1_extra))
+                                for item in lp_items:
                                     yield "logprobs", item
                             self._note(n, evs, st, rate)
                             for ev in evs:

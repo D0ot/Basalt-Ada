@@ -99,6 +99,11 @@ class Channels:
                 return
         self.pending.clear()
 
+    def token_cursor(self, entry: dict | None, cur0, cur1, evs) -> list[tuple]:
+        """Route `entry` using two-layer `ParserCursor(think_scope, mode)` snapshots directly."""
+        return self.token(entry, cur0.legacy_state, cur1.legacy_state, evs,
+                          think0=cur0.think_scope, think1=cur1.think_scope)
+
     def token(self, entry: dict | None, state0: str, state1: str, evs, *,
               think0: bool | None = None, think1: bool | None = None) -> list[tuple]:
         """A token fed to the parser (`entry` None: one the server wrote itself), the parser's state before and after

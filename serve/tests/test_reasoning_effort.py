@@ -237,7 +237,7 @@ class Vocabulary(unittest.TestCase):
 
     def test_qwen_levels(self):
         svc = qwen_service()
-        for effort, word in (("low", "low"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh")):
+        for effort, word in (("low", "low"), ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh")):
             self.assertIn(f"Reasoning effort is set to {word}", self.render(svc, effort), effort)
         self.assertNotIn("Reasoning effort is set to", self.render(svc, "medium"))     # medium is the model's own
 
@@ -263,7 +263,7 @@ class Vocabulary(unittest.TestCase):
 
 class HarnessReplay(unittest.TestCase):
     """The body quecto-harness sends, with and without the caps /props reports, renders the effort it asked for."""
-    WANT = {"qwen": {"xhigh": "effort is set to xhigh", "high": "effort is set to xhigh", "medium": "",
+    WANT = {"qwen": {"xhigh": "effort is set to xhigh", "high": "effort is set to high", "medium": "",
                      "low": "effort is set to low"},
             "ds": {"xhigh": "Reasoning Effort: 100 ", "high": "Reasoning Effort: 75 ", "medium": "Reasoning Effort: 75 ",
                    "low": "Reasoning Effort: 50 "}}

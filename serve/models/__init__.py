@@ -64,6 +64,12 @@ class Dialect:
         raise NotImplementedError
 
 
+    def adapt_mode_sampling(self, configured: dict, *, thinking: bool,
+                            explicit_keys: set[str], use_official_when_empty: bool = False) -> dict:
+        """Adjust unrequested default sampling parameters for thinking vs non-thinking mode."""
+        return dict(configured)
+
+
 def dialect_for(arch: str | None) -> Dialect:
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one."""
     if arch == "deepseek41":

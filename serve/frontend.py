@@ -762,6 +762,40 @@ class ToolCall:
     id: str = field(default_factory=lambda: "call_" + uuid.uuid4().hex[:24])
 
 
+@dataclass(frozen=True)
+class ParserCursor:
+    """Two-layer orthogonal parser state: `think_scope` tracks whether an outer `<think>...</think>` block is still
+    open (even while recovering a `<tool_call>` emitted inside `<think>`), while `mode` names the active lexical parser
+    (`"thinking"`, `"text"`, `"tool_call"`, `"literal_call"`, or `"between"`)."""
+    think_scope: bool
+    mode: str
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("thinking", "text", "tool_call", "literal_call", "between"):
+            raise ValueError(f"invalid OutputParser mode: {self.mode!r}")
+
+    @classmethod
+    def from_legacy(cls, state: str, think_open: bool) -> "ParserCursor":
+        mode_map = {
+            "reasoning": "thinking",
+            "content": "text",
+            "call": "tool_call",
+            "literal_call": "literal_call",
+            "between": "between",
+        }
+        return cls(think_scope=bool(think_open or state == "reasoning"), mode=mode_map.get(state, "text"))
+
+    @property
+    def legacy_state(self) -> str:
+        return {
+            "thinking": "reasoning",
+            "text": "content",
+            "tool_call": "call",
+            "literal_call": "literal_call",
+            "between": "between",
+        }[self.mode]
+
+
 @dataclass
 class Event:
     kind: str                     # "reasoning" | "content" | "tool_call"
@@ -1321,6 +1355,17 @@ class OutputParser(CodeTracker):
         self.stream_tools = stream_tools
         self._reset_track()          # code fence, current line, backtick runs and indented-block state
         self._reset_scan()
+
+    @property
+    def cursor(self) -> ParserCursor:
+        """Atomic two-layer parser state snapshot `(think_scope, mode)`."""
+        return ParserCursor.from_legacy(self.state, self.think_open)
+
+    def feed_cursor(self, piece: str) -> tuple[ParserCursor, ParserCursor, list[Event]]:
+        """Advance the parser by `piece` and return `(cursor_before, cursor_after, events)` atomically."""
+        c0 = self.cursor
+        evs = self.feed(piece)
+        return c0, self.cursor, evs
 
     @property
     def in_thinking(self) -> bool:
