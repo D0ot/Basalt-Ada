@@ -256,11 +256,6 @@ bool parity(const Case& c, cudaStream_t s) {
         return false;
     cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-    if (c.type == 21 && !basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, dw)) {
-        std::printf("%-12s %5d x %5d  skipped: shape outside the one-tile path on this device\n", c.name, c.n_in, c.n_out);
-        cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yt);
-        return true;
-    }
     cudaDeviceSynchronize();
     basalt::kernels::native_quantize_q8_1(dx, xq, c.n_in, TM, s);
     for (int j = 0; j < TM; ++j)
@@ -350,10 +345,6 @@ bool edge_scale_parity(cudaStream_t s) {
             return false;
         cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-        if (c.type == 21 && !basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, dw)) {
-            cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yt);
-            continue;
-        }
         cudaDeviceSynchronize();
         basalt::kernels::native_quantize_q8_1(dx, xq, c.n_in, TM, s);
         for (int j = 0; j < TM; ++j)
@@ -443,8 +434,7 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
         }
         const double rms = std::sqrt(sd / std::max(sr, 1e-300));
         bool k = bits == 0 && rms < 1e-3;
-        if (c.type != 21 || basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, m == 0 ? dwa : dwb))
-            k = check_against_fp64(c, wc, xq, qcol, got.data(), g16, ref.data(), TM, "pair") && k;
+        k = check_against_fp64(c, wc, xq, qcol, got.data(), g16, ref.data(), TM, "pair") && k;
         uint64_t h = 1469598103934665603ull;   // FNV-1a of the 16-column output
         const uint8_t* hb = reinterpret_cast<const uint8_t*>(g16);
         for (std::size_t i = 0; i < (std::size_t) TM * c.n_out * 4; ++i) h = (h ^ hb[i]) * 1099511628211ull;

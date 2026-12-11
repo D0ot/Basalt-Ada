@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/kernels/q80_vhead.hpp - a Q8_0 output head (n_in 2560) held as bit planes, its exact kernels and its
+// include/basalt/models/qwen4exp/kernels/q80_vhead.hpp - a Q8_0 output head (n_in 2048 or 2560) held as bit planes, its exact kernels and its
 // two-stage verify head.
 //
 // The planes: a row keeps its 2720 bytes, laid out as the 80 block scales (fp16), then for every code u = q + 128 its
@@ -25,7 +25,7 @@ bool q80p_supported(int n_in, int ncols);
 void q80p_pack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Planes back to Q8_0 rows, in place.
 void q80p_unpack(void* rows, int64_t n, void* stream, int n_in = 2560);
-/// Every row exact: y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
+/// Every row exact (1..16 columns): y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.
 void q80p_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
@@ -35,7 +35,8 @@ void q80p_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1
 bool q80p_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
                           int n_rows, int ncols, void* stream);
 
-/// The two-stage head over 1..8 columns.  `k` (device): the exact list's length, 1..64; 0 runs every row exactly.
+/// The two-stage head over 1..16 columns (single-GPU, no link) or 1..8 columns (2-GPU split with `link_pub`/`link_sub`).
+/// `k` (device): the exact list's length, 1..64; 0 runs every row exactly.
 /// `scratch`: q80p_vhead_scratch_bytes(), zeroed once before first use (each call leaves it zeroed).
 /// `n_screen` (two-stage only): the rows [0, n_screen) are screened and scored as above; the entries of rows
 /// [n_screen, n_out) are set to -inf, for another card's share of the head.  `link_pub` / `link_sub`: the split's link

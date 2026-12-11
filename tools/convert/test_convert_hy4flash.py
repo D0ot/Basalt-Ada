@@ -317,6 +317,38 @@ class Hy4FlashTest(unittest.TestCase):
         mw.close()
         self.assertFalse(verify_pack.verify(str(bad_pack), str(q_gguf)))
 
+    def test_mtp_dense_conversion_records_close_container_contract(self):
+        from unittest import mock
+        import arch as A
+        from gguf_reader import GGUFFile
+        g0 = GGUFFile(self.gguf)
+        raw = self.gguf.read_bytes()
+        gw = GGUFWriter()
+        for k, v in g0.metadata.items():
+            if isinstance(v, int) and not isinstance(v, bool):
+                gw.add(k, v, "u32")
+            elif isinstance(v, list) and v and isinstance(v[0], int):
+                ty = "array:u64" if any(k.endswith(s) for s in ("multipliers", "offsets", "sizes")) else "array:u32"
+                gw.add(k, v, ty)
+            else:
+                gw.add(k, v)
+        f16_eh = np.linspace(-0.5, 0.5, 64, dtype="<f2").tobytes()
+        for t in g0.tensors:
+            if t.name == "blk.3.nextn.eh_proj.weight":
+                gw.add_raw(t.name, [16, 4], "F16", f16_eh)
+            else:
+                nb = t.expected_bytes()
+                gw.add_raw(t.name, t.shape, t.type_name, raw[g0.data_start + t.offset:g0.data_start + t.offset + nb])
+        f16_gguf = gw.write(self.t / "hy-mtp-f16.gguf")
+        out_pack = self.t / "out-mtp-conv.basalt"
+        hy_arch = A.for_architecture("hy_v4_flash")
+        with mock.patch.object(hy_arch, "form_table", {"nextn.eh_proj.weight": "BF16"}):
+            convert.convert(self.args(gguf=[str(f16_gguf)], out=str(out_pack), compat_bf16=True))
+            m = ModelFile(str(out_pack))
+            conv_names = {r["name"] for r in json.loads(m.read("meta"))["conversions"]["tensors"]}
+            self.assertIn("blk.3.nextn.eh_proj.weight", conv_names)
+            self.assertTrue(verify_pack.verify(str(out_pack), str(f16_gguf)))
+
 
 if __name__ == "__main__":
     unittest.main()
