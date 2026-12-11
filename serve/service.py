@@ -178,6 +178,9 @@ class Service:
         self.last_timings = None                         # last request's timings
         self.last_request_at = None                      # last request start or finish
         self.started_at = time.time()
+        self.trim_cooldown_s = 0.0
+        self._last_trim_at = 0.0
+        self.allow_local_files = False
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
         self.live_lock = threading.Lock()               # one combined live line per LIVE_EVERY_S, whichever request is first
@@ -464,6 +467,11 @@ class Service:
             return {"status": "not loaded"}
         if getattr(self.engine, "asleep", False) is True:
             return {"status": "asleep"}
+        now_mono = time.monotonic()
+        if self.trim_cooldown_s > 0 and self._last_trim_at > 0:
+            rem = self.trim_cooldown_s - (now_mono - self._last_trim_at)
+            if rem > 0:
+                return {"status": "cooldown", "retry_after_s": round(rem, 2)}
         busy = {"status": "busy", "note": "a request is running; the engine trims itself if RAM runs low"}
         if not self.fifo.acquire(timeout=wait):
             return busy
@@ -484,6 +492,7 @@ class Service:
                     return busy
                 raise
             print(f"[server] trim: {got.get('before_mib')} -> {got.get('after_mib')} MiB free", flush=True)
+            self._last_trim_at = time.monotonic()
             return {"status": "ok", **got}
         finally:
             if ctl is not None:

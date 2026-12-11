@@ -32,6 +32,8 @@ KNOWN_ENGINE_ENV_KNOBS: dict[str, tuple[str, str]] = {
     "BASALT_NVFP4_ROT": ("0", "apply Walsh-Hadamard rotation to NVFP4 KV cells"),
     "BASALT_NVFP4_VBIAS": ("1", "apply 16x E4M3 scale bias on NVFP4 V micro-blocks"),
     "BASALT_QSA_DEC_TC": ("0", "use BF16 Tensor Core MMA in sparse decode attention"),
+    "BASALT_L2_PERSIST": ("1", "pin hot score/KV scratch windows in GPU persisting L2 cache"),
+    "BASALT_QSA_FP8_MMA": ("1", "use sm_89+ FP8 E4M3 Tensor Core MMA on --qsa-idx fp8 prompt scoring"),
     "BASALT_QSA_IDX_FP8": ("0", "default --qsa-idx auto to FP8 E4M3 pooled keys"),
     "BASALT_QSA_PREFILL_FP32": ("auto", "3xTF32 block threshold for FP32 sparse indexer"),
     "BASALT_SH_DEFER_GATE": ("1", "defer shared-expert gate multiply after down projection"),
@@ -125,3 +127,15 @@ def active_overrides(environ: Mapping[str, str] | None = None) -> list[tuple[str
             items.append((k, trimmed))
     items.sort()
     return items
+
+
+def allow_unauthenticated() -> bool:
+    return get_bool("BASALT_ALLOW_UNAUTHENTICATED", False)
+
+
+def allow_local_files() -> bool:
+    return get_bool("BASALT_ALLOW_LOCAL_FILES", False)
+
+
+def max_http_threads(default: int = 64) -> int:
+    return get_int("BASALT_MAX_HTTP_THREADS", default, min_val=1)

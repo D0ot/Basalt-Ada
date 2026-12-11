@@ -1,6 +1,7 @@
 """Host and origin checks, the allowed names, and the exposure test for a server without an API key."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import socket
@@ -18,9 +19,17 @@ FORWARDING_PREFIXES = ("x-forwarded-", "x-original-", "x-envoy-", "x-amzn-", "x-
                        "tailscale-")
 
 
-def exposed_without_key(host: str, api_key: str) -> bool:
-    """True when the server listens beyond this PC without an API key."""
-    return host not in LOOPBACK_NAMES and not api_key
+def exposed_without_key(host: str, api_key: str, *, allow_unauthenticated: bool = False) -> bool:
+    """True when the server listens beyond this PC without an API key and --allow-unauthenticated was not set."""
+    return (not allow_unauthenticated) and (host not in LOOPBACK_NAMES) and (not api_key)
+
+
+def principal_scope(credential: str | None) -> str:
+    """Non-reversible 16-hex principal identifier for isolating session affinity and live streams across API tokens."""
+    raw = (credential or "").strip()
+    if not raw:
+        return "anon"
+    return "key:" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def api_key_of(value) -> str:

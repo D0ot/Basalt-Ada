@@ -144,6 +144,9 @@ def _anthropic(part: dict) -> tuple:
     if kind == "text":
         if not isinstance(src.get("data"), str):
             raise ValueError("a text document's source.data must be a string")
+        raw_t = src["data"].encode("utf-8", "replace")
+        if any(x in str(src.get("media_type") or "").lower() for x in ("xml", "svg", "html")) or raw_t[:512].lstrip().startswith((b"<?xml", b"<!")):
+            _reject_xml_entities(raw_t, name)
         return (_text_item(_wrap(name, None, context, _clean(src["data"]))),)
     if kind == "content":                                   # the client's own text and image blocks
         body = src.get("content")
@@ -158,7 +161,7 @@ def _anthropic(part: dict) -> tuple:
                 text = block.get("text")
                 if text is not None and not isinstance(text, str):
                     raise ValueError("a content document's text block must have a string text")
-                items.append(_text_item(text or ""))
+                items.append(_text_item(_escape_framing_tags(text or "")))
             elif isinstance(block, dict) and block.get("type") == "image":
                 items.append(block)
             else:
@@ -238,6 +241,8 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")
     if media.startswith("text/") or media in _TEXT_TYPES or (media in ("", "application/octet-stream") and not pdf):
+        if any(x in media for x in ("xml", "svg", "html")) or data[:512].lstrip().startswith((b"<?xml", b"<!")):
+            _reject_xml_entities(data, name)
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -432,6 +437,7 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int] | None = None):
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     if state is not None:
         state[0] += len(raw)
+    _reject_xml_entities(raw, path)
     return ElementTree.fromstring(raw)
 
 
@@ -517,27 +523,44 @@ def _clean(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+_XML_ENTITY_RE = re.compile(rb"<!\s*(?:ENTITY|DOCTYPE)\b", re.IGNORECASE)
+_FRAME_TAG_RE = re.compile(r"<(/?)(document|context)\b", re.IGNORECASE)
+
+
+def _reject_xml_entities(raw: bytes, label: str = "document") -> None:
+    """Refuse XML/HTML/SVG/OOXML payloads carrying DTD or ENTITY declarations (XXE / entity-expansion defense)."""
+    if _XML_ENTITY_RE.search(raw):
+        raise ValueError(f"document {label!r}: XML <!DOCTYPE / <!ENTITY declarations are not allowed")
+
+
+def _escape_framing_tags(text: str) -> str:
+    """Neutralize literal <document>, </document>, <context>, </context> breakout tags inside document text."""
+    return _FRAME_TAG_RE.sub(r"&lt;\1\2", text)
+
+
 def _quoted(name: str) -> str:
-    """A client-given name as one quoted line."""
-    return '"' + re.sub(r"[\x00-\x1f\x7f]+", " ", name).replace('"', "'") + '"'
+    """A client-given name as one quoted attribute value without tag breakout characters."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", name).replace('"', "'").replace("<", "&lt;").replace(">", "&gt;")
+    return '"' + cleaned + '"'
 
 
 def _header(name: str, pages: int | None, context: str | None, read: str | None = None) -> str:
     head = (f"<document name={_quoted(name)}" + (f" pages=\"{pages}\"" if pages is not None else "") +
             (f" read=\"{read}\"" if read else "") + ">\n")
-    return head + (f"<context>{context}</context>\n" if context else "")
+    return head + (f"<context>{_escape_framing_tags(context)}</context>\n" if context else "")
 
 
 def _wrap(name: str, pages: int | None, context: str | None, body: str, count: str = "") -> str:
     head = _header(name, pages, context)
     if count:
         head = head.replace(">\n", f" {count}>\n", 1)
-    return f"{head}{body}\n</document>"
+    return f"{head}{_escape_framing_tags(body)}\n</document>"
 
 
 def _framed(name: str, pages: int, read: str | None, context: str | None, items: tuple) -> tuple:
     """A PDF's cached page items inside its document frame."""
-    items = [dict(i) for i in items]
+    items = [({**i, "text": _escape_framing_tags(i["text"])} if i.get("type") == "text" and isinstance(i.get("text"), str) else dict(i))
+             for i in items]
     head = _header(name, pages, context, read)
     if items and items[0]["type"] == "text":
         items[0]["text"] = head + items[0]["text"]

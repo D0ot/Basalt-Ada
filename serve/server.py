@@ -310,6 +310,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
+    svc.trim_cooldown_s = 10.0
+    svc.allow_local_files = bool(getattr(a, 'allow_local_files', False))
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     if multi:
@@ -388,8 +390,41 @@ def main() -> int:
             for m, used_argv, file_engine, cli_engine in settings]
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
+    from serve.engine.env import (
+        allow_local_files as env_allow_local_files,
+        allow_unauthenticated as env_allow_unauthenticated,
+        max_http_threads as env_max_http_threads,
+    )
+    used_argv = settings[0][1]
+    if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
+           for i, x in enumerate(used_argv)):
+        print("[server] error: --api-key is empty (give a key, or leave it out)", file=sys.stderr)
+        return 2
+    if a.api_key_file:
+        if a.api_key:
+            print("[server] error: give --api-key or --api-key-file, not both", file=sys.stderr)
+            return 2
+        try:
+            a.api_key = api_key_from_file(a.api_key_file)
+            a.api_key_file = ""
+        except ValueError as e:
+            print(f"[server] error: {e}", file=sys.stderr)
+            return 2
     try:
-        image_sources = image_sources_of(a.image_url_host, a.image_dir, a.image_remote_only)
+        resolved_api_key = api_key_of(a.api_key)
+    except ValueError as e:
+        print(f"[server] error: {e}: give a key, or leave --api-key out", file=sys.stderr)
+        return 2
+    allow_unauth = bool(getattr(a, "allow_unauthenticated", False) or env_allow_unauthenticated())
+    if exposed_without_key(a.host, resolved_api_key, allow_unauthenticated=allow_unauth):
+        fail(f"refusing to bind non-loopback host {a.host!r} without --api-key "
+             "(pass --api-key KEY / --api-key-file FILE, or --allow-unauthenticated to override)")
+    allow_local = bool(getattr(a, "allow_local_files", False) or env_allow_local_files())
+    effective_remote_only = bool(
+        a.image_remote_only or ((a.host not in LOOPBACK_NAMES) and not allow_local)
+    )
+    try:
+        image_sources = image_sources_of(a.image_url_host, a.image_dir, effective_remote_only)
     except ValueError as e:
         fail(str(e))
     try:                                                # fail fast if the port is taken
@@ -470,7 +505,10 @@ def main() -> int:
                     print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
             s.totals_path = tp
             s.load_totals(pricing_cli)
-    httpd = serve(router, host=a.host, port=a.port)
+    max_threads = a.max_http_threads if getattr(a, 'max_http_threads', None) is not None else env_max_http_threads()
+    if max_threads < 1:
+        fail(f'--max-http-threads {max_threads} must be at least 1')
+    httpd = serve(router, host=a.host, port=a.port, max_threads=max_threads)
     here = url_host(a.host)
 
     def announcer(s: Service, m):
@@ -517,8 +555,8 @@ def main() -> int:
             print(tagged("network", f"http://{url_host(ip)}:{a.port}/v1"), flush=True)
         if not ips:
             print(tagged("network", f"port={a.port}"), flush=True)
-        if exposed_without_key(a.host, svc.api_key):
-            print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
+        if exposed_without_key(a.host, svc.api_key, allow_unauthenticated=False):
+            print(tagged("warning", "no api key, open to the network (--allow-unauthenticated active)"), flush=True)
     if not a.mock_engine and not a.lazy:
         if multi:
             router.preload(svc)                         # the first entry; a failed load leaves the others servable

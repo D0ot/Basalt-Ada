@@ -602,6 +602,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="treat requests from this machine as remote too, so they get only data: URLs and what "
                          "--image-url-host and --image-dir allow. For a server behind anything on this machine that "
                          "forwards other people's requests")
+    ap.add_argument("--allow-local-files", action="store_true",
+                    help="allow local filesystem media paths from loopback even when --api-key or a non-loopback "
+                         "--host is configured")
+    ap.add_argument("--allow-unauthenticated", action="store_true",
+                    help="explicitly allow binding a non-loopback --host without --api-key")
+    ap.add_argument("--max-http-threads", type=int, default=64, metavar="N",
+                    help="maximum concurrent HTTP request worker threads (default 64)")
     ap.add_argument("--host", default="127.0.0.1",
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other "
                          "devices on your network (give --api-key)")

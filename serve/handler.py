@@ -1,6 +1,8 @@
 """The HTTP server and its request handler: routes, authentication, CORS and streaming."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import json
 import math
 import os
@@ -31,7 +33,7 @@ from serve.frontend import anthropic_to_messages, forced_call, openai_to_message
 from serve.api.openai import checked_return_progress, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import primed
-from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
+from serve.security import host_allowed, host_names_for, key_matches, principal_scope, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import Router
@@ -135,14 +137,38 @@ def make_handler(target: Service | Router):
         SESSION_HEADERS = ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
                            "x-grok-conv-id", "x-grok-session-id")
 
+        def _raw_caller_key(self) -> str:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return (self.headers.get("x-api-key") or "").strip()
+
+        def _has_valid_api_key(self) -> bool:
+            if not svc.api_key:
+                return True
+            given = self._raw_caller_key()
+            return bool(given) and key_matches(given, svc.api_key)
+
+        def _caller_principal(self) -> str:
+            return principal_scope(self._raw_caller_key())
+
         def _session_id(self, req) -> str | None:
-            """The conversation this request belongs to, or None when it names no session (admission is prompt-only)."""
+            """The conversation this request belongs to, scoped to the caller's auth principal when API keys are used."""
+            raw_sid = None
             for h in self.SESSION_HEADERS:
                 v = (self.headers.get(h) or "").strip()
                 if v:
-                    return v
-            v = req.get("session_id") if isinstance(req, dict) else None
-            return v if isinstance(v, str) and v else None
+                    raw_sid = v
+                    break
+            if raw_sid is None:
+                v = req.get("session_id") if isinstance(req, dict) else None
+                if isinstance(v, str) and v:
+                    raw_sid = v
+            if not raw_sid:
+                return None
+            if svc.api_key or self._raw_caller_key():
+                return f"{self._caller_principal()}:{raw_sid}"
+            return raw_sid
 
         def log_message(self, fmt, *args):
             pass
@@ -485,11 +511,14 @@ def make_handler(target: Service | Router):
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
                 shown = router.shown()
-                load = shown.load_progress()
-                self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                                 "images": shown.vision is not None, "api_key": bool(svc.api_key),
-                                 "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                                 "percent": load.get("percent") if load else None, "swap": router.swap_status()})
+                if svc.api_key and not self._has_valid_api_key():
+                    self._json(200, {"status": "ok", "loaded": shown.loaded(), "api_key": True})
+                else:
+                    load = shown.load_progress()
+                    self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
+                                     "images": shown.vision is not None, "api_key": bool(svc.api_key),
+                                     "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                                     "percent": load.get("percent") if load else None, "swap": router.swap_status()})
             elif path == "/status":
                 if not self._authorized():                  # it shows the last answer's tail
                     return
@@ -1130,12 +1159,27 @@ class Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second process hijack an already-bound port; use SO_EXCLUSIVEADDRUSE instead.
     allow_reuse_address = os.name != "nt"
     request_queue_size = 256      # socketserver's backlog of 5 resets some clients of a burst of simultaneous connections
+    max_threads: int = 64
 
     router: Router | None = None
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, max_threads: int = 64, **kwargs):
         self.log_stop = threading.Event()
+        self.max_threads = max(1, int(max_threads or 64))
+        self._pool: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=self.max_threads, thread_name_prefix="basalt-http"
+        )
         super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        pool = self._pool
+        if pool is None:
+            self.close_request(request)
+            return
+        try:
+            pool.submit(self.process_request_thread, request, client_address)
+        except RuntimeError:
+            self.close_request(request)
 
     def server_bind(self):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -1152,6 +1196,9 @@ class Server(ThreadingHTTPServer):
         self.log_stop.set()
         if getattr(self, "ui_state", None) is not None:
             self.ui_state.close()
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
         super().server_close()
         if self.router is not None:
             self.router.stop_telemetry()           # serve() started the sampler, so closing the server ends it
@@ -1161,12 +1208,12 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080) -> ThreadingHTTPServer:
+def serve(target: Service | Router, host="127.0.0.1", port=8080, *, max_threads: int = 64) -> ThreadingHTTPServer:
     router = target if isinstance(target, Router) else Router([target])
     svc = router.front
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     router.start_telemetry()
-    httpd = Server((host, port), make_handler(router))
+    httpd = Server((host, port), make_handler(router), max_threads=max_threads)
     httpd.router = router
     httpd.ui_state = UIState(router)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
