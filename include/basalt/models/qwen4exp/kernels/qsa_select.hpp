@@ -29,6 +29,14 @@ bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* 
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
                            bool idx_fp8 = false, bool skip_identity = false);
 
+/// Native Ada/Hopper/Blackwell (`sm_89+`) FP8 E4M3 Tensor Core prompt scorer (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`)
+/// for `--qsa-idx fp8` (`QsaIdxFp8Row`, four 32-channel sub-blocks with IEEE FP32 scales; queries quantized once per CTA in
+/// matching 32-channel E4M3 sub-blocks, accumulated in FP32, with exact FP32 tail block `n_bid`).
+bool qsa_block_scores_fp8_ready(const QsaShapes& s);
+bool qsa_block_scores_fp8(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                          bool idx_fp8 = true, bool skip_identity = false);
+
 /// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
 /// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition
 /// keeps its best blocks, a query of several partitions then selects among them, 16 lists of candidates a CTA and as

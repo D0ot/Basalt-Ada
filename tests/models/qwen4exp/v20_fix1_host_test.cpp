@@ -98,6 +98,33 @@ void test_qsa_prefill_select_plan() {
                                                     /*bf16_ready=*/true, kAutoFp32Blocks);
         check(p_fp32.force_3x && p_fp32.sel_win == 256, "1M FP32 3xTF32 also shrinks widened sel_batch=2048 down to 256");
     }
+    // 6. Adaptive L2 cache window scaling & native sm_89+ FP8 MMA planning
+    {
+        check(qsa_l2_window_score_bytes(0) == (24ll << 20), "unknown L2 defaults to 24 MiB window");
+        check(qsa_l2_window_score_bytes(36ll << 20) == (24ll << 20), "RTX 4070 36 MiB L2 selects 24 MiB window");
+        check(qsa_l2_window_score_bytes(72ll << 20) == (48ll << 20), "RTX 4090 72 MiB L2 widens to 48 MiB window");
+        check(qsa_l2_window_score_bytes(6ll << 20) == (4ll << 20), "6 MiB L2 shrinks score window to 4 MiB");
+        check(parse_qsa_fp8_mma_enabled(nullptr) && parse_qsa_fp8_mma_enabled("1"), "BASALT_QSA_FP8_MMA enabled by default");
+        check(!parse_qsa_fp8_mma_enabled("0") && !parse_qsa_fp8_mma_enabled("off"), "BASALT_QSA_FP8_MMA=0/off disables FP8 MMA");
+
+        const auto p_small_l2 = plan_qsa_prefill_select(2048, max_blocks_1m, 2048, tp_bytes, /*idx_fp8=*/false,
+                                                        /*bf16_ready=*/true, kAutoFp32Blocks, /*l2_bytes=*/6ll << 20);
+        check((uint64_t) p_small_l2.sel_win * (uint64_t) p_small_l2.sel_stride * sizeof(float) <= (4ull << 20),
+              "6 MiB L2 caps sel_win inside 4 MiB score window");
+
+        const auto p_4090 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, /*tight_tp=*/1024, /*idx_fp8=*/true,
+                                                    /*bf16_ready=*/true, kAutoFp32Blocks, /*l2_bytes=*/72ll << 20,
+                                                    /*fp8_mma_ready=*/true);
+        check(p_4090.sel_win == 512,
+              "sm_89+ FP8 MMA on 72 MiB L2 widens 1M sel_win to 512 without clamping to two-pass m.attn scratch");
+
+        const uint64_t tight_tp_256 = tp::layout(256, max_blocks_1m).total;
+        const auto p_4090_legacy = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tight_tp_256, /*idx_fp8=*/true,
+                                                           /*bf16_ready=*/true, kAutoFp32Blocks, /*l2_bytes=*/72ll << 20,
+                                                           /*fp8_mma_ready=*/false);
+        check(p_4090_legacy.sel_win == 256,
+              "without sm_89+ FP8 MMA, 1M two-pass still clamps sel_win to m.attn scratch ceiling");
+    }
 }
 
 void test_folded_window_admit_draft_contract() {

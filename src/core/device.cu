@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/cuda_cc.hpp"
+#include "basalt/kernels/cuda_device.hpp"
 #include "basalt/platform/dynlib.hpp"
 
 #include <cuda_runtime.h>
@@ -49,13 +50,23 @@ int plan_sms(int ordinal) {
     if (dev < 0 || dev >= 64) dev = 0;
     int v = g_plan_sms[dev].load(std::memory_order_relaxed);
     if (v == 0) {
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) {
-            cudaGetLastError();
-            v = 1;
-        }
+        v = kernels::cuda_sm_count(dev);
+        if (v <= 0) v = 1;
         g_plan_sms[dev].store(v, std::memory_order_relaxed);
     }
     return v;
+}
+
+int device_sm_count(int ordinal) { return kernels::cuda_sm_count(ordinal); }
+
+int64_t device_l2_bytes(int ordinal) { return kernels::cuda_l2_bytes(ordinal); }
+
+bool set_stream_l2_persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio) {
+    return kernels::cuda_set_stream_l2_persistence((cudaStream_t) stream, base_ptr, num_bytes, hit_ratio);
+}
+
+void reset_stream_l2_persistence(void* stream) {
+    kernels::cuda_reset_stream_l2_persistence((cudaStream_t) stream);
 }
 
 int device_count() {

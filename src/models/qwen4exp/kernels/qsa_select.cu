@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/kernels/cuda_device.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
@@ -446,6 +447,183 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
         buf = 1 - buf;
     }
 }
+
+// ---- Native sm_89+ FP8 E4M3 Tensor Core block scorer (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`)
+// for `--qsa-idx fp8` (`QsaIdxFp8Row`, 144 B/block = 128 B E4M3 codes + 4 IEEE FP32 per-32-channel scales).
+constexpr int FP8_QT = 32;
+constexpr int FP8_NB = 64;
+constexpr int FP8_SMEM = 2 * FP8_NB * (int) sizeof(QsaIdxFp8Row);
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#define SEL_FP8_MMA 1
+#else
+#define SEL_FP8_MMA 0
+#endif
+
+__device__ __forceinline__ void mma_e4m3_k32(float* f, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr unsigned short z = 0;
+    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+                 : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+                   "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z), "h"(z));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void) f; (void) a; (void) b0; (void) b1;
+#endif
+}
+
+__global__ void __launch_bounds__(256, 2) block_scores_fp8_kernel(const float* __restrict__ pooled,
+                                                                  const float* __restrict__ q_idx,
+                                                                  const int32_t* __restrict__ steps, int64_t nq,
+                                                                  int64_t max_blocks, int64_t reach,
+                                                                  float* __restrict__ out, int skip_identity = 0) {
+#if SEL_FP8_MMA
+    extern __shared__ __align__(16) uint8_t fp8_sm[];
+    pdl_wait();
+    pdl_launch_dependents();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.y * FP8_QT;
+    __shared__ int s_hi;
+    __shared__ int s_nbid[FP8_QT];
+    if (t == 0) s_hi = 0;
+    __syncthreads();
+    if (t < FP8_QT) {
+        int nb = 0;
+        if (q0 + t < nq) {
+            const int32_t* st = steps + (q0 + t) * kStepCount;
+            if (!skip_identity || st[kStepNKv] > st[kStepWidth]) nb = st[kStepNBid];
+        }
+        s_nbid[t] = nb;
+        if (nb > 0) atomicMax(&s_hi, nb);
+    }
+    __syncthreads();
+    const int64_t hi = s_hi < reach ? s_hi : reach;
+    const int64_t first = (int64_t) blockIdx.x * FP8_NB, stride = (int64_t) gridDim.x * FP8_NB;
+    if (first >= hi) return;
+
+    QsaIdxFp8Row* ksm = reinterpret_cast<QsaIdxFp8Row*>(fp8_sm);
+    const uint4* gbase = reinterpret_cast<const uint4*>(pooled);
+    uint4 pf0, pf1, pf2;
+    auto load = [&](int64_t b0) {
+        const int64_t rem_rows = hi - b0 < FP8_NB ? (hi - b0 > 0 ? hi - b0 : 0) : FP8_NB;
+        const int valid_u4 = (int) rem_rows * 9;
+        const int64_t g0 = b0 * 9;
+        pf0 = t < valid_u4 ? __ldg(gbase + g0 + t) : make_uint4(0u, 0u, 0u, 0u);
+        pf1 = (256 + t) < valid_u4 ? __ldg(gbase + g0 + 256 + t) : make_uint4(0u, 0u, 0u, 0u);
+        if (t < 64) pf2 = (512 + t) < valid_u4 ? __ldg(gbase + g0 + 512 + t) : make_uint4(0u, 0u, 0u, 0u);
+    };
+    auto store = [&](int buf) {
+        uint4* dst = reinterpret_cast<uint4*>(ksm + buf * FP8_NB);
+        dst[t] = pf0;
+        dst[256 + t] = pf1;
+        if (t < 64) dst[512 + t] = pf2;
+    };
+    load(first);
+    store(0);
+    __syncwarp();
+
+    uint32_t qa[IDX_DIM / 32][4];
+    float q_sc[IDX_DIM / 32][2];
+    const int qr0 = warp * 4 + (gid >> 2);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int64_t qr = q0 + qr0 + half * 2;
+        const float* qp = q_idx + (qr < nq ? qr : 0) * IDX_HEADS * IDX_DIM + (gid & 3) * IDX_DIM;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 32; ++k) {
+            float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 v1 = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (qr < nq) {
+                v0 = *reinterpret_cast<const float4*>(qp + k * 32 + lid * 4);
+                v1 = *reinterpret_cast<const float4*>(qp + k * 32 + 16 + lid * 4);
+            }
+            auto clean_f = [](float x) {
+                return ((__float_as_uint(x) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x;
+            };
+            v0.x = clean_f(v0.x); v0.y = clean_f(v0.y); v0.z = clean_f(v0.z); v0.w = clean_f(v0.w);
+            v1.x = clean_f(v1.x); v1.y = clean_f(v1.y); v1.z = clean_f(v1.z); v1.w = clean_f(v1.w);
+            float amax = fmaxf(
+                fmaxf(fmaxf(idx_fp8_abs_ieee(v0.x), idx_fp8_abs_ieee(v0.y)),
+                      fmaxf(idx_fp8_abs_ieee(v0.z), idx_fp8_abs_ieee(v0.w))),
+                fmaxf(fmaxf(idx_fp8_abs_ieee(v1.x), idx_fp8_abs_ieee(v1.y)),
+                      fmaxf(idx_fp8_abs_ieee(v1.z), idx_fp8_abs_ieee(v1.w))));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            const float sc = amax > 0.0f ? __fdiv_rn(amax, 448.0f) : 0.0f;
+            q_sc[k][half] = sc;
+            auto pack4 = [&](float4 v) -> uint32_t {
+                if (!(sc > 0.0f)) return 0u;
+                const uint32_t c0 = (uint8_t) __nv_cvt_float_to_fp8(__fdiv_rn(v.x, sc), __NV_SATFINITE, __NV_E4M3);
+                const uint32_t c1 = (uint8_t) __nv_cvt_float_to_fp8(__fdiv_rn(v.y, sc), __NV_SATFINITE, __NV_E4M3);
+                const uint32_t c2 = (uint8_t) __nv_cvt_float_to_fp8(__fdiv_rn(v.z, sc), __NV_SATFINITE, __NV_E4M3);
+                const uint32_t c3 = (uint8_t) __nv_cvt_float_to_fp8(__fdiv_rn(v.w, sc), __NV_SATFINITE, __NV_E4M3);
+                return c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+            };
+            qa[k][half] = pack4(v0);
+            qa[k][half + 2] = pack4(v1);
+        }
+        __syncwarp();
+    }
+    __syncthreads();
+
+    int buf = 0;
+    for (int64_t b0 = first; b0 < hi; b0 += stride) {
+        const bool more = b0 + stride < hi;
+        if (more) load(b0 + stride);
+        const QsaIdxFp8Row* keys = ksm + buf * FP8_NB;
+        float acc[FP8_NB / 8][4];
+#pragma unroll
+        for (int n = 0; n < FP8_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 32; ++k) {
+            const float fa0 = q_sc[k][0], fa1 = q_sc[k][1];
+#pragma unroll
+            for (int n = 0; n < FP8_NB / 8; ++n) {
+                const uint8_t* kr = keys[n * 8 + gid].qs + k * 32 + lid * 4;
+                const uint32_t b0w = *reinterpret_cast<const uint32_t*>(kr);
+                const uint32_t b1w = *reinterpret_cast<const uint32_t*>(kr + 16);
+                float f[4] = {0.f, 0.f, 0.f, 0.f};
+                mma_e4m3_k32(f, qa[k], b0w, b1w);
+                const float fb0 = keys[n * 8 + 2 * lid].scale[k];
+                const float fb1 = keys[n * 8 + 2 * lid + 1].scale[k];
+                acc[n][0] += f[0] * (fa0 * fb0);
+                acc[n][1] += f[1] * (fa0 * fb1);
+                acc[n][2] += f[2] * (fa1 * fb0);
+                acc[n][3] += f[3] * (fa1 * fb1);
+            }
+        }
+        const int nb0 = s_nbid[qr0], nb1 = s_nbid[qr0 + 2];
+#pragma unroll
+        for (int n = 0; n < FP8_NB / 8; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = fmaxf(acc[n][j], 0.f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int half = j / 2;
+                const int64_t qr = q0 + qr0 + half * 2;
+                const int nb = half == 0 ? nb0 : nb1;
+                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
+                if ((gid & 3) == 0 && qr < nq && b < nb && b < max_blocks)
+                    out[qr * max_blocks + b] = v;
+            }
+        }
+        if (more) store(1 - buf);
+        __syncthreads();
+        buf = 1 - buf;
+    }
+#else
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out; (void) skip_identity;
+    __trap();
+#endif
+}
+
 
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
@@ -1186,15 +1364,8 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         std::exit(1);
     }
     if (nq <= MQ && active_blocks <= 0) {
-        static int grid_of[64] = {};
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
-        if (grid_of[dev] == 0) {
-            int sms = 0;
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            grid_of[dev] = 2 * (sms > 0 ? sms : 64);
-        }
-        const dim3 g((unsigned) grid_of[dev]);
+        const int sms = cuda_sm_count();
+        const dim3 g((unsigned) (2 * (sms > 0 ? sms : 64)));
         const int sk = skip_identity ? 1 : 0;
         if (idx_fp8) {
             if (nq <= 2)
@@ -1242,16 +1413,8 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
         basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
         std::exit(1);
     }
-    static std::atomic<int> seg_grid[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
-    int grid_x = seg_grid[dev].load(std::memory_order_relaxed);
-    if (grid_x == 0) {
-        int sms = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        grid_x = 2 * (sms > 0 ? sms : 64);
-        seg_grid[dev].store(grid_x, std::memory_order_relaxed);
-    }
+    const int sms = cuda_sm_count();
+    const int grid_x = 2 * (sms > 0 ? sms : 64);
     launch_pdl(block_scores_seg_kernel, dim3((unsigned) grid_x), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream,
                t, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
     const cudaError_t e = cudaGetLastError();
@@ -1328,11 +1491,8 @@ bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* 
                            bool idx_fp8, bool skip_identity) {
     if (nq <= 0) return true;
     if (idx_fp8 || nq > 65535 * BF_QT || !qsa_block_scores_bf16_ready(s)) return false;
-    int dev = 0;
-    cudaGetDevice(&dev);
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-    int sms = 0;
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int sms = cuda_sm_count();
     // stripes of key stages per query tile: about four CTAs an SM over the call (NInfer's worker count)
     const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
     int64_t stripes = (4 * (int64_t) (sms > 0 ? sms : 46) + tiles - 1) / tiles;
@@ -1346,6 +1506,55 @@ bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* 
                scores, sk);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+
+bool qsa_block_scores_fp8_ready(const QsaShapes& s) {
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    static std::atomic<int> ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    int st_ok = ok[dev].load(std::memory_order_acquire);
+    if (st_ok == 0) {
+        int major = 0, minor = 0;
+        cudaFuncAttributes fa{};
+        const bool supp =
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            (major * 10 + minor) >= 89 &&
+            cudaFuncGetAttributes(&fa, block_scores_fp8_kernel) == cudaSuccess &&
+            fa.ptxVersion >= 89 && fa.binaryVersion >= 89 &&
+            cudaFuncSetAttribute(block_scores_fp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FP8_SMEM) ==
+                cudaSuccess;
+        cudaGetLastError();
+        st_ok = supp ? 1 : 2;
+        ok[dev].store(st_ok, std::memory_order_release);
+    }
+    return st_ok == 1;
+}
+
+bool qsa_block_scores_fp8(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                          bool idx_fp8, bool skip_identity) {
+    if (nq <= 0) return true;
+    if (!idx_fp8 || nq > 65535 * FP8_QT || !qsa_block_scores_fp8_ready(s)) return false;
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    const int sms = cuda_sm_count();
+    const int64_t tiles = (nq + FP8_QT - 1) / FP8_QT, stages = (reach + FP8_NB - 1) / FP8_NB;
+    int64_t stripes = (4 * (int64_t) (sms > 0 ? sms : 46) + tiles - 1) / tiles;
+    if (stripes > stages / 8) stripes = stages / 8;
+    if (stripes < 1) stripes = 1;
+    const int sk = skip_identity ? 1 : 0;
+    cudaStream_t st = (cudaStream_t) stream;
+    launch_pdl(block_scores_fp8_kernel, dim3((unsigned) stripes, (unsigned) tiles), dim3(256), (size_t) FP8_SMEM, st,
+               pooled, q_idx, steps, nq, max_blocks, reach, scores, sk);
+    launch_pdl(block_scores_tail_kernel, dim3((unsigned) nq), dim3(32), (size_t) 0, st, dead, q_idx, steps, max_blocks,
+               scores, sk);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_fp8: %s", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
 

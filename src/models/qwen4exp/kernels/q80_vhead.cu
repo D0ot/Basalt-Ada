@@ -3,6 +3,7 @@
 // Built with --use_fast_math like native_mmvq.cu, whose Q8_0 x q8_1 dot the exact rows repeat.
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/cuda_device.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "q80p.cuh"
 #include "smem_opt_in.cuh"
@@ -764,9 +765,7 @@ void dispatch_kb(const void* w, const void* x, float* y, int n_out, int n_scr, i
 
 template <int NC>
 void launch_list(const float* y, int n_out, const int* k, VScratch* vs, unsigned* list, unsigned* link, cudaStream_t s) {
-    int sms = 0, dev = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int sms = basalt::kernels::cuda_sm_count();
     q80p_list_kernel<NC><<<(unsigned) std::max(sms, 1), 256, 0, s>>>(y, n_out, k, vs, list, link);
 }
 

@@ -13,6 +13,7 @@
 // weights are constant).  The q8_1 columns are read through L1.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/kernels/cuda_device.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -1228,13 +1229,7 @@ template<int TYPE, int S, int MT, int KS, int NB = 1>
 }
 
 [[maybe_unused]] int sm_count() {
-    static const int n = [] {
-        int dev = 0, v = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-        return v;
-    }();
-    return n;
+    return basalt::kernels::cuda_sm_count();
 }
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code

@@ -274,6 +274,70 @@ int main(int argc, char** argv) {
                         same ? "bitwise" : "DIFFERS", max_rel, max_tc_rel, ok ? "ok" : "FAIL");
         }
         cudaFree(d_tc);
+        if (k::qsa_block_scores_fp8_ready(S_)) {
+            const bool fp32_refused = !k::qsa_block_scores_fp8(d_pooled, d_dead, d_q, d_steps, 1, MAXB, S_, d_a, st, 64, false);
+            g_fail += !fp32_refused;
+            std::printf("%-30s FP8 MMA idx_fp8=false fallback guard: %s\n", "qsa_block_scores_fp8",
+                        fp32_refused ? "refused ok" : "FAIL");
+            float* d_f8 = dalloc<float>((size_t) 16 * MAXB);
+            for (const Case& c : cases) {
+                std::vector<float> q((size_t) c.nq * IQ * ID);
+                for (auto& x : q) x = nd(rng);
+                std::vector<float> q_deq(q.size());
+                for (int r = 0; r < c.nq * IQ; ++r) {
+                    k::QsaIdxFp8Row qrow{};
+                    k::host_qsa_idx_fp8_encode(q.data() + (size_t) r * ID, qrow);
+                    k::host_qsa_idx_fp8_decode(qrow, q_deq.data() + (size_t) r * ID);
+                }
+                std::vector<int32_t> steps((size_t) c.nq * k::kStepCount, 0);
+                for (int i = 0; i < c.nq; ++i) {
+                    steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
+                    steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
+                    steps[i * k::kStepCount + k::kStepWidth] = 1;
+                }
+                up(d_q, q);
+                up(d_steps, steps);
+                const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
+                ck(cudaMemset(d_f8, 0, (size_t) c.nq * MAXB * 4), "z");
+                ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
+                const bool ran = k::qsa_block_scores_fp8(reinterpret_cast<const float*>(d_pooled_fp8), d_dead, d_q,
+                                                         d_steps, c.nq, MAXB, S_, d_f8, st, active, true);
+                k::qsa_block_scores(reinterpret_cast<const float*>(d_pooled_fp8), d_dead, d_q, d_steps, c.nq, MAXB, S_,
+                                    d_b, st, active, false, true);
+                ck(cudaStreamSynchronize(st), "sync fp8 mma");
+                const auto got = down(d_f8, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB);
+                double max_fp8_rel = 0.0, err2_fp32 = 0.0, ref2_fp32 = 0.0;
+                bool tail_exact = ran, finite_ok = ran;
+                for (int i = 0; ran && i < c.nq; ++i) {
+                    for (int b = 0; b <= c.nbid[i]; ++b) {
+                        const float gv = got[(size_t) i * MAXB + b], rv = ref[(size_t) i * MAXB + b];
+                        if (!std::isfinite(gv)) { finite_ok = false; break; }
+                        if (b == c.nbid[i]) {
+                            tail_exact = tail_exact && (gv == rv);
+                        } else {
+                            const float* kb = pooled_deq.data() + (size_t) b * ID;
+                            double fp8_sc = 0.0;
+                            for (int h = 0; h < IQ; ++h) {
+                                const float* qb = q_deq.data() + ((size_t) i * IQ + h) * ID;
+                                double d = 0.0;
+                                for (int j = 0; j < ID; ++j) d += (double) kb[j] * (double) qb[j];
+                                if (d > 0.0) fp8_sc += d;
+                            }
+                            max_fp8_rel = std::max(max_fp8_rel, std::fabs((double) gv - fp8_sc) / std::max(1.0, std::fabs(fp8_sc)));
+                            const double df = (double) gv - (double) rv;
+                            err2_fp32 += df * df;
+                            ref2_fp32 += (double) rv * (double) rv;
+                        }
+                    }
+                }
+                const double fp32_rms_rel = ref2_fp32 > 0.0 ? std::sqrt(err2_fp32 / ref2_fp32) : 0.0;
+                const bool ok = ran && finite_ok && tail_exact && max_fp8_rel < 2.0e-4 && fp32_rms_rel < 3.0e-2;
+                g_fail += !ok;
+                std::printf("[FP8-MMA] %-20s tail=%s, vs FP8-double rel %.3g, vs FP32-Q RMS rel %.3g  %s\n", c.label,
+                            tail_exact ? "bitwise" : "DIFFERS", max_fp8_rel, fp32_rms_rel, ok ? "ok" : "FAIL");
+            }
+            cudaFree(d_f8);
+        }
         cudaFree(d_dead_fp8);
         cudaFree(d_pooled_fp8);
     }

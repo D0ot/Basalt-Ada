@@ -245,6 +245,8 @@ const std::vector<KnobSpec>& known_knobs() {
         {"BASALT_NVFP4_VBIAS", KnobKind::Bool, "1", "apply 16x E4M3 scale bias on NVFP4 V micro-blocks"},
         {"BASALT_QSA_DEC_TC", KnobKind::Bool, "0", "use BF16 Tensor Core MMA in sparse decode attention"},
         {"BASALT_QSA_IDX_FP8", KnobKind::TriBool, "0", "default --qsa-idx auto to FP8 E4M3 pooled keys"},
+        {"BASALT_L2_PERSIST", KnobKind::Bool, "1", "pin hot score/KV scratch windows in GPU persisting L2 cache"},
+        {"BASALT_QSA_FP8_MMA", KnobKind::Bool, "1", "use sm_89+ FP8 E4M3 Tensor Core MMA on --qsa-idx fp8 prompt scoring"},
         {"BASALT_QSA_PREFILL_FP32", KnobKind::Mode, "auto", "3xTF32 block threshold for FP32 sparse indexer"},
         {"BASALT_SH_DEFER_GATE", KnobKind::Bool, "1", "defer shared-expert gate multiply after down projection"},
         {"BASALT_SH_DTC", KnobKind::TriBool, "auto", "route shared expert through dense_tc vs MMVQ"},

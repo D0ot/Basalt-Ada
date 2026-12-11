@@ -2534,7 +2534,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
                 a[1][c] += S::apply(w1, x + off[c] + kbx1 * (F::qk / 32), iqs1);
             }
         }
-    } else if constexpr (KC == 32 && NC <= 2) {
+    } else if constexpr (KC == 32 && NC <= 4) {
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -2557,7 +2557,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
                 a[3][c] += S::apply(w3, x + off[c] + kbx3 * (F::qk / 32), iqs3);
             }
         }
-    } else if constexpr (KC == 64 && NC <= 2) {
+    } else if constexpr (KC == 64 && NC <= 4) {
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
