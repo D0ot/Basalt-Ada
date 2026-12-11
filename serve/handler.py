@@ -1160,26 +1160,78 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     request_queue_size = 256      # socketserver's backlog of 5 resets some clients of a burst of simultaneous connections
     max_threads: int = 64
+    max_in_flight: int = 256
 
     router: Router | None = None
 
-    def __init__(self, *args, max_threads: int = 64, **kwargs):
+    def __init__(self, *args, max_threads: int = 64, max_in_flight: int | None = None, **kwargs):
         self.log_stop = threading.Event()
         self.max_threads = max(1, int(max_threads or 64))
+        self.max_in_flight = max(
+            self.max_threads,
+            int(max_in_flight if max_in_flight is not None else self.max_threads * 4),
+        )
+        self._req_cond = threading.Condition()
+        self._closing = False
+        self._inflight = 0
+        self._queued_requests: dict[object, object] = {}
         self._pool: ThreadPoolExecutor | None = ThreadPoolExecutor(
             max_workers=self.max_threads, thread_name_prefix="basalt-http"
         )
         super().__init__(*args, **kwargs)
 
+    def _worker_entry(self, token: object, client_address) -> None:
+        with self._req_cond:
+            req = self._queued_requests.pop(token, None)
+        if req is None:
+            return
+        try:
+            self.process_request_thread(req, client_address)
+        finally:
+            with self._req_cond:
+                self._inflight -= 1
+                self._req_cond.notify_all()
+
+    def _claim_cancelled_request(self, token: object) -> object | None:
+        with self._req_cond:
+            req = self._queued_requests.pop(token, None)
+            if req is not None:
+                self._inflight -= 1
+                self._req_cond.notify_all()
+            return req
+
     def process_request(self, request, client_address):
-        pool = self._pool
-        if pool is None:
+        with self._req_cond:
+            while self._inflight >= self.max_in_flight and not self._closing:
+                self._req_cond.wait(timeout=0.1)
+            pool = self._pool
+            if self._closing or pool is None:
+                token = None
+            else:
+                token = object()
+                self._inflight += 1
+                self._queued_requests[token] = request
+        if token is None:
             self.close_request(request)
             return
         try:
-            pool.submit(self.process_request_thread, request, client_address)
+            fut = pool.submit(self._worker_entry, token, client_address)
         except RuntimeError:
-            self.close_request(request)
+            claimed = self._claim_cancelled_request(token)
+            if claimed is not None:
+                self.close_request(claimed)
+            return
+
+        def _on_done(f, tok=token):
+            if f.cancelled():
+                claimed = self._claim_cancelled_request(tok)
+                if claimed is not None:
+                    try:
+                        self.close_request(claimed)
+                    except OSError:
+                        pass
+
+        fut.add_done_callback(_on_done)
 
     def server_bind(self):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -1188,6 +1240,9 @@ class Server(ThreadingHTTPServer):
 
     def shutdown(self):
         self.log_stop.set()
+        with self._req_cond:
+            self._closing = True
+            self._req_cond.notify_all()
         if getattr(self, "ui_state", None) is not None:
             self.ui_state.close()
         super().shutdown()
@@ -1196,9 +1251,23 @@ class Server(ThreadingHTTPServer):
         self.log_stop.set()
         if getattr(self, "ui_state", None) is not None:
             self.ui_state.close()
-        pool, self._pool = self._pool, None
+        with self._req_cond:
+            self._closing = True
+            pool, self._pool = self._pool, None
+            self._req_cond.notify_all()
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
+        with self._req_cond:
+            orphaned = list(self._queued_requests.values())
+            if orphaned:
+                self._inflight -= len(orphaned)
+                self._queued_requests.clear()
+                self._req_cond.notify_all()
+        for req in orphaned:
+            try:
+                self.close_request(req)
+            except OSError:
+                pass
         super().server_close()
         if self.router is not None:
             self.router.stop_telemetry()           # serve() started the sampler, so closing the server ends it

@@ -180,7 +180,7 @@ class Service:
         self.started_at = time.time()
         self.trim_cooldown_s = 0.0
         self._last_trim_at = 0.0
-        self.allow_local_files = False
+        self.sampling_cli: set[str] = set()
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
         self.live_lock = threading.Lock()               # one combined live line per LIVE_EVERY_S, whichever request is first
@@ -1555,8 +1555,9 @@ class Service:
         budget_req = sampling
         budget_ready = False
         req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+        explicit_keys = set(req_values) | self.sampling_cli
         mode_defaults = self.dialect.adapt_mode_sampling(
-            self.sampling_defaults, thinking=bool(thinking), explicit_keys=set(req_values)
+            self.sampling_defaults, thinking=bool(thinking), explicit_keys=explicit_keys
         )
         if mode_defaults:              # the request's own fields win
             sampling = {**mode_defaults, **req_values}

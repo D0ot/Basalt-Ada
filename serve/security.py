@@ -19,9 +19,15 @@ FORWARDING_PREFIXES = ("x-forwarded-", "x-original-", "x-envoy-", "x-amzn-", "x-
                        "tailscale-")
 
 
+def is_loopback_bind_host(host: str) -> bool:
+    """True when a bind address listens strictly on this machine's loopback interface (localhost, 127.0.0.0/8, ::1)."""
+    name = host_name(host)
+    return bool(name) and (name == "localhost" or loopback_peer(name))
+
+
 def exposed_without_key(host: str, api_key: str, *, allow_unauthenticated: bool = False) -> bool:
     """True when the server listens beyond this PC without an API key and --allow-unauthenticated was not set."""
-    return (not allow_unauthenticated) and (host not in LOOPBACK_NAMES) and (not api_key)
+    return (not allow_unauthenticated) and (not is_loopback_bind_host(host)) and (not api_key)
 
 
 def principal_scope(credential: str | None) -> str:
@@ -143,7 +149,7 @@ def host_names_for(bind_host: str, allowed_hosts=(), trusted_origins=()) -> set[
     bind = host_name(bind_host)
     if bind and bind not in ("0.0.0.0", "::"):
         names.add(bind)
-    if bind not in LOOPBACK_NAMES:
+    if not is_loopback_bind_host(bind_host):
         try:
             pc = socket.gethostname().lower()
             names.update((pc, pc + ".local"))

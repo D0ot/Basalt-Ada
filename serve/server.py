@@ -37,8 +37,8 @@ from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, eng
                                  gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
-from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
-                            exposed_without_key, lan_addresses, origins_of)
+from serve.security import (allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
+                            exposed_without_key, is_loopback_bind_host, lan_addresses, origins_of)
 from serve.router import Router  # noqa: E402
 from serve.service import Service, meminfo_mib  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
@@ -311,7 +311,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.trim_cooldown_s = 10.0
-    svc.allow_local_files = bool(getattr(a, 'allow_local_files', False))
+    svc.sampling_cli = set(getattr(a, 'sampling_cli', ()))
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     if multi:
@@ -421,7 +421,7 @@ def main() -> int:
              "(pass --api-key KEY / --api-key-file FILE, or --allow-unauthenticated to override)")
     allow_local = bool(getattr(a, "allow_local_files", False) or env_allow_local_files())
     effective_remote_only = bool(
-        a.image_remote_only or ((a.host not in LOOPBACK_NAMES) and not allow_local)
+        a.image_remote_only or ((not is_loopback_bind_host(a.host)) and not allow_local)
     )
     try:
         image_sources = image_sources_of(a.image_url_host, a.image_dir, effective_remote_only)
@@ -548,7 +548,7 @@ def main() -> int:
     if a.mock_engine:
         for s in services:
             s.on_loaded()
-    if a.host not in LOOPBACK_NAMES:
+    if not is_loopback_bind_host(a.host):
         # reachable from other devices: print the addresses
         ips = lan_addresses()
         for ip in ips:

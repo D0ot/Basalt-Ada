@@ -641,13 +641,18 @@ def engine_args(cfg: dict) -> list[str]:
 
 
 def child_env(cfg: dict) -> dict:
-    """The engine environment: only the --gpu cards are visible."""
+    """The engine environment: only the --gpu cards are visible, with server API credentials stripped."""
+    from serve.engine.env import is_sensitive_name, set_vision_cpu
     env = dict(os.environ)
+    for key in list(env):
+        if key in ("BASALT_API_KEY", "BASALT_API_KEY_FILE") or (
+            key.startswith("BASALT_") and is_sensitive_name(key)
+        ):
+            env.pop(key, None)
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     if (cfg.get("vision") or {}).get("in_engine") and cfg["vision"].get("mode") == "cpu":
-        from serve.engine.env import set_vision_cpu
         set_vision_cpu(env, True)
     return env
 

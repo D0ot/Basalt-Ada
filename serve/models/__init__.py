@@ -92,5 +92,5 @@ def dialect_for(arch: str | None) -> Dialect:
         return BailingMoe3()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
-        return Qwen()
+        return Qwen(arch=arch)
     raise ValueError(f"no dialect for architecture {arch!r}")

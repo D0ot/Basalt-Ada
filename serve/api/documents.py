@@ -19,6 +19,7 @@ import urllib.parse
 import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 from serve.engine.image_source import ImageRefused, ImageSources, load_image
 
@@ -144,9 +145,7 @@ def _anthropic(part: dict) -> tuple:
     if kind == "text":
         if not isinstance(src.get("data"), str):
             raise ValueError("a text document's source.data must be a string")
-        raw_t = src["data"].encode("utf-8", "replace")
-        if any(x in str(src.get("media_type") or "").lower() for x in ("xml", "svg", "html")) or raw_t[:512].lstrip().startswith((b"<?xml", b"<!")):
-            _reject_xml_entities(raw_t, name)
+        _reject_xml_entities_text(src["data"], str(src.get("media_type") or ""), name)
         return (_text_item(_wrap(name, None, context, _clean(src["data"]))),)
     if kind == "content":                                   # the client's own text and image blocks
         body = src.get("content")
@@ -241,12 +240,11 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")
     if media.startswith("text/") or media in _TEXT_TYPES or (media in ("", "application/octet-stream") and not pdf):
-        if any(x in media for x in ("xml", "svg", "html")) or data[:512].lstrip().startswith((b"<?xml", b"<!")):
-            _reject_xml_entities(data, name)
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
             raise ValueError(f"document {name!r} is not UTF-8 text") from None
+        _reject_xml_entities_text(text, media, name)
         return (_text_item(_wrap(name, None, context, _clean(text))),)
     raise ValueError(f"document {name!r}: media type {media!r} is not read (PDF, Word, PowerPoint, Excel and text "
                      "documents are)")
@@ -411,6 +409,8 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
                 if "xl/sharedStrings.xml" in names else []
             body = "\n\n".join(f"[sheet {title}]\n" + _sheet(part(path), shared) for title, path in sheets)
             return body, f'sheets="{len(sheets)}"'
+    except _MalformedXmlError as e:
+        raise ValueError(f"document {name!r} could not be read as a {kind} file: {e}") from None
     except ValueError:
         raise
     except Exception as e:  # noqa: BLE001  a damaged archive or XML part
@@ -437,7 +437,7 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int] | None = None):
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     if state is not None:
         state[0] += len(raw)
-    _reject_xml_entities(raw, path)
+    _reject_xml_entities_bytes(raw, path)
     return ElementTree.fromstring(raw)
 
 
@@ -523,14 +523,42 @@ def _clean(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-_XML_ENTITY_RE = re.compile(rb"<!\s*(?:ENTITY|DOCTYPE)\b", re.IGNORECASE)
+_XML_ENTITY_TEXT_RE = re.compile(r"<!\s*(?:ENTITY|DOCTYPE)\b", re.IGNORECASE)
 _FRAME_TAG_RE = re.compile(r"<(/?)(document|context)\b", re.IGNORECASE)
 
 
-def _reject_xml_entities(raw: bytes, label: str = "document") -> None:
-    """Refuse XML/HTML/SVG/OOXML payloads carrying DTD or ENTITY declarations (XXE / entity-expansion defense)."""
-    if _XML_ENTITY_RE.search(raw):
+class _MalformedXmlError(ValueError):
+    """Raised when expat rejects non-well-formed XML bytes in an OOXML part."""
+
+
+def _reject_xml_entities_bytes(raw: bytes, label: str = "document") -> None:
+    """Refuse XML/OOXML bytes carrying DTD or ENTITY declarations across all XML encodings (UTF-8/16/32)."""
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    def _forbid(*_args) -> None:
         raise ValueError(f"document {label!r}: XML <!DOCTYPE / <!ENTITY declarations are not allowed")
+
+    parser.StartDoctypeDeclHandler = _forbid
+    parser.EntityDeclHandler = _forbid
+    try:
+        parser.Parse(raw, True)
+    except ValueError:
+        raise
+    except expat.ExpatError as e:
+        raise _MalformedXmlError(f"document {label!r}: malformed XML ({e})") from None
+
+
+def _reject_xml_entities_text(text: str, media: str = "", label: str = "document") -> None:
+    """Refuse DTD / ENTITY declarations in decoded text when media or leading probe indicates XML/HTML/SVG."""
+    media_low = (media or "").lower()
+    probe = text.lstrip("\ufeff \t\r\n")[:512]
+    if any(x in media_low for x in ("xml", "svg", "html")) or probe.startswith(("<?xml", "<!")):
+        if _XML_ENTITY_TEXT_RE.search(text):
+            raise ValueError(f"document {label!r}: XML <!DOCTYPE / <!ENTITY declarations are not allowed")
+
+
+_reject_xml_entities = _reject_xml_entities_bytes
 
 
 def _escape_framing_tags(text: str) -> str:
