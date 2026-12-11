@@ -74,6 +74,7 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
     basalt::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
     p.k_q4 = h.k_q4; p.v_q4 = h.v_q4; p.nvfp4 = h.nvfp4;
+    p.format = h.format;
     p.page_table = table;
     return p;
 }

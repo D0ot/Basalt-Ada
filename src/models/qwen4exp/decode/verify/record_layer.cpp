@@ -112,6 +112,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
             a.xq = xq_out != nullptr ? static_cast<uint8_t*>(xq_out) + (size_t) t * xq_row_bytes : nullptr;
             a.xq_ieee = xq_out != nullptr && xq_ieee;
+            a.n_embd = (int) N;
+            a.hc_lr = (int) g.hc_lr;
         }
         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (step * kProfPer + (half == 0 ? 27 : 30)));

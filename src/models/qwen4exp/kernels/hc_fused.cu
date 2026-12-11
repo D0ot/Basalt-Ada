@@ -6,7 +6,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 

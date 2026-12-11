@@ -168,10 +168,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
         slots[i] = s.b_;
         lens[i] = r.n_tokens;
         pos[i] = r.pos;
-        s.r0_ = R;
-        s.rows_ = r.n_tokens;
-        s.pos0_ = r.pos;
-        s.own_ = r.drawn_drafts && !s.want_capped_;
+        s.round_.begin_segment(R, r.n_tokens, r.pos, r.drawn_drafts);
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
         R += r.n_tokens;
         if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);
@@ -183,7 +180,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
             const basalt::model::DecodeRequest& r = reqs[i];
             const int hl = r.history != nullptr ? r.history_len : 0;
             for (int j = 0; j < r.n_tokens; ++j) {
-                int32_t* row = hist_stage.data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
+                int32_t* row = hist_stage.data() + (size_t) (ss[i]->round_.r0 + j) * (size_t) pen_h;
                 std::fill(row, row + (pen_h - hl), -1);
                 if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
             }

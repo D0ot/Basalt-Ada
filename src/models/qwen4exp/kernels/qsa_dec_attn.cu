@@ -735,14 +735,22 @@ __global__ void __launch_bounds__(THREADS) attn_merge_v2(AttnArgs a) {
 
 bool a16(const void* p) { return ((uintptr_t) p & 15) == 0; }
 int kv_mode_of(const QsaAttnPools& p) {
-    if (p.k_q4 != nullptr || p.v_q4 != nullptr) {
-        if (!(p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4))) return -1;
-        return p.nvfp4 ? 6 : 5;
+    switch (p.resolved_format()) {
+        case kKvNvfp4:
+            return (p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4)) ? 6 : -1;
+        case kKvQ4:
+            return (p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4)) ? 5 : -1;
+        case kKvInt8:
+            return (p.k_q != nullptr && p.v_q != nullptr && p.k_scale != nullptr && p.v_scale != nullptr &&
+                    a16(p.k_q) && a16(p.v_q) && ((uintptr_t) p.k_scale & 7) == 0 && ((uintptr_t) p.v_scale & 7) == 0)
+                   ? 1 : -1;
+        case kKvF16:
+            return (p.k_pool != nullptr && p.v_pool != nullptr && a16(p.k_pool) && a16(p.v_pool)) ? 0 : -1;
+        case kKvHybrid:
+        case kKvAuto:
+        default:
+            return -1;
     }
-    if (p.k_q != nullptr)
-        return (p.v_q != nullptr && p.k_scale != nullptr && p.v_scale != nullptr && a16(p.k_q) && a16(p.v_q) &&
-                ((uintptr_t) p.k_scale & 7) == 0 && ((uintptr_t) p.v_scale & 7) == 0) ? 1 : -1;
-    return (p.k_pool != nullptr && p.v_pool != nullptr && a16(p.k_pool) && a16(p.v_pool)) ? 0 : -1;
 }
 
 template <int MODE, int G = 12> void opt_in(void (*kernel)(AttnArgs), size_t bytes) {

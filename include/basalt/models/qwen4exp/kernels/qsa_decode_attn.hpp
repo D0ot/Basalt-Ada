@@ -5,7 +5,23 @@
 
 #include <cstdint>
 
+#ifdef __CUDACC__
+#define QSA_ATTN_HD __host__ __device__
+#else
+#define QSA_ATTN_HD
+#endif
+
 namespace basalt::kernels {
+
+/// Explicit QSA KV storage format shared across prefill, decode, streaming, and conversation snapshots.
+enum KvFormat : int {
+    kKvAuto = -1,    ///< legacy callers: infer from populated pool pointers + `nvfp4`
+    kKvF16 = 0,      ///< FP16 K/V (`k_pool`, `v_pool`)
+    kKvInt8 = 1,     ///< INT8 K/V + FP16 scales (`k_q`, `v_q`, `k_scale`, `v_scale`)
+    kKvQ4 = 2,       ///< Hadamard-rotated Q4_0 K/V (`k_q4`, `v_q4`)
+    kKvHybrid = 3,   ///< K8V4 hybrid: unrotated INT8 K (`k_q`, `k_scale`) + rotated Q4_0 V (`v_q4`)
+    kKvNvfp4 = 4,    ///< Native unrotated NVFP4 K/V (`k_q4`, `v_q4`)
+};
 
 struct QsaAttnPools {
     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8/4-bit
@@ -18,6 +34,16 @@ struct QsaAttnPools {
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
     bool nvfp4 = false;                 ///< true: k_q4/v_q4 store native NVFP4 rows (row_nvfp4_256, kv_q4.hpp)
+    KvFormat format = kKvAuto;          ///< explicit KV storage format (single source of truth when != kKvAuto)
+
+    QSA_ATTN_HD KvFormat resolved_format() const noexcept {
+        if (format != kKvAuto) return format;
+        if (k_q4 != nullptr) return nvfp4 ? kKvNvfp4 : kKvQ4;
+        if (k_q != nullptr && v_q4 != nullptr) return kKvHybrid;
+        if (v_q4 != nullptr) return kKvAuto;
+        if (k_q != nullptr) return kKvInt8;
+        return kKvF16;
+    }
 };
 
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.

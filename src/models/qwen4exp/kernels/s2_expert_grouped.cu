@@ -14,7 +14,6 @@
 // The two agree to float rounding and not to the bit, which is the same contract `s_gemv_parity` carries for
 // the same reason.  `moe_hit_parity` is the check.
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 
@@ -992,10 +991,10 @@ static void moe_grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t
 
 void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
-                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream) {
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                    int n_embd, int n_ff) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    const auto& geo = basalt::core::active_geometry();
-    if (geo.n_embd == 2048 && geo.n_ff == 512)
+    if (n_embd == 2048 && n_ff == 512)
         moe_grouped_s2_impl<2048, 512>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                                        x_q8_0, x_scales, scratch, out, stream);
     else

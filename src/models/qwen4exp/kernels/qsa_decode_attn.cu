@@ -240,10 +240,15 @@ void launch_decode_attn(const float* q, const QsaAttnPools& pools, const int32_t
 }
 
 int decode_kv_mode(const QsaAttnPools& pools) {
-    if (pools.k_q4 != nullptr) return pools.nvfp4 ? 4 : 2;
-    if (pools.k_q != nullptr && pools.v_q4 != nullptr) return 3;
-    if (pools.k_q != nullptr) return 1;
-    return 0;
+    switch (pools.resolved_format()) {
+        case kKvNvfp4:  return 4;
+        case kKvHybrid: return 3;
+        case kKvQ4:     return 2;
+        case kKvInt8:   return 1;
+        case kKvF16:
+        case kKvAuto:
+        default:        return 0;
+    }
 }
 
 }  // namespace

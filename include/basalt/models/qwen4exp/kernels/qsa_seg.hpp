@@ -31,17 +31,21 @@ struct QsaSegSlot {
     int32_t max_cells = 0, idx_fp8 = 0;
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;         ///< NVFP4/Q4_0 pools (144 B/head); host copies travel in `host`
     bool nvfp4 = false;                               ///< true: `k_q4` / `v_q4` hold unrotated `row_nvfp4_256`
+    KvFormat format = kKvAuto;                        ///< explicit KV storage format
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
         p.k_q4 = k_q4; p.v_q4 = v_q4; p.nvfp4 = nvfp4;
         p.page_table = page_table;
+        p.format = format;
         return p;
     }
 
     QSA_SEG_HD int kv_fmt() const {
+        if (format != kKvAuto) return format;
         if (k_q4 != nullptr) return nvfp4 ? kKvNvfp4 : kKvQ4;
+        if (k_q != nullptr && v_q4 != nullptr) return kKvHybrid;
         if (k_q != nullptr) return kKvInt8;
         return kKvF16;
     }

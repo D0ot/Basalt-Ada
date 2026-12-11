@@ -38,6 +38,8 @@ struct FusedGrArgs {
     float* mixed = nullptr;            ///< n_embd
     void* xq = nullptr;                ///< optional q8_1 row (36-byte blocks, n_embd / 32)
     bool xq_ieee = false;              ///< when xq != nullptr: true = bitwise quantize_q8_1_rows (MoE), false = native_quantize_q8_1
+    int n_embd = 2560;                 ///< explicit residual width (eliminates reverse dependency on decode/layout)
+    int hc_lr = 320;                   ///< explicit hyper-connection low-rank width
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
@@ -64,7 +66,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
 /// (1..16 tokens, with and without the pending write) and from then on uses there the newest one that agrees with the
 /// plain read bit for bit.  It runs once per card (Verifier::init calls it) and prints which one runs.  On a card it
 /// has not checked, `fused_gr_variant` is the plain read.
-void fused_gr_check();
+void fused_gr_check(int64_t n_embd = 2560);
 int fused_gr_variant();
 
 }  // namespace basalt::kernels

@@ -48,6 +48,8 @@ bool Verifier::WindowRecorder::head() {
                 a.inject_out = v_.head_inj_;
                 a.mixed = v_.head_mixed_ + t * N;
                 a.xq = head_gr_q8 ? static_cast<uint8_t*>(v_.xq_) + (size_t) t * xq_row_bytes : nullptr;
+                a.n_embd = (int) N;
+                a.hc_lr = (int) g.hc_lr;
             }
             if (dec_hc) {
                 HcFusedArgs h;

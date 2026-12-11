@@ -126,6 +126,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                     fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                     fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                     fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                    fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
                 }
                 if (par_ && dec_draft_hcf(g)) {
                     HcFusedArgs h = hcf_args(fa, T, xn_, (int) g.n_embd);
@@ -235,6 +236,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             if (par_ && dec_draft_hcf(g)) {   // the read with its write folded in, and the router when it is native
                 HcFusedArgs h = hcf_args(fa, T, xn_, (int) g.n_embd);
@@ -263,7 +265,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs, expert_ptrs_, m_ehits_);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+                       hit_xs_, hit_scratch_, parts_, cs, (int) g.n_embd, (int) g.n_ff);
         NativeSharedWeights nsw;
         nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
         nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");

@@ -60,16 +60,16 @@ bool QfnRequest::tiers_settle() {
 // the draft layer's cells for the prompt's folded tail window (pairing the prompt's last token with the first generated one)
 bool QfnRequest::admit_draft() {
     if (!runtime_.batch_spec) return true;
-    const int k_rows = std::max(1, std::min<int>((int) p, last_keep_));
+    const int k_rows = std::max(1, std::min<int>((int) p, df_state_.last_keep));
     const int64_t pos0 = p - k_rows;
     if (runtime_.dflash2_on) {
         runtime_.dflash2.note_tokens(&x, 1);
-        // When df_early_ already committed all k_rows [pos0, p) into main_store_, do not overwrite p - 1 with row 0.
-        if (!df_window_committed_ &&
+        // When early taps already committed all k_rows [pos0, p) into main_store_, do not overwrite p - 1 with row 0.
+        if (!df_state_.window_committed &&
             !runtime_.dflash2.commit_verify(k_rows, pos0, runtime_.ver.stream(), runtime_.err)) {
             return false;
         }
-        df_window_committed_ = true;
+        df_state_.window_committed = true;
         return runtime_.dflash2.sync_commit(runtime_.ver.stream(), runtime_.err);
     }
     std::vector<int32_t> nxt((size_t) k_rows);

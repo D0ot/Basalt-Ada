@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "draft_round_state.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
@@ -191,13 +192,8 @@ private:
     friend class QfnRuntime;
     QfnRuntime& rt_;
     const int b_;
-    // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
-    int r0_ = 0, rows_ = 0, kept_ = 0;
-    int64_t pos0_ = 0;
-    bool own_ = false;
-    bool want_capped_ = false;
-    // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
-    // takes a draft chain when not every slot can), the drafts it made and their probabilities
+    SlotDraftRound round_;
+    // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted
     basalt::core::DraftCumAdapt cum_;
     std::optional<basalt::spec::DraftPolicy> dpolicy_;
     float policy_temp_ = -1.0f;
@@ -205,9 +201,6 @@ private:
     float eff_th_ = -1.0f;
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
-    int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
-    float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
-    int n_dr_ = 0;
 };
 
 // Flash-Next's serving state over the shared one.

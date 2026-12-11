@@ -11,7 +11,6 @@
 // --tol prints every case's differences against the plain kernels, not only the failing ones.
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -75,14 +74,7 @@ int main(int argc, char** argv) {
         std::printf("hc_fused_parity: the fused read does not run on this device\n");
         return 1;
     }
-    if (a3b) {
-        auto geo = basalt::core::active_geometry();
-        geo.n_embd = 2048;
-        geo.hc = 4;
-        geo.hc_lr = 256;
-        basalt::core::set_active_geometry(geo);
-    }
-    K::fused_gr_check();
+    K::fused_gr_check(a3b ? 2048 : 2560);
     const int N = a3b ? 2048 : 2560, HC = 4, D = N * HC, LR = a3b ? 256 : 320, NE = 512, KT = 10, TM = 8;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -202,6 +194,7 @@ int main(int argc, char** argv) {
                 a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = inject ? dwi : nullptr;
                 a[t].lo = x.lo + (size_t) t * LR; a[t].rs = x.rs + (size_t) t * HC;
                 a[t].inject_out = x.io + (size_t) t * HC; a[t].mixed = x.mix + (size_t) t * N;
+                a[t].n_embd = N; a[t].hc_lr = LR;
             }
             K::fused_gr_read_multi(a, T, x.xn, s);
             if (router) {

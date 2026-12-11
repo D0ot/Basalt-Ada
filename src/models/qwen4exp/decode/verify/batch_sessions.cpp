@@ -140,6 +140,11 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
                 e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.page_table = st.page_table; e.host = st.host;
                 e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.nvfp4 = st.kv_nvfp4;
+                e.format = st.kv_hybrid ? basalt::kernels::kKvHybrid
+                         : st.kv_nvfp4  ? basalt::kernels::kKvNvfp4
+                         : st.kv_q4     ? basalt::kernels::kKvQ4
+                         : st.kv_int8   ? basalt::kernels::kKvInt8
+                                        : basalt::kernels::kKvF16;
                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
                 e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;

@@ -224,6 +224,10 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
+  add_executable(qwen4exp_draft_round_state_test tests/models/qwen4exp/serve/draft_round_state_test.cpp)
+  target_include_directories(qwen4exp_draft_round_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_draft_round_state_test PRIVATE spec warnings)
+  basalt_cpu_test(NAME qwen4exp_draft_round_state_test COMMAND qwen4exp_draft_round_state_test)
   # which --kv formats run with batch slots, and the refusal for the rest (host only)
   add_executable(qwen4exp_kv_batch_test tests/models/qwen4exp/cli/kv_batch_test.cpp)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1389,7 +1393,7 @@ target_link_libraries(pk_moe_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime
 
 add_executable(hc_fused_parity tests/models/qwen4exp/kernels/hc_fused_parity.cpp)
 target_include_directories(hc_fused_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
+target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fused_parity COMMAND hc_fused_parity 20 1 8 --check-only --stress 200)
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
@@ -1412,7 +1416,7 @@ basalt_gpu_test(NAME qsa_mid_parity COMMAND qsa_mid_parity)
 set_tests_properties(qsa_mid_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 add_executable(gr_parity tests/models/qwen4exp/kernels/gr_parity.cpp)
 target_include_directories(gr_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
+target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gr_parity COMMAND gr_parity --selftest)
 
 add_executable(gdn_parity tests/models/qwen4exp/kernels/gdn_parity.cpp)
@@ -2411,6 +2415,7 @@ if(BUILD_TESTING AND BASALT_MODEL_QWEN4EXP)
   add_custom_target(qwen4exp_test_suite DEPENDS
     platform_env_test
     qwen4exp_tier_rank_test
+    qwen4exp_draft_round_state_test
     qwen4exp_kv_batch_test
     qwen4exp_ple_io_test
     qwen4exp_pin_plan_test

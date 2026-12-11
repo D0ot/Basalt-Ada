@@ -20,12 +20,9 @@ struct KvHostPools {
     uint8_t* k_q4 = nullptr;      ///< q4_0 / nvfp4 mode (kv_q4.hpp): 144 B per cell and head
     uint8_t* v_q4 = nullptr;
     bool nvfp4 = false;           ///< true: k_q4 / v_q4 hold row_nvfp4_256
+    KvFormat format = kKvAuto;    ///< explicit KV storage format
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
-
-/// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, nvfp4.
-/// (Format value 3 is reserved by conversation_snapshot.cpp for hybrid K8V4.)
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvNvfp4 = 4 };
 
 /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
 struct KvStreamMap {

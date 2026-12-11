@@ -20,7 +20,6 @@
 //      Asserted as a property, not as a value, because that is what the source comment claims.
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cuda_runtime.h>
 
@@ -258,13 +257,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                            const uint16_t* d_inject, float eps) {
     using namespace basalt::kernels;
     constexpr int HC = 4, D = N * HC, T = kFusedGrMaxT;
-    const basalt::core::ModelGeometry prev_geo = basalt::core::active_geometry();
-    basalt::core::ModelGeometry test_geo = prev_geo;
-    test_geo.n_embd = N;
-    test_geo.hc = HC;
-    test_geo.hc_lr = LR;
-    basalt::core::set_active_geometry(test_geo);
-    struct GeoGuard { basalt::core::ModelGeometry g; ~GeoGuard() { basalt::core::set_active_geometry(g); } } geo_guard{prev_geo};
+
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -304,6 +297,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         a.rs = d_rs + (size_t) t * HC;
         a.inject_out = d_inj_out + (size_t) t * HC;
         a.mixed = d_mixed + (size_t) t * N;
+        a.n_embd = N;
+        a.hc_lr = LR;
     }
 
     struct Snapshot {

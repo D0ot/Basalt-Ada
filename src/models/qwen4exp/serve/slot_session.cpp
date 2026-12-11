@@ -81,8 +81,7 @@ void QfnSlotSession::reset() {
     eff_th_ = -1.0f;
     acc_ = 0.6;
     since_draft_ = 0;
-    want_capped_ = false;
-    n_dr_ = 0;
+    round_.reset_drafts();
 }
 
 int QfnSlotSession::batch_rows() const { return std::min(basalt::kernels::kBatchVerifyMaxT, rt_.ver.max_t()); }
@@ -103,12 +102,12 @@ bool QfnSlotSession::batch_forward(const basalt::model::BatchView& v, std::strin
 
 void QfnSlotSession::batch_take(const basalt::model::BatchView& v, int i) {
     const basalt::model::DecodeRequest& r = v.reqs[i];
-    if (r.logits != nullptr) rt_.ver.copy_logits(r0_ + rows_ - 1, r.logits);
+    if (r.logits != nullptr) rt_.ver.copy_logits(round_.last_row(), r.logits);
 }
 
 // the window's picks are on the host already (the verifier draws every row with the slot's sampling)
 const int32_t* QfnSlotSession::batch_draw(const basalt::model::BatchView& v, int i, std::string&) {
-    return rt_.win_out + r0_ + rows_ - v.head[i];
+    return rt_.win_out + round_.r0 + round_.rows - v.head[i];
 }
 
 Result QfnSlotSession::decode_window(const basalt::model::DecodeRequest& r) {
@@ -153,24 +152,24 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
         : 0.0;
     for (int i = 0; i < n; ++i) {
         QfnSlotSession& s = *static_cast<QfnSlotSession*>(sessions[i]);
-        if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
-        nk[i] = s.kept_ = kept[i];
-        const int a = kept[i] - 1, Tw = s.rows_;
+        if (!s.round_.record_kept(kept[i])) return {Status::Error, "qwen4exp: a kept row count out of range"};
+        nk[i] = kept[i];
+        const int a = kept[i] - 1, Tw = s.round_.rows;
         if (rt.dflash2_on) {
-            rt.dflash2.note_tokens(rt.win_out + s.r0_, kept[i], s.b_);
-            df_segs[i] = {s.b_, s.r0_, kept[i], s.pos0_};
+            rt.dflash2.note_tokens(rt.win_out + s.round_.r0, kept[i], s.b_);
+            df_segs[i] = {s.b_, s.round_.r0, kept[i], s.round_.pos0};
             if (s.dpolicy_.has_value()) {
                 // Multi-slot windows share time across partners; calibrate only this slot's chance curve (DraftPolicy::observe_chances)
                 // so partner rows and admission pauses never invert per-row cost slopes. Single-slot windows observe clean round ms.
                 if (n == 1) {
-                    if (Tw > 1 && s.own_) s.dpolicy_->observe_window(s.dp_, Tw, a, solo_round_ms);
+                    if (Tw > 1 && s.round_.own) s.dpolicy_->observe_window(s.round_.dp, Tw, a, solo_round_ms);
                     else if (solo_round_ms > 0.0) s.dpolicy_->observe_cost(Tw, solo_round_ms);
-                } else if (Tw > 1 && s.own_) {
-                    s.dpolicy_->observe_chances(s.dp_, Tw, a);
+                } else if (Tw > 1 && s.round_.own) {
+                    s.dpolicy_->observe_chances(s.round_.dp, Tw, a);
                 }
             }
         } else {
-            if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
+            if (Tw > 1 && s.round_.own) s.cum_.observe(s.round_.dp, Tw - 1, a);
         }
         if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
         rt.bt_slotwin += 1;
@@ -179,7 +178,7 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
         rt.bt_dr_acc += a;
         if (rt.logit_hash)
             for (int e = 0; e < kept[i]; ++e)
-                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
+                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.round_.pos0 + e), (unsigned long long) rt.row_hash(s.round_.r0 + e));
     }
     std::string err;
     const Clock::time_point c0 = Clock::now();
@@ -215,17 +214,14 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
     QfnSlotSession* ss[MR] = {};
     for (int i = 0; i < count; ++i) {
         ss[i] = static_cast<QfnSlotSession*>(peers[i]);
-        if (pos[i] != ss[i]->pos0_ + ss[i]->kept_) return {Status::Error, "qwen4exp: drafts after a window the slot did not keep"};
+        if (pos[i] != ss[i]->round_.next_pos()) return {Status::Error, "qwen4exp: drafts after a window the slot did not keep"};
     }
     const Clock::time_point d0 = Clock::now();
     std::string err;
     if (rt.dflash2_on) {
         const int max_dr = std::min(rt.S_mtp - 1, rt.dflash2.max_drafts());
         if (max_dr <= 0 || count > basalt::core::QfnDflash2::kMaxBatchSlots) {
-            for (int i = 0; i < count; ++i) {
-                ss[i]->n_dr_ = 0;
-                ss[i]->want_capped_ = false;
-            }
+            for (int i = 0; i < count; ++i) ss[i]->round_.reset_drafts();
             if (!rt.commit_settle(err)) return {Status::Error, err};
             return {};
         }
@@ -241,7 +237,7 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
         for (int i = 0; i < count; ++i) {
             QfnSlotSession& s = *ss[i];
             stores[i] = s.b_;
-            anchors_df[i] = rt.win_out[s.r0_ + s.kept_ - 1];
+            anchors_df[i] = rt.win_out[s.round_.anchor_row()];
             pos_df[i] = pos[i];
             req_df[i] = (want != nullptr && want[i] > 0) ? std::min(max_dr, want[i]) : max_dr;
             const auto& sp = rt.slot_sampling[(size_t) s.b_];
@@ -254,11 +250,8 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
             return {Status::Error, err};
         for (int i = 0; i < count; ++i) {
             QfnSlotSession& s = *ss[i];
-            const int nd = req_df[i];
-            std::copy(out_ids + i * kOutStride, out_ids + i * kOutStride + nd, s.dr_);
-            std::copy(out_probs + i * kOutStride, out_probs + i * kOutStride + nd, s.dp_);
-            s.want_capped_ = (want != nullptr && want[i] > 0 && want[i] < max_dr);
-            s.n_dr_ = nd;
+            const bool capped = (want != nullptr && want[i] > 0 && want[i] < max_dr);
+            s.round_.store_drafts(out_ids + i * kOutStride, out_probs + i * kOutStride, req_df[i], capped);
             s.since_draft_ = 0;
         }
         const double d_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
@@ -286,30 +279,30 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
     } mtp_guard{rt};
     for (int ci = 0; ci < count; ++ci) {
         QfnSlotSession& s = *ss[ord[ci]];
-        const float* rows = Rw + (size_t) s.r0_ * HCN;
-        const int32_t* picks = rt.win_out + s.r0_;
+        const float* rows = Rw + (size_t) s.round_.r0 * HCN;
+        const int32_t* picks = rt.win_out + s.round_.r0;
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
-        s.n_dr_ = 0;
-        s.want_capped_ = false;
+        s.round_.reset_drafts();
         if (ci < nfull) {
             const int idx = ord[ci];
             const float eff_th = slot_effective_cum_th(s.cum_.th(), s.acc_, count);
             s.eff_th_ = eff_th;
             rt.mtp.set_cum_th(eff_th);
             int nd = 0;
-            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd)) {
+            if (!rt.mtp.draft_seq(s.b_, rows, s.round_.rows, picks, s.round_.pos0, s.round_.kept - 1, s.round_.dr, err,
+                                  s.round_.dp, &nd)) {
                 return {Status::Error, err};
             }
             if (want != nullptr && want[idx] > 0 && nd > want[idx]) {
                 nd = want[idx];
-                s.want_capped_ = true;
+                s.round_.want_capped = true;
             }
-            s.n_dr_ = nd;
+            s.round_.n_dr = nd;
             s.since_draft_ = 0;
         } else {
             s.eff_th_ = -1.0f;
             ++s.since_draft_;
-            if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};
+            if (!rt.mtp.defer_rows(s.b_, rows, picks, s.round_.kept, s.round_.pos0, err)) return {Status::Error, err};
         }
     }
     if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
@@ -320,9 +313,7 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
 
 // every draft the chain made (a lookup proposal is matched against the first)
 Result QfnSlotSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
-    n = std::min(n_dr_, max_n);
-    std::copy(dr_, dr_ + n, ids);
-    std::copy(dp_, dp_ + n, conf);
+    round_.take_drafts(max_n, n, ids, conf);
     return {};
 }
 
@@ -339,21 +330,21 @@ int QfnSlotSession::own_window(const float* chance, int n) const {
 }
 
 Result QfnSlotSession::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
-    if (row0 < 0 || row0 + n > rows_) return {Status::Error, "qwen4exp: logprobs of rows outside the slot's window"};
-    if (!rt_.ver.row_logprobs(r0_ + row0, n, picks, top, out)) return {Status::Error, "logprobs: the head logits read failed"};
+    if (row0 < 0 || row0 + n > round_.rows) return {Status::Error, "qwen4exp: logprobs of rows outside the slot's window"};
+    if (!rt_.ver.row_logprobs(round_.r0 + row0, n, picks, top, out)) return {Status::Error, "logprobs: the head logits read failed"};
     return {};
 }
 
 Result QfnSlotSession::copy_logits(int row, float* out) {
-    if (row < 0 || row >= rows_ || !rt_.ver.copy_logits(r0_ + row, out)) return {Status::Error, "qwen4exp: the logits read failed"};
+    if (row < 0 || row >= round_.rows || !rt_.ver.copy_logits(round_.r0 + row, out)) return {Status::Error, "qwen4exp: the logits read failed"};
     return {};
 }
 
 Result QfnSlotSession::resample_row(int row, const float* bias, int32_t& token) {
-    if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
+    if (row < 0 || row >= round_.rows) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
     const std::vector<float> b(bias, bias + rt_.n_vocab);
     std::string err;
-    if (!rt_.ver.resample_row(r0_ + row, pos0_, b, token, err)) return {Status::Error, err};
+    if (!rt_.ver.resample_row(round_.r0 + row, round_.pos0, b, token, err)) return {Status::Error, err};
     return {};
 }
 

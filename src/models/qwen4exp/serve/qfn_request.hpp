@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/request.hpp"
+#include "draft_round_state.hpp"
 #include "qfn_state.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -88,12 +89,8 @@ public:
         basalt::core::decode_events().stamp(9);
     }
     bool commit(int keep, std::string& e, int phase) {
-        if (phase == 2) {
-            last_keep_ = keep;
-            if (df_early_) {
-                runtime_.dflash2.finish_early_commit(keep, p);
-                df_window_committed_ = true;
-            }
+        if (phase == 2 && df_state_.note_phase2_keep(keep)) {
+            runtime_.dflash2.finish_early_commit(keep, p);
         }
         if (phase == 1 && commit1_launched_) return true;
         const bool ok = cv->commit(keep, e, phase);
@@ -147,13 +144,7 @@ private:
     int wprob_n{};
     bool draft_failed{};
     bool commit1_launched_{};
-    bool df_early_{};
-    bool df_window_committed_{};
-    std::string df_early_err_{};
-    int last_keep_{1};
-    int df_drafts_avail_{};
-    int df_prev_avail_{};
-    float df_prev_prob_[16]{};
+    Dflash2WindowState df_state_{};
     using PfPart = QfnRuntime::PfPart;
     basalt::core::SessionState* rview{};
     int64_t kv_need{};

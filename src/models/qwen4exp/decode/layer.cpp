@@ -889,11 +889,22 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
 basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     basalt::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
-    if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
-    else if (st.kv_nvfp4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; pools.nvfp4 = true; }
-    else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
-    else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
-    else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
+    if (st.kv_hybrid) {
+        pools.format = basalt::kernels::kKvHybrid;
+        pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4;
+    } else if (st.kv_nvfp4) {
+        pools.format = basalt::kernels::kKvNvfp4;
+        pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; pools.nvfp4 = true;
+    } else if (st.kv_q4) {
+        pools.format = basalt::kernels::kKvQ4;
+        pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4;
+    } else if (st.kv_int8) {
+        pools.format = basalt::kernels::kKvInt8;
+        pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale;
+    } else {
+        pools.format = basalt::kernels::kKvF16;
+        pools.k_pool = st.k_pool; pools.v_pool = st.v_pool;
+    }
     return pools;
 }
 
@@ -1373,6 +1384,7 @@ st_begin(layer, 0, stream);
         fa.w_norm = (const float*) w_norm[0]->data; fa.w_down = (const uint16_t*) w_down[0]->data;
         fa.w_up = (const uint16_t*) w_up[0]->data; fa.w_inject = (const uint16_t*) w_inject[0]->data;
         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject; fa.mixed = bb.mixed;
+        fa.n_embd = (int) g.n_embd; fa.hc_lr = (int) g.hc_lr;
         basalt::kernels::fused_gr_read(fa, stream);
     } else {
     gr_read(R, (const float*) w_norm[0]->data, (const uint16_t*) w_down[0]->data,            (const uint16_t*) w_up[0]->data, (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
@@ -1396,6 +1408,7 @@ st_begin(layer, 3, stream);
         fa.w_norm = (const float*) w_norm[1]->data; fa.w_down = (const uint16_t*) w_down[1]->data;
         fa.w_up = (const uint16_t*) w_up[1]->data; fa.w_inject = (const uint16_t*) w_inject[1]->data;
         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject2; fa.mixed = bb.mixed;
+        fa.n_embd = (int) g.n_embd; fa.hc_lr = (int) g.hc_lr;
         basalt::kernels::fused_gr_read(fa, stream);
     } else {
     gr_read(R, (const float*) w_norm[1]->data, (const uint16_t*) w_down[1]->data,            (const uint16_t*) w_up[1]->data, (const uint16_t*) w_inject[1]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);

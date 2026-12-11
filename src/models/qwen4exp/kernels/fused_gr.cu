@@ -2,7 +2,6 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -830,9 +829,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             std::exit(1);
         }
     }
-    const auto& geo = basalt::core::active_geometry();
-    const int cur_n = (int) geo.n_embd;
-    const int cur_lr = (int) geo.hc_lr;
+    const int cur_n = a[0].n_embd > 0 ? a[0].n_embd : N;
+    const int cur_lr = a[0].hc_lr > 0 ? a[0].hc_lr : LR;
     if (hc8_gr_read_multi(a, n_tok, cur_n, HC, stream, xn_scratch)) return;
     m.xn = xn_scratch;
     m.T = n_tok;
@@ -892,9 +890,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         basalt::log::error("basalt", "fused_gr_read: invalid arguments");
         std::exit(1);
     }
-    const auto& geo = basalt::core::active_geometry();
-    const int cur_n = (int) geo.n_embd;
-    const int cur_lr = (int) geo.hc_lr;
+    const int cur_n = a.n_embd > 0 ? a.n_embd : N;
+    const int cur_lr = a.hc_lr > 0 ? a.hc_lr : LR;
     if (hc8_gr_read_multi(&a, 1, cur_n, HC, stream)) return;
     cudaStream_t st = (cudaStream_t) stream;
     if (cur_n == 2560 && cur_lr == 320) {
@@ -1070,8 +1067,8 @@ int fused_gr_variant() {
     return kHcPlain;   // not checked on this card
 }
 
-void fused_gr_check() {
-    if (basalt::core::active_geometry().n_embd != N) return;
+void fused_gr_check(int64_t n_embd) {
+    if (n_embd != N) return;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;

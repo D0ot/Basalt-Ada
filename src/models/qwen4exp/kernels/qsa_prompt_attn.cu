@@ -1084,25 +1084,29 @@ bool dispatch_prompt_attn(const float* q, const QsaAttnPools& pools, const int32
     auto aligned16 = [](const void* ptr) { return ((uintptr_t) ptr & 15u) == 0u; };
     auto aligned8 = [](const void* ptr) { return ((uintptr_t) ptr & 7u) == 0u; };
     if (!aligned16(q) || !aligned16(attn)) return false;
-    if (pools.k_q4 != nullptr) {
-        if (pools.v_q4 == nullptr || !aligned16(pools.k_q4) || !aligned16(pools.v_q4)) return false;
-        if (pools.nvfp4) {
+    switch (pools.resolved_format()) {
+        case kKvNvfp4:
+            if (!pools.k_q4 || !pools.v_q4 || !aligned16(pools.k_q4) || !aligned16(pools.v_q4)) return false;
             return launch_warp<2, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
-        }
-        return launch<4, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
-    }
-    if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
-        if (!pools.k_scale || !aligned16(pools.k_q) || !aligned16(pools.v_q4) || !aligned8(pools.k_scale)) return false;
-        return launch<3, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
-    }
-    if (pools.k_q != nullptr) {
-        if (!pools.v_q || !pools.k_scale || !pools.v_scale ||
-            !aligned16(pools.k_q) || !aligned16(pools.v_q) || !aligned8(pools.k_scale) || !aligned8(pools.v_scale))
+        case kKvQ4:
+            if (!pools.k_q4 || !pools.v_q4 || !aligned16(pools.k_q4) || !aligned16(pools.v_q4)) return false;
+            return launch<4, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        case kKvHybrid:
+            if (!pools.k_q || !pools.v_q4 || !pools.k_scale ||
+                !aligned16(pools.k_q) || !aligned16(pools.v_q4) || !aligned8(pools.k_scale)) return false;
+            return launch<3, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        case kKvInt8:
+            if (!pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
+                !aligned16(pools.k_q) || !aligned16(pools.v_q) || !aligned8(pools.k_scale) || !aligned8(pools.v_scale))
+                return false;
+            return launch_warp<0, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        case kKvF16:
+            if (!pools.k_pool || !pools.v_pool || !aligned16(pools.k_pool) || !aligned16(pools.v_pool)) return false;
+            return launch_warp<1, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        case kKvAuto:
+        default:
             return false;
-        return launch_warp<0, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
-    if (!pools.k_pool || !pools.v_pool || !aligned16(pools.k_pool) || !aligned16(pools.v_pool)) return false;
-    return launch_warp<1, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
 
 }  // namespace
