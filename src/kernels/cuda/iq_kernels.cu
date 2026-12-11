@@ -3414,12 +3414,10 @@ bool down_sub8(const NativeExpertLayout& L) {
 
 inline unsigned sub8_max_gy512(unsigned gx, unsigned req_gy) noexcept {
     static const int cfg = []() -> int {
-        if (const char* e = std::getenv("BASALT_SUB8_GY"); e != nullptr && *e != '\0') {
-            if (std::strcmp(e, "auto") == 0) return -1;
-            const int x = std::atoi(e);
-            return x > 0 ? x : 0;
-        }
-        return -1;
+        const auto raw = basalt::platform::env::get_raw("BASALT_SUB8_GY");
+        if (!raw || *raw == "auto" || *raw == "AUTO") return -1;
+        const int x = (int) basalt::platform::env::get_int("BASALT_SUB8_GY", -1);
+        return x > 0 ? x : (x == -1 ? -1 : 0);
     }();
     if (cfg >= 0) return (unsigned) cfg;
     (void) req_gy;
@@ -3469,6 +3467,7 @@ template<int TD>
 }  // namespace
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
+#include "basalt/platform/env.hpp"
 #if BASALT_CUDA_CC >= 90
 #include "nvfp4_grouped_mma.cuh"
 

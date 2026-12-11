@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <string>
 #include <vector>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::core {
 
@@ -65,7 +66,7 @@ struct Verifier::WindowRecorder {
     // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
     // BASALT_HC_FFN=0/1 overrides for A/B benchmarking.
     const bool dec_hc_ffn = dec_hc && [] (int64_t ne) {
-        if (const char* e = std::getenv("BASALT_HC_FFN")) return e[0] != '0';
+        if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_HC_FFN")) return *ov;
         return (BASALT_CUDA_CC >= 90) || (ne != 512);
     }(NE);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel

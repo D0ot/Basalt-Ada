@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::qwen4exp::cli {
 
@@ -60,10 +61,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
 bool resolve_qsa_idx_fp8(const Options& o) {
     if (o.qsa_idx == "fp8") return true;
     if (o.qsa_idx == "fp32") return false;
-    if (const char* e = std::getenv("BASALT_QSA_IDX_FP8")) {
-        if (*e != '\0') return std::atoi(e) != 0;
-    }
-    return false;
+    return basalt::platform::env::get_bool("BASALT_QSA_IDX_FP8", false);
 }
 
 std::optional<int> prepare_input_options(Options& o) {

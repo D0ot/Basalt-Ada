@@ -24,6 +24,7 @@ void usage() {
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --ple-model FILE     read per_layer_token_embd.weight from another .basalt pack or standalone .gguf\n"
                  "                       instead of --model (e.g. share a Q8_0 Engram table across trunk quantizations)\n"
+                 "  --no-ple-model       ignore an earlier --ple-model (e.g. from --config) and read PLE from --model\n"
                  "  --ple-io direct|ram|auto  n-gram table reads. direct (default): 4 KiB SSD\n"
                  "                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start;\n"
                  "                       auto (Qwen4's default): ram once the experts are placed, when the RAM left holds the table above the reserve, else direct\n"

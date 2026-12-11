@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -1599,7 +1600,7 @@ void hc_fused_set_debug_a3b(unsigned long long* dbg);
 // both widths' builds set up together: the first read may run inside a graph capture
 bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
 bool hc_fused_auto_enabled() {
-    if (const char* e = std::getenv("BASALT_HC_FUSED")) return e[0] != '0';
+    if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_HC_FUSED")) return *ov;
     int dev = 0, major = 0, sms = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);

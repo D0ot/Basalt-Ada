@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -286,12 +287,8 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
 }
 
 bool bf16_mma_enabled() {
-    static const bool on = [] {
-        if (const char* e = std::getenv("BASALT_BF16_MMA")) {
-            if (*e != '\0') return std::atoi(e) != 0;
-        }
-        return false;   // opt-in via BASALT_BF16_MMA=1 to preserve bitwise IEEE FP32 MMVF contract by default
-    }();
+    // opt-in via BASALT_BF16_MMA=1 to preserve bitwise IEEE FP32 MMVF contract by default
+    static const bool on = basalt::platform::env::get_bool("BASALT_BF16_MMA", false);
     return on;
 }
 

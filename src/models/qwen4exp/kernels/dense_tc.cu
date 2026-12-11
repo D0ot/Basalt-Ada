@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -1364,9 +1365,9 @@ template<int TYPE, int NW, int NB = 1>
 // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
 int dense_tc_tile_max_smem() noexcept {
     static const int cap = [] {
-        if (const char* e = std::getenv("BASALT_DTC_TILE"); e != nullptr && *e != '\0') {
-            if (*e == 'a' || *e == 'A') return 48 * 1024;
-            return std::atoi(e) != 0 ? 99 * 1024 : 0;
+        if (const auto raw = basalt::platform::env::get_raw("BASALT_DTC_TILE")) {
+            if ((*raw)[0] == 'a' || (*raw)[0] == 'A') return 48 * 1024;
+            return basalt::platform::env::parse_bool_str(*raw, false) ? 99 * 1024 : 0;
         }
 #if BASALT_CUDA_CC >= 90
         return 99 * 1024;
@@ -1431,10 +1432,7 @@ bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
 
 bool dense_tc_type_on(int t) noexcept {
 #if BASALT_CUDA_CC >= 80
-    static const int m = [] {
-        if (const char* e = std::getenv("BASALT_DTC_TYPES"); e != nullptr && *e != '\0') return std::atoi(e);
-        return 511;   // Q4_K(1), Q5_K(2), Q6_K(4), IQ4_XS(8), IQ3_S(16), Q3_K(32), Q2_0(64), Q8_0(128), IQ4_NL(256)
-    }();
+    static const int m = (int) basalt::platform::env::get_int("BASALT_DTC_TYPES", 511, 0, 511);
     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : t == 20 ? 256 : 0)) != 0;
 #else
     (void) t;
@@ -1568,14 +1566,14 @@ int dense_tc_pair_mask() { return g_pair; }
 
 int dense_tc_mask() {
 #if BASALT_CUDA_CC >= 80
-    static const int m = [] {
-        if (const char* e = std::getenv("BASALT_DTC_MASK"); e != nullptr && *e != '\0') return std::atoi(e);
+    static const int m = (int) basalt::platform::env::get_int(
+        "BASALT_DTC_MASK",
 #if BASALT_CUDA_CC >= 90
-        return 29;   // DEC_DTC 1 | 4 | 8 | 16 (sm_90 pairs GDN qkv+z via dense_tc_pair)
+        29,   // DEC_DTC 1 | 4 | 8 | 16 (sm_90 pairs GDN qkv+z via dense_tc_pair)
 #else
-        return 63;   // sm_80/sm_89: route GDN z (2) and quantized QSA k/v (32) through dense_tc (-0.16..-0.75 ms/win over 29)
+        63,   // sm_80/sm_89: route GDN z (2) and quantized QSA k/v (32) through dense_tc (-0.16..-0.75 ms/win over 29)
 #endif
-    }();
+        0, 63);
     return m;
 #else
     return 0;

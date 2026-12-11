@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <string_view>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -289,11 +290,7 @@ int QfnRuntime::capture_windows() {
     kv_keep_routed = false;
     // BASALT_ASYNC_LOAN_RETURN (default 1): stream lent prompt-workspace slots back asynchronously during
     // early decode windows; set to 0/false/off/no to force synchronous refill before decode begins.
-    bool async_loan_env = true;
-    if (const char* e = std::getenv("BASALT_ASYNC_LOAN_RETURN"); e != nullptr && *e != '\0') {
-        const std::string_view v(e);
-        async_loan_env = !(v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" || v == "no" || v == "NO");
-    }
+    const bool async_loan_env = basalt::platform::env::get_bool("BASALT_ASYNC_LOAN_RETURN", true);
     loan_return_ready_ = o.serve && !o.diag_batch_check && async_loan_env;
     if (o.serve && !o.diag_batch_check && !async_loan_env) {
         basalt::log::info("basalt batch", "async loan return: disabled via BASALT_ASYNC_LOAN_RETURN (using sync refill)");

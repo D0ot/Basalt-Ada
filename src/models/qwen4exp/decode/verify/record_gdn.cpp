@@ -7,6 +7,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -56,7 +57,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         return true;
     }
     const bool want_pair = [&] {
-        if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
+        if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_GDN_PAIR")) return *ov;
         if (BASALT_CUDA_CC >= 90) return true;
         int sms = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, v_.device_);

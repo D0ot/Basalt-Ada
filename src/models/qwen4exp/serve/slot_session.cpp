@@ -2,6 +2,7 @@
 // verifier, its kept rows committed at once, its drafts from the drafter's store of the slot.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -24,13 +25,12 @@ void sort_small(int* v, int n, Less less) {
 //   unset / "auto" -> adaptive (-1.0f), "0" / "off" -> disabled (0.0f), "<float>" in (0, 0.99] -> explicit floor.
 float dual_mtp_th_cfg() noexcept {
     static const float cfg = []() -> float {
-        const char* e = std::getenv("BASALT_DUAL_MTP_TH");
-        if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) return -1.0f;
-        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0.0f;
-        char* end = nullptr;
-        const float v = std::strtof(e, &end);
-        if (end == e || !std::isfinite(v) || v <= 0.0f) return 0.0f;
-        return std::min(v, 0.99f);
+        const auto raw = basalt::platform::env::get_raw("BASALT_DUAL_MTP_TH");
+        if (!raw || *raw == "auto" || *raw == "AUTO") return -1.0f;
+        if (const auto b = basalt::platform::env::parse_bool_opt(*raw); b && !*b) return 0.0f;
+        const auto parsed = basalt::platform::env::parse_float_opt(*raw);
+        if (!parsed || *parsed <= 0.0) return 0.0f;
+        return (float) std::min(*parsed, 0.99);
     }();
     return cfg;
 }

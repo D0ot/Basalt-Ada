@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::core {
 namespace {
@@ -21,47 +22,15 @@ uint64_t q8_bytes(int64_t rows, int64_t cols) {
 }
 
 int env_shift() {
-#ifdef _WIN32
-    char* s = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&s, &len, "BASALT_DFLASH2_SHIFT") != 0 || s == nullptr) return 1;
-    const int val = (*s == '\0') ? 1 : std::atoi(s);
-    std::free(s);
-    return val;
-#else
-    const char* s = std::getenv("BASALT_DFLASH2_SHIFT");
-    if (s == nullptr || *s == '\0') return 1;
-    return std::atoi(s);
-#endif
+    return (int) basalt::platform::env::get_int("BASALT_DFLASH2_SHIFT", 1);
 }
 
 bool env_graphs_on() {
-#ifdef _WIN32
-    char* s = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&s, &len, "BASALT_DFLASH2_GRAPH") != 0 || s == nullptr) return true;
-    const bool on = (*s == '\0') ? true : (std::atoi(s) != 0);
-    std::free(s);
-    return on;
-#else
-    const char* s = std::getenv("BASALT_DFLASH2_GRAPH");
-    if (s == nullptr || *s == '\0') return true;
-    return std::atoi(s) != 0;
-#endif
+    return basalt::platform::env::get_bool("BASALT_DFLASH2_GRAPH", true);
 }
 
 bool env_head_whole() {
-#ifdef _WIN32
-    char* s = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&s, &len, "BASALT_DFLASH2_HEAD") != 0 || s == nullptr) return false;
-    const bool whole = (std::strcmp(s, "whole") == 0);
-    std::free(s);
-    return whole;
-#else
-    const char* s = std::getenv("BASALT_DFLASH2_HEAD");
-    return s != nullptr && std::strcmp(s, "whole") == 0;
-#endif
+    return basalt::platform::env::get_choice("BASALT_DFLASH2_HEAD", {"listed", "whole"}, "listed") == "whole";
 }
 
 bool cells_apart(int64_t cpos, int n, int64_t bpos, int b, int64_t cap) {

@@ -34,15 +34,13 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-#ifdef _WIN32
-#include <malloc.h>
-#endif
 #include <mutex>
 #include <new>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -267,13 +265,7 @@ InklingModel::~InklingModel() {
     for (unsigned long long h : staging_) core::vmm::release(h);
     if (spill_host_) {
         if (spill_host_pinned_) cudaFreeHost(spill_host_);
-        else {
-#ifdef _WIN32
-            _aligned_free(spill_host_);
-#else
-            std::free(spill_host_);
-#endif
-        }
+        else platform::free_aligned(spill_host_);
     }
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -532,8 +524,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // kernels, stream and product handle) comes out of the card's spare, which is there for the kernels' modules.
     uint64_t vision_modules = 0;
     if (req.vision) {
-        const char* vcpu = std::getenv("BASALT_VISION_CPU");
-        const bool vis_cpu = vcpu && std::string(vcpu) == "1";
+        const bool vis_cpu = basalt::platform::env::get_bool("BASALT_VISION_CPU", false);
         if (vis_cpu) {
             if (!vis_.stage(pack_.vision, g.n_embd, err, true)) return fail("vision: " + err);
             basalt::log::info("basalt inkling2", "image encoder: %.2f GiB lazy on CPU (0 MiB idle RAM, 0 MiB VRAM)",
@@ -823,11 +814,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
                                       (unsigned long long) (spill_host_bytes_ >> 20));
                 }
                 if (!pinned) {
-#ifdef _WIN32
-                    spill_host_ = static_cast<uint8_t*>(_aligned_malloc((size_t) spill_host_bytes_, 64));
-#else
-                    spill_host_ = static_cast<uint8_t*>(std::aligned_alloc(64, ((size_t) spill_host_bytes_ + 63) & ~(size_t) 63));
-#endif
+                    spill_host_ = static_cast<uint8_t*>(platform::alloc_aligned((size_t) spill_host_bytes_, 64));
                     if (!spill_host_)
                         return fail("cannot allocate " + std::to_string(spill_host_bytes_ >> 20) + " MiB of RAM for hot experts");
                 }
@@ -878,11 +865,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
                                   (unsigned long long) (host >> 20));
             }
             if (!pinned) {
-#ifdef _WIN32
-                spill_host_ = static_cast<uint8_t*>(_aligned_malloc((size_t) host, 64));
-#else
-                spill_host_ = static_cast<uint8_t*>(std::aligned_alloc(64, ((size_t) host + 63) & ~(size_t) 63));
-#endif
+                spill_host_ = static_cast<uint8_t*>(platform::alloc_aligned((size_t) host, 64));
                 if (!spill_host_)
                     return fail("cannot allocate " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card");
             }
@@ -1662,10 +1645,7 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
 
 void InklingModel::prefetch_spill_layer(int l) const {
     if (!spill_mapped_ || l < 0 || l >= geo().n_layers) return;
-    static const bool on = []() {
-        const char* v = std::getenv("BASALT_MMAP_PREFETCH");
-        return !v || std::string(v) != "0";
-    }();
+    static const bool on = basalt::platform::env::get_bool("BASALT_MMAP_PREFETCH", true);
     if (!on) return;
     const LayerWeights& w = layers_[(size_t) l];
     if (w.n_spill <= 0) return;

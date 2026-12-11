@@ -19,6 +19,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -92,8 +93,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // the 3xTF32 scores and ids of the same queries (the counts are logged at the prompt's end).
     namespace tp = basalt::kernels::two_pass;
     static const bool exp_3x = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
-    static const int64_t fp32_thr_blocks = parse_qsa_prefill_fp32_threshold(
-        std::getenv("BASALT_QSA_PREFILL_FP32"), exp_3x);
+    static const int64_t fp32_thr_blocks = [&] {
+        const auto raw = basalt::platform::env::get_raw("BASALT_QSA_PREFILL_FP32");
+        return parse_qsa_prefill_fp32_threshold(raw ? raw->c_str() : nullptr, exp_3x);
+    }();
     static const bool tp_check = !exp_3x && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
     const uint64_t tp_bytes = m.attn_bytes;
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +

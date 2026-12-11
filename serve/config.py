@@ -359,10 +359,12 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     twice shown once with the value that wins. `grammar` is (on, origin), None when left at its default. The
     conversation folder shows only with --debug."""
     groups = engine_groups(file_words) + engine_groups(cli_words)
-    last = {g[0]: i for i, g in enumerate(groups)}
+    def _canon_flag(f: str) -> str:
+        return "--ple-model" if f == "--no-ple-model" else f
+    last = {_canon_flag(g[0]): i for i, g in enumerate(groups)}
     items = []
     for i, g in enumerate(groups):
-        if last[g[0]] != i or (g[0] == "--conversation-cache-dir" and not debug):
+        if last[_canon_flag(g[0])] != i or (g[0] == "--conversation-cache-dir" and not debug):
             continue
         items.append(engine_item(g))
     if grammar is not None:

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -210,9 +211,8 @@ bool Verifier::warm_graphs(std::string& err) {
     for (int T = 1; T <= solo_max; ++T)
         if (!capture(T, err)) return false;
     if (slots_.empty()) return true;
-    const char* warm_all_env = std::getenv("BASALT_WARM_ALL_BATCH_GRAPHS");
     const bool warm_all = max_t_ <= basalt::kernels::kVerifyMaxT ||
-                          warm_all_env == nullptr || warm_all_env[0] == '\0' || warm_all_env[0] != '0';
+                          basalt::platform::env::get_bool("BASALT_WARM_ALL_BATCH_GRAPHS", true);
     if (warm_all) {
         for (int R = 1; R <= max_t_; ++R)
             if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;

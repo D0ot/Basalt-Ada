@@ -46,6 +46,7 @@
 #include <utility>
 #include <vector>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 namespace basalt::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
@@ -165,9 +166,7 @@ void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 void qsa_set_kv_nvfp4(bool enabled) { g_kv_nvfp4 = enabled; }
 bool qsa_kv_nvfp4() { return g_kv_nvfp4; }
 bool qsa_nvfp4_rot_enabled() {
-    if (const char* e = std::getenv("BASALT_NVFP4_ROT")) {
-        if (*e != '\0') return std::atoi(e) != 0;
-    }
+    if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_NVFP4_ROT")) return *ov;
     return exp_flag("nvfp4_rot", 0) != 0;
 }
 void qsa_set_idx_fp8(bool enabled) { g_idx_fp8 = enabled; }

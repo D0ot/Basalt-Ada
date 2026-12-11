@@ -37,6 +37,13 @@ bool keep_full_speed();
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
 
+/// Whether per-layer asynchronous device-to-host readbacks stall batched command submission (true on Windows WDDM).
+#if defined(_WIN32)
+inline constexpr bool kAsyncReadbacksStall = true;
+#else
+inline constexpr bool kAsyncReadbacksStall = false;
+#endif
+
 /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.

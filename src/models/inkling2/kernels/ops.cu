@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -771,10 +772,7 @@ bool expert_read_ahead_enabled() {
     return true;
 #else
     // On < sm_90 (no cp.async.bulk.prefetch.L2.global), L2 streaming read-ahead contends with active MMVQ; skip by default.
-    static const bool enabled = []() {
-        const char* v = std::getenv("BASALT_ADA_READAHEAD");
-        return v && std::string(v) == "1";
-    }();
+    static const bool enabled = basalt::platform::env::get_bool("BASALT_ADA_READAHEAD", false);
     return enabled;
 #endif
 }

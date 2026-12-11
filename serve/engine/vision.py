@@ -647,7 +647,8 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     if (cfg.get("vision") or {}).get("in_engine") and cfg["vision"].get("mode") == "cpu":
-        env["BASALT_VISION_CPU"] = "1"
+        from serve.engine.env import set_vision_cpu
+        set_vision_cpu(env, True)
     return env
 
 

@@ -54,6 +54,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -70,10 +71,7 @@ bool guess_prefetch_fits(int device) {
 }
 
 bool zha_graphs_enabled() {
-    static const bool on = []() {
-        const char* v = std::getenv("BASALT_ZHA_GRAPHS");
-        return !v || std::string(v) != "0";
-    }();
+    static const bool on = basalt::platform::env::get_bool("BASALT_ZHA_GRAPHS", true);
     return on;
 }
 

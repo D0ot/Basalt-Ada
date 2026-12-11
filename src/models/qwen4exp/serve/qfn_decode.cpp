@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 #include "../../../program/serve/decode_loop.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -23,10 +24,7 @@ FILE* tk_log_file() {
 // regimes (full_ema < 0.15, T <= 3, a <= 1, and low 3rd-draft confidence), keeping 100% lossless target verification;
 // set BASALT_DF2_DYN_HEAD=0 to force full 7-column head scoring on every round for A/B ablation.
 bool df2_dyn_head_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_DF2_DYN_HEAD");
-        return e == nullptr || std::atoi(e) != 0;
-    }();
+    static const bool on = basalt::platform::env::get_bool("BASALT_DF2_DYN_HEAD", true);
     return on;
 }
 }  // namespace

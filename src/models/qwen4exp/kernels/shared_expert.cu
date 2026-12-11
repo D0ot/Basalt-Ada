@@ -41,6 +41,7 @@
 #include <cstring>
 #include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -99,8 +100,7 @@ bool shared_expert_dtc_enabled() noexcept {
     const int ovr = g_sh_dtc_override.load(std::memory_order_relaxed);
     if (ovr >= 0) return ovr != 0;
     static const int mode = []() {
-        if (const char* e = std::getenv("BASALT_SH_DTC"); e != nullptr && *e != '\0')
-            return std::atoi(e) != 0 ? 1 : 0;
+        if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_SH_DTC")) return *ov ? 1 : 0;
         return -1;
     }();
     if (mode >= 0) return mode != 0;
@@ -114,11 +114,7 @@ bool shared_expert_dtc_enabled() noexcept {
 }
 
 bool shared_expert_defer_gate_enabled() noexcept {
-    static const bool on = []() {
-        if (const char* e = std::getenv("BASALT_SH_DEFER_GATE"); e != nullptr && *e != '\0')
-            return std::atoi(e) != 0;
-        return true;
-    }();
+    static const bool on = basalt::platform::env::get_bool("BASALT_SH_DEFER_GATE", true);
     return on;
 }
 

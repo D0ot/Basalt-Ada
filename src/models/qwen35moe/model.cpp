@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::qwen35moe {
 namespace {
@@ -406,8 +407,7 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
         if (mmproj_->hp().proj != g.n_embd) {
             return fail("qwen35moe: vision projector width differs from n_embd");
         }
-        const char* vcpu = std::getenv("BASALT_VISION_CPU");
-        vision_cpu_ = vcpu && vcpu[0] == '1';
+        vision_cpu_ = basalt::platform::env::get_bool("BASALT_VISION_CPU", false);
         if (vision_cpu_) {
             cpu_enc_ = std::make_unique<vision::CpuEncoder>();
             if (!cpu_enc_->init(*mmproj_, 0, /*round_bf16=*/true, /*f16_quirks=*/false, err)) {

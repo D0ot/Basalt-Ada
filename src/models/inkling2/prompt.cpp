@@ -34,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "basalt/platform/env.hpp"
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -977,10 +978,7 @@ private:
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
 #elif BASALT_CUDA_CC >= 89
     static bool ada_fp4_enabled() {
-        static const bool on = []() {
-            const char* v = std::getenv("BASALT_ADA_FP4_PREFILL");
-            return !v || std::string(v) != "0";
-        }();
+        static const bool on = basalt::platform::env::get_bool("BASALT_ADA_FP4_PREFILL", true);
         return on;
     }
     bool fp4_shape() const { return g_.n_embd % 64 == 0 && g_.n_ff_exp % 64 == 0 && g_.n_expert <= 1024 && ada_fp4_enabled(); }

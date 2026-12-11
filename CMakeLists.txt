@@ -1668,7 +1668,7 @@ endif()
 
 # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
 # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
-foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test)
+foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test env_test)
   add_executable(platform_${_t} tests/platform/${_t}.cpp)
   target_link_libraries(platform_${_t} PRIVATE platform Threads::Threads)
   target_include_directories(platform_${_t} PRIVATE include)
@@ -1705,7 +1705,7 @@ basalt_embed_manifest(tier_policy_test)
 basalt_cpu_test(NAME tier_policy_test COMMAND tier_policy_test)
 add_executable(nvfp4_idx_fp8_host_test tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp)
 target_include_directories(nvfp4_idx_fp8_host_test PRIVATE include)
-target_link_libraries(nvfp4_idx_fp8_host_test PRIVATE warnings)
+target_link_libraries(nvfp4_idx_fp8_host_test PRIVATE platform warnings)
 basalt_embed_manifest(nvfp4_idx_fp8_host_test)
 basalt_cpu_test(NAME nvfp4_idx_fp8_host_test COMMAND nvfp4_idx_fp8_host_test)
 add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp)
@@ -2405,4 +2405,36 @@ if(BUILD_TESTING)
     basalt_embed_manifest(direct_file_async_test)
     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
+endif()
+
+if(BUILD_TESTING AND BASALT_MODEL_QWEN4EXP)
+  add_custom_target(qwen4exp_test_suite DEPENDS
+    platform_env_test
+    qwen4exp_tier_rank_test
+    qwen4exp_kv_batch_test
+    qwen4exp_ple_io_test
+    qwen4exp_pin_plan_test
+    dual_dflash2_plan_test
+    v20_fix1_host_test
+    nvfp4_idx_fp8_host_test
+    qsa_scores_parity
+    qsa_topk_parity
+    qsa_topk_active_parity
+    qsa_prompt_attn_parity
+    qsa_dec_attn_parity
+    qsa_dec_fused_parity
+    qsa_seg_parity
+    kv_q4_parity
+    kv_q8_parity
+    kv_hybrid_parity
+    kv_stream_parity
+    dense_tc_parity
+    dec_moe_parity
+    hc_fused_parity
+    hc8_parity
+    gr_parity
+    gdn_parity
+    mid_chain_parity
+    shared_expert_parity
+    bf16_gemv_parity)
 endif()
