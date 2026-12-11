@@ -152,5 +152,15 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(common.smoke_convs(off, stride=20, max_len=50), [])
 
 
+class MissingSafetensorsTest(unittest.TestCase):
+    def test_missing_safetensors_raises_clear_module_not_found(self):
+        from unittest import mock
+        with mock.patch.object(score, "load_file", None):
+            with self.assertRaisesRegex(ModuleNotFoundError, "safetensors is required"):
+                score.load("missing.safetensors", "missing.bin")
+            with self.assertRaisesRegex(ModuleNotFoundError, "safetensors is required"):
+                score.load_basalt("missing.safetensors", ["conv.txt"])
+
+
 if __name__ == "__main__":
     unittest.main()

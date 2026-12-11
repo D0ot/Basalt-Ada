@@ -197,7 +197,11 @@ class AnswerNowServer(unittest.TestCase):
         self.assertEqual(code, 200, b)
         th.join(30)
         self.check_closed("/v1/chat/completions", False, out["r"][2], b["request_id"])
-        code, b = self.answer_now({"request_id": "quecto-7"})       # afterwards: finished
+        deadline = time.monotonic() + 2.0                           # wait for handler _end_request() -> live.close()
+        code, b = self.answer_now({"request_id": "quecto-7"})
+        while code == 409 and b.get("error", {}).get("state") == "answering" and time.monotonic() < deadline:
+            time.sleep(0.005)
+            code, b = self.answer_now({"request_id": "quecto-7"})
         self.assertEqual((code, b["error"]["state"], b["error"]["code"]), (409, "finished", "not_thinking"))
 
     def test_a_window_that_ends_inside_a_character_goes_on_to_a_clean_point(self):

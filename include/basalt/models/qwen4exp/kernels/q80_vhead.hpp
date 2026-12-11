@@ -18,6 +18,8 @@
 
 namespace basalt::kernels {
 
+/// Single-wave kernel & 2-GPU split-head column contract (`n_in` in {2048, 2560}, `ncols` in 1..8).
+/// Single-GPU `q80p_mmvq`, `q80p_mmvq_rows_multi`, and `q80p_vhead` (no link) additionally slice `ncols` in 9..16.
 bool q80p_supported(int n_in, int ncols);
 /// Rows [0, n) of a Q8_0 head (2176 bytes for n_in 2048, 2720 for 2560) rewritten as planes, in place.
 void q80p_pack(void* rows, int64_t n, void* stream, int n_in = 2560);

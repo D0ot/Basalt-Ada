@@ -873,7 +873,7 @@ void dispatch_rows_mapped_kb(const void* w, const int32_t* rows, const void* x, 
 bool q80p_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
                           int n_rows, int ncols, void* stream) {
     if ((n_in != 2048 && n_in != 2560) || ncols < 1 || ncols > 16 || n_rows <= 0 ||
-        !weights || !rows || !x_q8_1 || !y || !stream)
+        !weights || !rows || !x_q8_1 || !y)
         return false;
     const auto s = (cudaStream_t) stream;
     const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);

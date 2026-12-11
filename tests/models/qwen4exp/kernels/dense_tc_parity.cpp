@@ -97,6 +97,14 @@ const Case CASES[] = {
     {"out4 Q2_0", 42, 4096, 2048, 18, {0, -1}},
 };
 
+const Case& case_by_name(const char* want) {
+    for (const Case& c : CASES) {
+        if (std::strcmp(c.name, want) == 0) return c;
+    }
+    std::fprintf(stderr, "dense_tc_parity: unknown case name '%s'\n", want);
+    std::abort();
+}
+
 uint16_t sane_half(std::mt19937& rng) {
     const uint32_t r = rng();
     return (uint16_t) (((r >> 31) << 15) | ((5u + (r >> 10) % 5u) << 10) | (r & 0x3ffu));
@@ -488,9 +496,7 @@ double time_graph(F&& call, int NL, cudaStream_t s, int reps = 7) {
 void bench(cudaStream_t s, const char* pick, bool warm) {
     std::vector<const Case*> sel;
     for (const Case& c : CASES) {
-        bool on = pick == nullptr ? (&c == &CASES[0] || &c == &CASES[1] || &c == &CASES[3] || &c == &CASES[4] ||
-                                     &c == &CASES[7] || &c == &CASES[12])
-                                  : false;
+        bool on = pick == nullptr ? (&c == &case_by_name("qkv Q6_K") || &c == &case_by_name("qkv Q4_K") || &c == &case_by_name("qkv IQ4_XS") || &c == &case_by_name("z Q6_K") || &c == &case_by_name("out Q6_K") || &c == &case_by_name("q Q6_K")) : false;
         if (pick != nullptr) {
             std::string all(pick), name(c.name);
             for (std::size_t a = 0; a <= all.size();) {
@@ -540,10 +546,10 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
 
 // --bench-pair: dense_tc_pair of qkv + z against dense_tc qkv then native z, L2-cold (--bench-warm: L2-warm)
 void bench_pair(cudaStream_t s, bool warm) {
-    const int pairs[][2] = {{0, 6}, {1, 5}, {3, 5}, {0, 4}, {1, 6}, {3, 6}, {25, 26}};
+    const char* const pairs[][2] = {{"qkv Q6_K", "z IQ3_S"}, {"qkv Q4_K", "z IQ4_XS"}, {"qkv IQ4_XS", "z IQ4_XS"}, {"qkv Q6_K", "z Q6_K"}, {"qkv Q4_K", "z IQ3_S"}, {"qkv IQ4_XS", "z IQ3_S"}, {"qkv Q8_0", "z Q8_0"}};
     std::printf("\npair bench: us per call (median of 7 graph replays)\n");
     for (const auto& pr : pairs) {
-        const Case &a = CASES[pr[0]], &b = CASES[pr[1]];
+        const Case &a = case_by_name(pr[0]), &b = case_by_name(pr[1]);
         const std::size_t wba = basalt::kernels::native_mmvq_weight_bytes(a.type, a.n_in, a.n_out);
         const std::size_t wbb = basalt::kernels::native_mmvq_weight_bytes(b.type, b.n_in, b.n_out);
         const std::size_t wb = ((wba + 255) & ~(std::size_t) 255) + ((wbb + 255) & ~(std::size_t) 255);
@@ -623,9 +629,11 @@ int main(int argc, char** argv) {
                 ok = parity(c, s) && ok;
             ok = edge_scale_parity(s) && ok;
         }
-        const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {33, 34}, {33, 37}, {51, 52}, {54, 55}, {41, 37}};
-        for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+        const char* const pairs[][2] = {
+            {"qkv Q6_K", "z IQ3_S"}, {"qkv Q4_K", "z IQ4_XS"}, {"qkv Q5_K", "z Q6_K"}, {"qkv IQ4_XS", "z IQ3_S"}, {"qkv Q6_K", "z IQ4_XS"}, {"qkv Q3_K", "z Q3_K"}, {"qkv IQ4_XS", "z Q3_K"}, {"qkv Q2_0", "z Q2_0"}, {"qkv Q3_K", "z Q2_0"}, {"qkv Q4_K", "z Q3_K"},
+            {"qkv Q2_0", "z Q3_K"}, {"qkv Q8_0", "z Q8_0"}, {"qkv Q8_0", "z Q6_K"}, {"qkv Q6_K", "z Q8_0"}, {"qkv4 IQ4_NL", "z4 IQ4_NL"}, {"qkv4 IQ4_NL", "z4 IQ3_S"}, {"q4 Q3_K", "z4 Q3_K"}, {"q4 Q2_0", "z4 Q2_0"}, {"q4 Q6_K", "z4 IQ3_S"}
+        };
+        for (const auto& pr : pairs) ok = pair_parity(case_by_name(pr[0]), case_by_name(pr[1]), s) && ok;
     }
     if (run_bench) {
         if (bench_pair_on) bench_pair(s, warm);

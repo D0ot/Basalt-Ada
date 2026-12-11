@@ -232,8 +232,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             e = loc[3]
             if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
-            if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
-                bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
+            if loc[0] in ("gguf", "mtp/gguf") and loc[1] % TENSOR_ALIGN:
+                bad(f"{name}: offset {loc[1]} in {loc[0]} is not 4096 aligned")
 
     # bytes: one task per tensor
     def pack_bytes_hash(name, loc):

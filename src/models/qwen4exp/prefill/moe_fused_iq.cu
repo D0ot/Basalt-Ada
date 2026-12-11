@@ -35,7 +35,7 @@
 //     item's first weights into L2 while the current one runs.
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/kernels/geometry.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

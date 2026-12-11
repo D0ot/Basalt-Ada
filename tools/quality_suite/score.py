@@ -10,7 +10,12 @@ try:
 except ModuleNotFoundError:
     safe_open = load_file = None
 
+def _require_safetensors():
+    if load_file is None:
+        raise ModuleNotFoundError("safetensors is required to load reference .safetensors files (pip install safetensors)")
+
 def load(ref, test, sel=None):
+    _require_safetensors()
     t = load_file(ref); ro = t["row_off"]; roles = t["roles"]; n = len(roles)
     rl = np.diff(ro); rows = np.nonzero(rl > 0)[0]            # rows with data, in order
     if sel is not None: rows = rows[np.isin(np.searchsorted(t["conv_off"], rows, side="right") - 1, sel)]
@@ -33,6 +38,7 @@ def load_basalt(ref, files, binary=0, sel=None):
     position (target == tokens[pos+1]) or as the target index (target == tokens[pos]), detected on the first
     row. Reference ids missing from a text row's top-K get that row's smallest listed log-prob (an upper
     bound) and are counted; use K large enough to cover the reference ids."""
+    _require_safetensors()
     t = load_file(ref); ro = t["row_off"]; conv_off = t["conv_off"]; tok = t["tokens"]
     rl = np.diff(ro); rows = np.nonzero(rl > 0)[0]
     convs = list(range(len(conv_off) - 1)) if sel is None else list(sel)

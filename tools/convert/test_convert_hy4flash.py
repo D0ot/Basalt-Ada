@@ -301,6 +301,22 @@ class Hy4FlashTest(unittest.TestCase):
         self.assertIn("mtp/gguf", m.names())
         self.assertTrue(verify_pack.verify(str(out_pack), str(q_gguf)))
 
+        # Corrupting an mtp/gguf tensor offset away from 4096-byte alignment must be caught by verify_pack.
+        from model_file import ModelWriter
+        bad_pack = self.t / "out-mtp-unaligned.basalt"
+        mw = ModelWriter(str(bad_pack))
+        for sec in m.names():
+            if sec == "meta":
+                bad_meta = json.loads(m.read("meta"))
+                bad_meta["mtp"]["tensors"]["blk.3.nextn.eh_proj.weight"]["offset"] = 64
+                mw.add_bytes("meta", json.dumps(bad_meta).encode("utf-8"))
+            elif sec == "mtp/gguf":
+                mw.add_bytes("mtp/gguf", b"\0" * 64 + m.read("mtp/gguf"))
+            else:
+                mw.add_bytes(sec, m.read(sec))
+        mw.close()
+        self.assertFalse(verify_pack.verify(str(bad_pack), str(q_gguf)))
+
 
 if __name__ == "__main__":
     unittest.main()

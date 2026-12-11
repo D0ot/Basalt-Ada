@@ -228,7 +228,26 @@ static int run_width(int kNin, int rows, int iters) {
                 }
             }
         }
-        std::printf("q80p_mmvq_rows_multi nsub %d ncols 1..%d: %s\n", nsub, kMaxT, all_ok ? "bitwise + -inf OK" : "DIFFERS");
+        // Also verify default stream (nullptr) acceptance and bitwise parity on 16 columns.
+        if (all_ok) {
+            ck(cudaStreamSynchronize(s), "pre-null sync");
+            ck(cudaMemset(ysub, 0xa5, (size_t) kMaxT * nsub * sizeof(float)), "ysub null poison");
+            if (!k::q80p_mmvq_rows_multi(wp, dmap, xq, ysub, kNin, nsub, kMaxT, nullptr)) {
+                all_ok = false;
+            } else {
+                ck(cudaMemcpy(hsub.data(), ysub, (size_t) kMaxT * nsub * sizeof(float), cudaMemcpyDeviceToHost), "ysub null down");
+                for (int c = 0; c < kMaxT && all_ok; ++c) {
+                    for (int i = 0; i < nsub; ++i) {
+                        const float got = hsub[(size_t) c * nsub + i];
+                        const int wid = hmap[(size_t) i];
+                        const bool ok = (wid < 0) ? (std::isinf(got) && got < 0.0f)
+                                                  : same_bits(got, one[(size_t) c * rows + wid]);
+                        if (!ok) { all_ok = false; break; }
+                    }
+                }
+            }
+        }
+        std::printf("q80p_mmvq_rows_multi nsub %d ncols 1..%d (+nullptr stream): %s\n", nsub, kMaxT, all_ok ? "bitwise + -inf OK" : "DIFFERS");
         if (!all_ok) fail = 1;
         cudaFree(dmap);
         cudaFree(ysub);
