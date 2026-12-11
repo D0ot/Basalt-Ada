@@ -540,7 +540,7 @@ def convert(a) -> None:
         mtp_quant = []
         if mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
-            mtp_quant = [x for x in tensors if in_mtp(x[0])]
+            mtp_quant = [x for x in tensors if in_mtp(x[0]) and x[4].type_name not in S.FLOAT]
             tensors = [x for x in tensors if not in_mtp(x[0])]
             dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])

@@ -75,9 +75,11 @@ bool gpu_local_free_budget(const char* luid, uint32_t node_mask, uint64_t& free_
 #if defined(_WIN32)
 inline constexpr bool kBoundHostRegistration = true;
 inline constexpr bool kPreferHostVmm = true;
+inline constexpr bool kWddmReadbacksStall = true;
 #else
 inline constexpr bool kBoundHostRegistration = false;
 inline constexpr bool kPreferHostVmm = false;
+inline constexpr bool kWddmReadbacksStall = false;
 #endif
 uint64_t system_page_size();
 inline uint64_t pin_reserve(uint64_t budget) { return budget / 20 > (1ull << 30) ? budget / 20 : (1ull << 30); }

@@ -34,9 +34,6 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-#ifdef _WIN32
-#include <malloc.h>
-#endif
 #include <mutex>
 #include <new>
 #include <numeric>
@@ -267,13 +264,7 @@ InklingModel::~InklingModel() {
     for (unsigned long long h : staging_) core::vmm::release(h);
     if (spill_host_) {
         if (spill_host_pinned_) cudaFreeHost(spill_host_);
-        else {
-#ifdef _WIN32
-            _aligned_free(spill_host_);
-#else
-            std::free(spill_host_);
-#endif
-        }
+        else platform::free_aligned(spill_host_);
     }
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -823,11 +814,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
                                       (unsigned long long) (spill_host_bytes_ >> 20));
                 }
                 if (!pinned) {
-#ifdef _WIN32
-                    spill_host_ = static_cast<uint8_t*>(_aligned_malloc((size_t) spill_host_bytes_, 64));
-#else
-                    spill_host_ = static_cast<uint8_t*>(std::aligned_alloc(64, ((size_t) spill_host_bytes_ + 63) & ~(size_t) 63));
-#endif
+                    spill_host_ = static_cast<uint8_t*>(platform::alloc_aligned((size_t) spill_host_bytes_, 64));
                     if (!spill_host_)
                         return fail("cannot allocate " + std::to_string(spill_host_bytes_ >> 20) + " MiB of RAM for hot experts");
                 }
@@ -878,11 +865,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
                                   (unsigned long long) (host >> 20));
             }
             if (!pinned) {
-#ifdef _WIN32
-                spill_host_ = static_cast<uint8_t*>(_aligned_malloc((size_t) host, 64));
-#else
-                spill_host_ = static_cast<uint8_t*>(std::aligned_alloc(64, ((size_t) host + 63) & ~(size_t) 63));
-#endif
+                spill_host_ = static_cast<uint8_t*>(platform::alloc_aligned((size_t) host, 64));
                 if (!spill_host_)
                     return fail("cannot allocate " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card");
             }

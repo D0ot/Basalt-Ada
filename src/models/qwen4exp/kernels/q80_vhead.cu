@@ -872,10 +872,18 @@ void dispatch_rows_mapped_kb(const void* w, const int32_t* rows, const void* x, 
 
 bool q80p_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
                           int n_rows, int ncols, void* stream) {
-    if (!q80p_supported(n_in, ncols) || n_rows <= 0 || !weights || !rows || !x_q8_1 || !y || !stream) return false;
+    if ((n_in != 2048 && n_in != 2560) || ncols < 1 || ncols > 16 || n_rows <= 0 ||
+        !weights || !rows || !x_q8_1 || !y || !stream)
+        return false;
     const auto s = (cudaStream_t) stream;
-    if (n_in == 2048) dispatch_rows_mapped_kb<64>(weights, rows, x_q8_1, y, n_rows, ncols, s);
-    else dispatch_rows_mapped_kb<80>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+    const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+        const void* xc = static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes;
+        float* yc = y + (size_t) c0 * n_rows;
+        if (n_in == 2048) dispatch_rows_mapped_kb<64>(weights, rows, xc, yc, n_rows, nc, s);
+        else dispatch_rows_mapped_kb<80>(weights, rows, xc, yc, n_rows, nc, s);
+    }
     check("q80p_mmvq_rows_multi");
     return true;
 }

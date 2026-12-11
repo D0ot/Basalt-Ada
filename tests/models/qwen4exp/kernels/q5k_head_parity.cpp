@@ -1,6 +1,7 @@
-// tests/models/qwen4exp/kernels/q5k_head_parity.cpp - q5k_head_mmvq against native_mmvq (Q5_K, the exact layout), bitwise, on random
-// Q5_K rows and quantized random columns, 1..8 columns; then a microbench of both at the head's shape.
+// tests/models/qwen4exp/kernels/q5k_head_parity.cpp - q5k_head_mmvq against native_mmvq (Q5_K, the exact layout) and CPU FP64,
+// bitwise across 1..16 columns on both Qwen4-35B-A3B (2048) and Flash-Next (2560) widths; plus q5k_head_top1 and q5k_proxy_top1.
 //   q5k_head_parity [rows] [iters]
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -8,10 +9,10 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <algorithm>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -22,21 +23,20 @@ namespace {
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
-}  // namespace
 
-int main(int argc, char** argv) {
-    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
-    const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
-    const int n_in = 2560, MT = 8, blk = 176, bpr = n_in / 256;
-    const size_t wbytes = (size_t) rows * bpr * blk;
-    std::mt19937 rng(argc > 3 ? (unsigned) std::atoi(argv[3]) : 5u);
+int run_mmvq_width(int n_in, int rows, int iters, unsigned seed) {
+    constexpr int MT = 16, blk = 176;
+    const int bpr = n_in / 256;
+    const size_t wbytes = (size_t) rows * (size_t) bpr * blk;
+    std::printf("=== q5k_head_mmvq n_in=%d rows=%d ncols=1..%d ===\n", n_in, rows, MT);
+    std::mt19937 rng(seed + (unsigned) n_in);
     std::vector<uint8_t> hw(wbytes);
     for (size_t i = 0; i < wbytes; i += 4) {
         const uint32_t r = rng();
         std::memcpy(&hw[i], &r, 4);
     }
     std::normal_distribution<float> nd(0.f, 1.f);
-    for (size_t b = 0; b < (size_t) rows * bpr; ++b) {   // finite block scales: d and dmin as small halves
+    for (size_t b = 0; b < (size_t) rows * (size_t) bpr; ++b) {
         const __half d = __float2half(std::fabs(nd(rng)) * 0.01f), m = __float2half(std::fabs(nd(rng)) * 0.01f);
         std::memcpy(&hw[b * blk], &d, 2);
         std::memcpy(&hw[b * blk + 2], &m, 2);
@@ -44,59 +44,164 @@ int main(int argc, char** argv) {
     void* w = nullptr;
     ck(cudaMalloc(&w, wbytes), "w");
     ck(cudaMemcpy(w, hw.data(), wbytes, cudaMemcpyHostToDevice), "w up");
-    std::vector<float> hx((size_t) MT * n_in);
+    std::vector<float> hx((size_t) MT * (size_t) n_in);
     for (auto& v : hx) v = nd(rng);
     float* x = nullptr;
     void* xq = nullptr;
     float *y0 = nullptr, *y1 = nullptr;
     ck(cudaMalloc(&x, hx.size() * 4), "x");
     ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x up");
-    ck(cudaMalloc(&xq, k::native_q8_1_bytes(n_in, MT)), "xq");
-    ck(cudaMalloc(&y0, (size_t) MT * rows * 4), "y0");
-    ck(cudaMalloc(&y1, (size_t) MT * rows * 4), "y1");
+    const size_t qcol = k::native_q8_1_bytes(n_in, 1);
+    ck(cudaMalloc(&xq, qcol * MT), "xq");
+    ck(cudaMalloc(&y0, (size_t) MT * (size_t) rows * 4), "y0");
+    ck(cudaMalloc(&y1, (size_t) MT * (size_t) rows * 4), "y1");
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     k::native_quantize_q8_1(x, xq, n_in, MT, s);
+
+    // Single-column solo reference + sampled CPU FP64 check
+    std::vector<float> solo((size_t) MT * (size_t) rows);
+    for (int c = 0; c < MT; ++c) {
+        k::q5k_head_mmvq(w, (const char*) xq + (size_t) c * qcol, y1, n_in, rows, 1, s);
+        ck(cudaMemcpyAsync(solo.data() + (size_t) c * (size_t) rows, y1, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "solo");
+    }
+    std::vector<uint8_t> hxq(qcol * MT);
+    ck(cudaMemcpyAsync(hxq.data(), xq, hxq.size(), cudaMemcpyDeviceToHost, s), "hxq");
+    ck(cudaStreamSynchronize(s), "solo sync");
+    {
+        double max_rel = 0.0;
+        std::vector<float> w_row((size_t) n_in);
+        for (int c = 0; c < MT; c += 5) {
+            std::vector<double> x_deq((size_t) n_in);
+            for (int b = 0; b < n_in / 32; ++b) {
+                const uint8_t* xb = &hxq[(size_t) c * qcol + (size_t) b * 36];
+                const double dx = (double) basalt::fp16_to_fp32(basalt::read_u16(xb));
+                for (int i = 0; i < 32; ++i) x_deq[(size_t) (b * 32 + i)] = dx * (double) (int8_t) xb[4 + i];
+            }
+            for (int r = 0; r < rows; r += 397) {
+                for (int b = 0; b < bpr; ++b)
+                    basalt::dequantize_q5_K(&hw[((size_t) r * (size_t) bpr + (size_t) b) * blk], w_row.data() + b * 256);
+                double ref = 0.0;
+                for (int i = 0; i < n_in; ++i) ref += (double) w_row[(size_t) i] * x_deq[(size_t) i];
+                const double err = std::fabs((double) solo[(size_t) c * (size_t) rows + (size_t) r] - ref);
+                max_rel = std::max(max_rel, err / std::max(1e-3, std::fabs(ref)));
+            }
+        }
+        std::printf("q5k_head_mmvq n_in=%d vs CPU FP64 sampled rows: max rel %.3e\n", n_in, max_rel);
+        if (max_rel > 2e-3) { cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1); cudaStreamDestroy(s); return 1; }
+    }
+
     int fail = 0;
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
     for (int nc = 1; nc <= MT; ++nc) {
-        ck(cudaMemset(y0, 0xff, (size_t) MT * rows * 4), "m0");
-        ck(cudaMemset(y1, 0xee, (size_t) MT * rows * 4), "m1");
+        ck(cudaMemset(y0, 0xff, (size_t) MT * (size_t) rows * 4), "m0");
+        ck(cudaMemset(y1, 0xee, (size_t) MT * (size_t) rows * 4), "m1");
         k::native_mmvq(13, w, xq, y0, n_in, rows, nc, s);
         k::q5k_head_mmvq(w, xq, y1, n_in, rows, nc, s);
         ck(cudaStreamSynchronize(s), "sync");
-        std::vector<float> a((size_t) nc * rows), b((size_t) nc * rows);
+        std::vector<float> a((size_t) nc * (size_t) rows), b(a.size());
         ck(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost), "a");
         ck(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost), "b");
-        size_t bad = 0;
-        for (size_t i = 0; i < a.size(); ++i) bad += std::memcmp(&a[i], &b[i], 4) != 0;
-        float ms[2] = {0, 0};
-        for (int rep = 0; rep < 2; ++rep) {
-            cudaEventRecord(e0, s);
-            for (int it = 0; it < iters; ++it) k::native_mmvq(13, w, xq, y0, n_in, rows, nc, s);
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            cudaEventElapsedTime(&ms[0], e0, e1);
-            cudaEventRecord(e0, s);
-            for (int it = 0; it < iters; ++it) k::q5k_head_mmvq(w, xq, y1, n_in, rows, nc, s);
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            cudaEventElapsedTime(&ms[1], e0, e1);
+        size_t bad = 0, col_bad = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            bad += std::memcmp(&a[i], &b[i], 4) != 0;
+            col_bad += std::memcmp(&b[i], &solo[i], 4) != 0;
         }
-        const double u0 = 1e3 * ms[0] / iters, u1 = 1e3 * ms[1] / iters;
-        std::printf("ncols %d: %s (%zu of %zu differ) | native_mmvq %7.1f us %6.0f GB/s | q5k_head %7.1f us %6.0f GB/s | %.2fx\n",
-                    nc, bad ? "FAIL" : "bitwise", bad, a.size(), u0, wbytes / u0 / 1e3, u1, wbytes / u1 / 1e3, u0 / u1);
-        if (bad) fail = 1;
+        if (nc == 1 || nc == 4 || nc == 8 || nc == 12 || nc == 16) {
+            float ms[2] = {0, 0};
+            for (int rep = 0; rep < 2; ++rep) {
+                cudaEventRecord(e0, s);
+                for (int it = 0; it < iters; ++it) k::native_mmvq(13, w, xq, y0, n_in, rows, nc, s);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&ms[0], e0, e1);
+                cudaEventRecord(e0, s);
+                for (int it = 0; it < iters; ++it) k::q5k_head_mmvq(w, xq, y1, n_in, rows, nc, s);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&ms[1], e0, e1);
+            }
+            const double u0 = 1e3 * ms[0] / iters, u1 = 1e3 * ms[1] / iters;
+            std::printf("ncols %2d: %s (%zu vs native, %zu vs solo) | native_mmvq %7.1f us %6.0f GB/s | q5k_head %7.1f us %6.0f GB/s | %.2fx\n",
+                        nc, (bad || col_bad) ? "FAIL" : "bitwise", bad, col_bad, u0, wbytes / u0 / 1e3, u1, wbytes / u1 / 1e3, u0 / u1);
+        } else if (bad || col_bad) {
+            std::printf("ncols %2d: FAIL (%zu vs native, %zu vs solo)\n", nc, bad, col_bad);
+        }
+        if (bad || col_bad) fail = 1;
     }
-    // the fused argmax + probability (one column) against the logits' argmax and row_top_prob's probability
-    {
+
+    if (n_in == 2048) {
+        // q5k_head_top1 is specialized for n_in == 2560 and must cleanly refuse n_in == 2048
         void* scratch = nullptr;
         int* d_id = nullptr;
         float* d_p = nullptr;
-        int* r_id = nullptr;
-        float* r_p = nullptr;
+        ck(cudaMalloc(&scratch, k::q5k_head_top1_scratch_bytes()), "scr2048");
+        ck(cudaMalloc(&d_id, 16), "id2048");
+        ck(cudaMalloc(&d_p, 16), "p2048");
+        if (k::q5k_head_top1(w, xq, y1, n_in, std::min(rows, 1024), nullptr, d_id, d_p, scratch, s)) {
+            std::printf("q5k_head_top1 unexpectedly accepted n_in=2048\n");
+            fail = 1;
+        }
+        cudaFree(scratch); cudaFree(d_id); cudaFree(d_p);
+    }
+
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
+    cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1);
+    return fail;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 20;
+    const unsigned seed = argc > 3 ? (unsigned) std::atoi(argv[3]) : 5u;
+
+    int fail = 0;
+    fail |= run_mmvq_width(2048, rows, iters, seed);
+    fail |= run_mmvq_width(2560, rows, iters, seed);
+
+    // Fused single-column argmax + probability (q5k_head_top1) and 2-bit proxy head (q5k_proxy_top1) at n_in = 2560
+    const int n_in = 2560, MT = 8, blk = 176, bpr = n_in / 256;
+    const size_t wbytes = (size_t) rows * (size_t) bpr * blk;
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> hw(wbytes);
+    for (size_t i = 0; i < wbytes; i += 4) {
+        const uint32_t r = rng();
+        std::memcpy(&hw[i], &r, 4);
+    }
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (size_t b = 0; b < (size_t) rows * (size_t) bpr; ++b) {
+        const __half d = __float2half(std::fabs(nd(rng)) * 0.01f), m = __float2half(std::fabs(nd(rng)) * 0.01f);
+        std::memcpy(&hw[b * blk], &d, 2);
+        std::memcpy(&hw[b * blk + 2], &m, 2);
+    }
+    void* w = nullptr;
+    ck(cudaMalloc(&w, wbytes), "w");
+    ck(cudaMemcpy(w, hw.data(), wbytes, cudaMemcpyHostToDevice), "w up");
+    std::vector<float> hx((size_t) MT * (size_t) n_in);
+    for (auto& v : hx) v = nd(rng);
+    float *x = nullptr, *y0 = nullptr, *y1 = nullptr;
+    void* xq = nullptr;
+    ck(cudaMalloc(&x, hx.size() * 4), "x");
+    ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x up");
+    ck(cudaMalloc(&xq, k::native_q8_1_bytes(n_in, MT)), "xq");
+    ck(cudaMalloc(&y0, (size_t) rows * 4), "y0");
+    ck(cudaMalloc(&y1, (size_t) rows * 4), "y1");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "stream");
+    k::native_quantize_q8_1(x, xq, n_in, MT, s);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+
+    {
+        void* scratch = nullptr;
+        int *d_id = nullptr, *r_id = nullptr;
+        float *d_p = nullptr, *r_p = nullptr;
         ck(cudaMalloc(&scratch, k::q5k_head_top1_scratch_bytes()), "scratch");
         ck(cudaMemset(scratch, 0, k::q5k_head_top1_scratch_bytes()), "scratch0");
         ck(cudaMalloc(&d_id, 64), "id"); ck(cudaMalloc(&d_p, 64), "p"); ck(cudaMalloc(&r_id, 64), "rid"); ck(cudaMalloc(&r_p, 64), "rp");
@@ -143,8 +248,9 @@ int main(int argc, char** argv) {
         std::printf("top1: logits %s (%d differ), argmax %s (%d differ), probability max rel diff %.2e\n",
                     logit_bad ? "FAIL" : "bitwise", logit_bad, id_bad ? "FAIL" : "equal", id_bad, max_rel);
         if (logit_bad || id_bad || max_rel > 1e-5) fail = 1;
+        cudaFree(scratch); cudaFree(d_id); cudaFree(d_p); cudaFree(r_id); cudaFree(r_p);
     }
-    // rows without a token (negative id): the fused argmax skips them, and the mask sets their logits to -inf
+
     {
         void* scratch = nullptr;
         int* d_id = nullptr;
@@ -183,7 +289,6 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(&p, d_p, 4, cudaMemcpyDeviceToHost), "p");
             bad += id != map[(size_t) best];
             max_rel = std::max(max_rel, std::fabs((double) p - 1.0 / sum) * sum);
-            // the mask after the plain head
             k::q5k_head_mmvq(w, xc, y1, n_in, rr, 1, s);
             k::q5k_head_mask_unmapped(y1, d_map, rr, s);
             ck(cudaStreamSynchronize(s), "sync");
@@ -192,29 +297,15 @@ int main(int argc, char** argv) {
                 bad += map[(size_t) i] < 0 ? !(std::isinf(b[(size_t) i]) && b[(size_t) i] < 0)
                                            : std::memcmp(&a[(size_t) i], &b[(size_t) i], 4) != 0;
         }
-        float t_map = 0, t_plain = 0;
-        for (int rep = 0; rep < 2; ++rep) {
-            cudaEventRecord(e0, s);
-            for (int it = 0; it < iters; ++it) k::q5k_head_top1(w, xq, y1, n_in, rr, d_map, d_id, d_p, scratch, s);
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            cudaEventElapsedTime(&t_map, e0, e1);
-            cudaEventRecord(e0, s);
-            for (int it = 0; it < iters; ++it) k::q5k_head_top1(w, xq, y1, n_in, rr, nullptr, d_id, d_p, scratch, s);
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            cudaEventElapsedTime(&t_plain, e0, e1);
-        }
-        std::printf("top1 with holes, rows %d: %s (%d bad), probability max rel diff %.2e | with map %.1f us, without %.1f us\n",
-                    rr, bad ? "FAIL" : "bitwise", bad, max_rel, 1e3 * t_map / iters, 1e3 * t_plain / iters);
+        std::printf("top1 with holes, rows %d: %s (%d bad), probability max rel diff %.2e\n",
+                    rr, bad ? "FAIL" : "bitwise", bad, max_rel);
         if (bad || max_rel > 1e-5) fail = 1;
+        cudaFree(scratch); cudaFree(d_id); cudaFree(d_p); cudaFree(d_map);
     }
-    // the two-stage argmax (2-bit copy, then exact rescoring of the near-best rows) against the exact argmax, on rows
-    // scaled to logits of a few units' spread; rows without a token are skipped
+
     {
         const int rr = std::min(rows, 41037);
-        const int64_t cap = rr + 100;   // a copy with spare capacity, as the draft head's context rows leave
-        // scale the blocks' d and dmin so the logits' spread is 3
+        const int64_t cap = rr + 100;
         k::native_mmvq(13, w, xq, y0, n_in, rr, 1, s);
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<float> l0((size_t) rr);
@@ -236,13 +327,12 @@ int main(int argc, char** argv) {
         void* w2 = nullptr;
         ck(cudaMalloc(&w2, hw2.size()), "w2");
         ck(cudaMemcpy(w2, hw2.data(), hw2.size(), cudaMemcpyHostToDevice), "w2 up");
-        void *proxy = nullptr, *scratch = nullptr;
+        void *proxy = nullptr, *scratch = nullptr, *escratch = nullptr;
         int *d_id = nullptr, *d_map_i = nullptr;
         float* d_p = nullptr;
         ck(cudaMalloc(&proxy, k::q5k_proxy_bytes(cap)), "proxy");
         ck(cudaMemset(proxy, 0, k::q5k_proxy_bytes(cap)), "proxy0");
         ck(cudaMalloc(&scratch, k::q5k_proxy_scratch_bytes(cap)), "pscratch");
-        void* escratch = nullptr;
         ck(cudaMalloc(&escratch, k::q5k_head_top1_scratch_bytes()), "escratch");
         ck(cudaMemset(escratch, 0, k::q5k_head_top1_scratch_bytes()), "escratch0");
         ck(cudaMalloc(&d_id, 64), "id"); ck(cudaMalloc(&d_p, 64), "p");
@@ -259,7 +349,6 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&x1, (size_t) n_in * 4), "x1");
         ck(cudaMalloc(&xq1, k::native_q8_1_bytes(n_in, 1)), "xq1");
         for (int tr = 0; tr < trials; ++tr) {
-            // noise plus two planted rows (the pick and a runner-up a few units behind), as a head's logits have
             std::vector<float> xh(n_in);
             for (auto& v : xh) v = 0.8f * nd(rng);
             for (int pl = 0; pl < 2; ++pl) {
@@ -310,85 +399,51 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(&p, d_p, 4, cudaMemcpyDeviceToHost), "p");
             const bool hit = id == map[(size_t) best];
             miss += !hit;
-            if (hit) {   // the probability of the same token
+            if (hit) {
                 const double rel = std::fabs((double) p * sum - 1.0);
                 max_p_rel = std::max(max_p_rel, rel);
                 sum_p_rel += rel;
             }
         }
-        // cold time of both heads over the same rows
-        float t_px = 0, t_ex = 0;
-        for (int rep = 0; rep < 2; ++rep) {
-            ck(cudaStreamSynchronize(s), "sync");
-            float tot_px = 0, tot_ex = 0;
-            void* flush = nullptr;
-            ck(cudaMalloc(&flush, 512u << 20), "flush");
-            for (int it = 0; it < 40; ++it) {
-                ck(cudaMemsetAsync(flush, it, 512u << 20, s), "flush");
-                cudaEventRecord(e0, s);
-                k::q5k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
-                cudaEventRecord(e1, s);
-                cudaEventSynchronize(e1);
-                float ms;
-                cudaEventElapsedTime(&ms, e0, e1);
-                tot_px += ms;
-                ck(cudaMemsetAsync(flush, it, 512u << 20, s), "flush");
-                cudaEventRecord(e0, s);
-                k::q5k_head_top1(w2, xq1, y1, n_in, rr, d_map_i, d_id, d_p, escratch, s);
-                cudaEventRecord(e1, s);
-                cudaEventSynchronize(e1);
-                cudaEventElapsedTime(&ms, e0, e1);
-                tot_ex += ms;
-            }
-            cudaFree(flush);
-            t_px = tot_px / 40;
-            t_ex = tot_ex / 40;
-        }
-        std::printf("proxy top1 rows %d: %d of %d picks differ from the exact argmax; probability rel diff max %.2e mean %.2e | cold: two-stage %.1f us, exact %.1f us\n",
-                    rr, miss, trials, max_p_rel, sum_p_rel / trials, 1e3 * t_px, 1e3 * t_ex);
+        std::printf("proxy top1 rows %d: %d of %d picks differ from exact argmax; probability rel diff max %.2e mean %.2e\n",
+                    rr, miss, trials, max_p_rel, sum_p_rel / trials);
         if (miss > trials / 50 || max_p_rel > 1.0) fail = 1;
-        // repeatability with more than 64 rows near the best: a zero input (every row scores 0: the pick is the lowest
-        // listed row, its probability 1 / listed rows) and a narrow one (every row within the margin); each call must give
-        // the same pick and probability bits.  Then the warm time per call of a planted input and of these two.
+
         int rep_bad = 0, known_bad = 0;
-        float t_warm[3] = {0, 0, 0};
-        for (int kind = 0; kind < 3; ++kind) {
-            if (kind > 0) {
-                std::vector<float> xh(n_in);
-                for (auto& v : xh) v = kind == 1 ? 0.0f : 0.02f * nd(rng);
-                ck(cudaMemcpy(x1, xh.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice), "x1 up");
-                k::native_quantize_q8_1(x1, xq1, n_in, 1, s);
-                int id0 = 0;
-                float p0 = 0.0f;
-                for (int c = 0; c < 100; ++c) {
-                    k::q5k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
-                    int id;
-                    float p;
-                    ck(cudaMemcpy(&id, d_id, 4, cudaMemcpyDeviceToHost), "id");
-                    ck(cudaMemcpy(&p, d_p, 4, cudaMemcpyDeviceToHost), "p");
-                    if (c == 0) { id0 = id; p0 = p; }
-                    else rep_bad += id != id0 || std::memcmp(&p, &p0, 4) != 0;
-                }
-                if (kind == 1) {
-                    int first = -1, listed = 0;
-                    for (int i = 0; i < rr; ++i)
-                        if (map[(size_t) i] >= 0) { listed += 1; if (first < 0) first = i; }
-                    known_bad = id0 != map[(size_t) first] || std::fabs((double) p0 * listed - 1.0) > 1e-6;
-                }
+        for (int kind = 1; kind < 3; ++kind) {
+            std::vector<float> xh(n_in);
+            for (auto& v : xh) v = kind == 1 ? 0.0f : 0.02f * nd(rng);
+            ck(cudaMemcpy(x1, xh.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice), "x1 up");
+            k::native_quantize_q8_1(x1, xq1, n_in, 1, s);
+            int id0 = 0;
+            float p0 = 0.0f;
+            for (int c = 0; c < 100; ++c) {
+                k::q5k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
+                int id;
+                float p;
+                ck(cudaMemcpy(&id, d_id, 4, cudaMemcpyDeviceToHost), "id");
+                ck(cudaMemcpy(&p, d_p, 4, cudaMemcpyDeviceToHost), "p");
+                if (c == 0) { id0 = id; p0 = p; }
+                else rep_bad += id != id0 || std::memcmp(&p, &p0, 4) != 0;
             }
-            for (int i = 0; i < 5; ++i) k::q5k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
-            cudaEventRecord(e0, s);
-            for (int i = 0; i < 100; ++i) k::q5k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            cudaEventElapsedTime(&t_warm[kind], e0, e1);
+            if (kind == 1) {
+                int first = -1, listed = 0;
+                for (int i = 0; i < rr; ++i)
+                    if (map[(size_t) i] >= 0) { listed += 1; if (first < 0) first = i; }
+                known_bad = id0 != map[(size_t) first] || std::fabs((double) p0 * listed - 1.0) > 1e-6;
+            }
         }
-        std::printf("proxy top1 repeatability, more than 64 rows near the best: %d of 198 calls differ from the first; zero "
-                    "input %s | warm: planted %.1f us, zero %.1f us, narrow %.1f us\n", rep_bad,
-                    known_bad ? "WRONG pick or probability" : "lowest row, 1 / rows", 10.0f * t_warm[0],
-                    10.0f * t_warm[1], 10.0f * t_warm[2]);
+        std::printf("proxy top1 repeatability: %d of 198 calls differ; zero input %s\n",
+                    rep_bad, known_bad ? "WRONG" : "lowest row, 1 / rows");
         if (rep_bad || known_bad) fail = 1;
+        cudaFree(w2); cudaFree(proxy); cudaFree(scratch); cudaFree(escratch);
+        cudaFree(d_id); cudaFree(d_p); cudaFree(d_map_i); cudaFree(x1); cudaFree(xq1);
     }
-    std::printf("%s\n", fail ? "q5k_head_parity: FAIL" : "q5k_head_parity: OK (bitwise)");
+
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
+    cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1);
+    std::printf("%s\n", fail ? "q5k_head_parity: FAIL" : "q5k_head_parity: OK (bitwise, 2048 & 2560, ncols 1..16)");
     return fail;
 }

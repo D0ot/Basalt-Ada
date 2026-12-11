@@ -275,8 +275,10 @@ class Main(unittest.TestCase):
         self.assertNotIn(TOKEN, out)
 
 
+@unittest.skipUnless((ROOT / ".github/workflows/community-sync.yml").is_file(), "workflows omitted in fork")
 class Workflow(unittest.TestCase):
-    text = (ROOT / ".github/workflows/community-sync.yml").read_text()
+    def setUp(self):
+        self.text = (ROOT / ".github/workflows/community-sync.yml").read_text()
 
     def test_triggers(self):
         self.assertRegex(self.text, r"push:\s+branches: \[main\]\s+paths:\s+- \"docs/community/runs/\*\*\"\s+- \"docs/community/preset.json\"")

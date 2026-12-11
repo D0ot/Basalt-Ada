@@ -199,6 +199,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
+    for name, e in ((meta.get("mtp") or {}).get("tensors") or {}).items():
+        place(name, (e.get("section", "mtp/gguf"), e["offset"], e["bytes"], e))
     if no_ple and "per_layer_token_embd.weight" in meta["tensors"]:
         bad("meta.ple.embedded is False, yet per_layer_token_embd.weight is present in meta.tensors")
     omitted = {"per_layer_token_embd.weight"} if no_ple else set()

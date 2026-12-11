@@ -274,5 +274,33 @@ class Hy4FlashTest(unittest.TestCase):
             self.assertTrue(new_m.verify(sec), sec)
 
 
+    def test_quantized_mtp_dense_tensor_writes_mtp_gguf_and_verifies(self):
+        from gguf_reader import GGUFFile
+        g0 = GGUFFile(self.gguf)
+        raw = self.gguf.read_bytes()
+        gw = GGUFWriter()
+        for k, v in g0.metadata.items():
+            if isinstance(v, int) and not isinstance(v, bool):
+                gw.add(k, v, "u32")
+            elif isinstance(v, list) and v and isinstance(v[0], int):
+                ty = "array:u64" if any(k.endswith(s) for s in ("multipliers", "offsets", "sizes")) else "array:u32"
+                gw.add(k, v, ty)
+            else:
+                gw.add(k, v)
+        q8_eh = bytes([0x00, 0x3C] + [1] * 32) * 2   # two Q8_0 blocks for [32, 2]
+        for t in g0.tensors:
+            if t.name == "blk.3.nextn.eh_proj.weight":
+                gw.add_raw(t.name, [32, 2], "Q8_0", q8_eh)
+            else:
+                nb = t.expected_bytes()
+                gw.add_raw(t.name, t.shape, t.type_name, raw[g0.data_start + t.offset:g0.data_start + t.offset + nb])
+        q_gguf = gw.write(self.t / "hy-mtp-q8.gguf")
+        out_pack = self.t / "out-mtp-q8.basalt"
+        convert.convert(self.args(gguf=[str(q_gguf)], out=str(out_pack)))
+        m = ModelFile(str(out_pack))
+        self.assertIn("mtp/gguf", m.names())
+        self.assertTrue(verify_pack.verify(str(out_pack), str(q_gguf)))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -49,7 +50,8 @@ namespace {
 
 int g_fail = 0;
 int64_t H = 2560, FF = 640, NE = 512, KK = 10;
-constexpr int64_t MT = 8;
+constexpr int64_t MT = 16;
+constexpr int64_t kPeerMaxT = 8;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -530,7 +532,7 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
     int checked = 0, aborted = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (int w = 0; w < windows; ++w) {
-        const int T = 1 + (int) (rng() % MT);
+        const int T = 1 + (int) (rng() % kPeerMaxT);
         warm = (int) (rng() % 100) < warm_pct;
         make_window(T);
         const int kind = (int) (rng() % 8);   // 0-4 routed, 5 routed then host-rung, 6-7 abandoned midway
@@ -730,7 +732,7 @@ int main(int argc, char** argv) {
                 G.ptr.push_back((unsigned long long) (dv[d].blob + (size_t) ((g * 5 + 1) % NX) * L.bytes));
                 G.start.push_back(e);
                 for (int j = 0; j < sizes[g]; ++j, ++e) {
-                    G.tok.push_back((g + 3 * j) % MT);
+                    G.tok.push_back((g + 3 * j) % kPeerMaxT);
                     G.dst.push_back(perm[e]);
                     rows.push_back(perm[e]);
                 }
@@ -815,7 +817,16 @@ int main(int argc, char** argv) {
         float* h_peer = hmap<float>((size_t) K::kDmCap * H);
         float* h_ymiss = hmap<float>((size_t) K::kDmCap * H);
         const size_t xq_stride = (size_t) MT * H / 32 * 36;
-        for (int T : {1, 3, 8}) {
+        K::cpu::NativeFmt cpu_fmt{};
+        std::string cpu_fmt_err;
+        if (!K::cpu::native_fmt(gt, dt, H, FF, cpu_fmt, cpu_fmt_err)) {
+            std::printf("  kernels_cpu native_fmt(%d, %d) failed: %s\n", gt, dt, cpu_fmt_err.c_str());
+            ++g_fail;
+            continue;
+        }
+        const std::vector<int> t_cases = (KK <= 8) ? std::vector<int>{1, 3, 8, 9, 15, 16}
+                                                   : std::vector<int>{1, 3, 8, 9, 12};
+        for (int T : t_cases) {
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {
@@ -826,11 +837,28 @@ int main(int argc, char** argv) {
                 }
                 for (int j = 0; j < KK; ++j) ids[t * KK + j] = pick[j];
             }
-            std::vector<float> w(n), sh((size_t) T * H), cpu((size_t) n * H), peer((size_t) n * H);
+            std::vector<float> w(n), sh((size_t) T * H), cpu((size_t) n * H, 0.0f), peer((size_t) n * H, 0.0f);
             for (auto& v : w) v = std::fabs(nd(rng)) * 0.1f;
             for (auto& v : sh) v = nd(rng);
-            for (auto& v : cpu) v = nd(rng);
-            for (auto& v : peer) v = nd(rng);
+            // Populate real CPU-tier expert rows via kernels_cpu (native_gu_rows + native_down_rows) on the actual expert blobs,
+            // and populate peer-tier rows with real expert evaluations too so heterogeneous combine is checked numerically!
+            {
+                std::vector<uint8_t> act_buf(cpu_fmt.act_bytes), hq_buf(cpu_fmt.h_bytes);
+                std::vector<float> ff_buf((size_t) FF);
+                for (int i = 0; i < n; ++i) {
+                    const int tok_i = i / (int) KK;
+                    const uint8_t* eblob = blobs.data() + (size_t) (ids[i] % NX) * L.bytes;
+                    K::cpu::native_quant_act(cpu_fmt, x.data() + (size_t) tok_i * H, act_buf.data());
+                    const void* act_ptr = act_buf.data();
+                    float* ff_ptr = ff_buf.data();
+                    K::cpu::native_gu_rows(cpu_fmt, eblob, &act_ptr, 1, &ff_ptr, 0, (int) FF);
+                    K::cpu::native_quant_h(cpu_fmt, ff_buf.data(), hq_buf.data());
+                    const void* hq_ptr = hq_buf.data();
+                    float* out_c = cpu.data() + (size_t) i * H;
+                    K::cpu::native_down_rows(cpu_fmt, eblob, &hq_ptr, 1, &out_c, 0, (int) H);
+                    std::memcpy(peer.data() + (size_t) i * H, out_c, (size_t) H * 4);
+                }
+            }
             ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
             ck(cudaMemcpy(d_w, w.data(), n * 4, cudaMemcpyHostToDevice), "w");
             ck(cudaMemcpy(d_sh, sh.data(), sh.size() * 4, cudaMemcpyHostToDevice), "sh");
@@ -938,7 +966,46 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < a.size(); ++i) nd2 += std::memcmp(&a[i], &b[i], 4) != 0;
             std::snprintf(what, sizeof what, "tail T=%d", T);
             report(what, l, nd2, a.size());
+            // End-to-end heterogeneous numerical check: compare mixed VRAM + Peer + real CPU (`kernels_cpu`) combined output `a`
+            // against an all-VRAM GPU execution of the exact same expert routing `ids`!
+            if (T == 1 || T == t_cases.back()) {
+                std::vector<int32_t> res_all(NE), zero_res(NE, -1);
+                for (int e = 0; e < NE; ++e) res_all[e] = e % NX;
+                int32_t *d_rall = dmal<int32_t>(NE), *d_rnone = dmal<int32_t>(NE);
+                ck(cudaMemcpy(d_rall, res_all.data(), NE * 4, cudaMemcpyHostToDevice), "rall");
+                ck(cudaMemcpy(d_rnone, zero_res.data(), NE * 4, cudaMemcpyHostToDevice), "rnone");
+                K::DmPlan* d_pall = dmal<K::DmPlan>(1);
+                float *d_parts_all = dmal<float>((size_t) K::kDmCap * H), *d_bo_all = dmal<float>((size_t) MT * H);
+                K::DmRouteArgs rall = ra;
+                rall.res0 = d_rall; rall.res1 = d_rnone; rall.plan = d_pall; rall.ring = 99;
+                K::dec_moe_route(rall, s0);
+                K::native_expert_grouped(L, d_pall->ptr, d_pall->start, d_pall->counts, d_pall->dst, d_pall->tok,
+                                         n, n, d_xq2, dv[0].scr, d_parts_all, s0);
+                K::dec_moe_combine(d_parts_all, h_peer, h_cpu, d_pall, d_w, d_sh, d_bo_all, H, KK, T, nullptr, nullptr, 99, s0);
+                ck(cudaStreamSynchronize(s0), "all-vram vs cpu-tier");
+                const auto gpu_all = down(d_bo_all, (size_t) T * H);
+                double dot_ab = 0.0, na2 = 0.0, nb2 = 0.0, max_diff = 0.0, max_ref = 0.0;
+                bool finite_ok = true;
+                for (size_t idx = 0; idx < a.size(); ++idx) {
+                    finite_ok = finite_ok && std::isfinite(a[idx]) && std::isfinite(gpu_all[idx]);
+                    const double va = a[idx], vb = gpu_all[idx];
+                    dot_ab += va * vb; na2 += va * va; nb2 += vb * vb;
+                    max_diff = std::max(max_diff, std::fabs(va - vb));
+                    max_ref = std::max(max_ref, std::fabs(vb));
+                }
+                const double cos_sim = (na2 > 0.0 && nb2 > 0.0) ? (dot_ab / std::sqrt(na2 * nb2)) : 1.0;
+                const double rel_l2 = (nb2 > 0.0) ? std::sqrt(std::max(0.0, na2 + nb2 - 2.0 * dot_ab) / nb2) : 0.0;
+                // CPU uses ggml vec_dot_type (Q8_K / Q8_0) while GPU uses Q8_1 / NVFP4 MMA, so rel_l2 is ~1e-3..1.5e-2
+                const bool tier_ok = finite_ok && cos_sim > 0.999 && rel_l2 < 3e-2;
+                std::printf("  CPU-tier (`kernels_cpu`) vs all-VRAM GPU T=%2d (entries=%3d): rel_l2 %.3e  cos %.6f  max|d|/max %.3e %s\n",
+                            T, n, rel_l2, cos_sim, max_diff / std::max(max_ref, 1e-30), tier_ok ? "ok" : "FAIL");
+                if (!tier_ok) ++g_fail;
+                cudaFree(d_rall); cudaFree(d_rnone); cudaFree(d_pall); cudaFree(d_parts_all); cudaFree(d_bo_all);
+            }
             cudaFree(d_p2);
+            // Restore d_plan for the combine/glue/vram checks below in this T iteration
+            K::dec_moe_route(ra, s0);
+            ck(cudaStreamSynchronize(s0), "restore plan");
             if (bench) {   // the combine alone, tiers landed 
                 const double uc = time_us(s0, 200, [&] {
                     K::dec_moe_combine(d_parts, h_peer, h_cpu, d_plan, d_w, d_sh, d_bo, H, KK, T, h_words + 32,

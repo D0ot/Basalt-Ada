@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/kv_stream_parity.cpp - KV streaming (kv_stream.hpp) against a fully resident pool (GPU, no model).
 //
 // Decodes a synthetic sequence twice: into a fully resident pool with the identity page table, and into a streamed
-// layer (host copy + a small VRAM slot pool that must evict constantly). Every few cells a batch of 1-8 queries
+// layer (host copy + a small VRAM slot pool that must evict constantly). Every few cells a batch of 1-16 queries
 // with selections shaped like the indexer's (whole 4-cell blocks, a partial threshold block, the tail block, half of
 // them recent) is attended in both; `kv_stream_resolve` runs before the streamed attention. Checks:
 //   1. the attention outputs are BITWISE equal (the streamed readers see exactly the resident values);
@@ -9,7 +9,7 @@
 //   3. no call overflowed, and the hit/miss counters add up;
 //   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool;
 //   5. that ring saved back (kv_ring_save) over a second host copy gives the first's bytes.
-// INT8, FP16, Q4_0 and native NVFP4 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments).
+// INT8, FP16, Q4_0 and native NVFP4 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments, up to 16 rows).
 //
 //     build/kv_stream_parity [--bench]
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -158,8 +158,10 @@ void free_map(k::KvStreamMap& m) {
 
 bool run(const k::QsaShapes& s, int fmt) {
     const char* name = fmt == k::kKvNvfp4 ? "nvfp4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
-    const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
+    // 16 queries x 516 blocks = 8256 max unique blocks; n_slots = 8900 < 10000 n_blocks guarantees constant eviction without overflow.
+    const int64_t N = 40000, n_blocks = (N + 3) / 4, NQ = 16;
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t n_slots = NQ * ((cap + s.page_size - 1) / s.page_size + 3) + 600;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     std::mt19937 rng(7 + 4 * fmt);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -206,7 +208,7 @@ bool run(const k::QsaShapes& s, int fmt) {
         append(ref, ident, step, kc, vc, s, fmt, nullptr);
         append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
         if (pos % 131 != 130 && pos != N - 1) continue;
-        const int n_q = 1 + (int) (rng() % NQ);
+        const int n_q = (pos == N - 1) ? (int) NQ : (1 + (int) (rng() % NQ));
         std::vector<int32_t> hids((size_t) NQ * cap, 0), hst(NQ * 4, 0);
         for (int t = 0; t < n_q; ++t) {
             const int64_t p = std::max<int64_t>(0, pos - (n_q - 1 - t)), n_kv = p + 1;
@@ -243,8 +245,8 @@ bool run(const k::QsaShapes& s, int fmt) {
         ++batches;
     }
     const k::KvStreamCounters c = k::kv_stream_counters(m);
-    std::printf("  %s: %d batches, %llu block lookups, %llu misses (%.1f%% hit), overflow %d, %d failures\n",
-                name, batches, (unsigned long long) c.lookups, (unsigned long long) c.misses,
+    std::printf("  %s: %d batches (up to NQ=%lld), %llu block lookups, %llu misses (%.1f%% hit), overflow %d, %d failures\n",
+                name, batches, (long long) NQ, (unsigned long long) c.lookups, (unsigned long long) c.misses,
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
     if (c.overflow || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
 
@@ -436,7 +438,8 @@ bool run_segments(const k::QsaShapes& s, bool bench) {
             append(twin[i], tmaps[i].page_table, step, kc, vc, s, fmt, nullptr);
         }
         if (pos % 131 != 130 && pos != N - 1) continue;
-        make_window(pos, 1 + (int) (rng() % NS), 0);
+        if (pos == N - 1) make_window(pos, NS, 4);   // explicitly cover full R=16 (4 segments x 4 rows)
+        else make_window(pos, 1 + (int) (rng() % NS), 0);
         for (int j = 0; j < nseg; ++j) ++windows_in[segs[(size_t) j].slot];
         k::kv_stream_resolve_seg(table(d_str), ids, steps, cap, s, nullptr);
         for (int j = 0; j < nseg; ++j) solo(j);

@@ -42,6 +42,10 @@ foreach(input IN LISTS INPUTS)
   endforeach()
 endforeach()
 
+if(DEFINED MAX_SINGLE_STACK AND maximum_single GREATER MAX_SINGLE_STACK)
+  message(FATAL_ERROR "Largest single-GPU kernel stack is ${maximum_single} bytes, above the ${MAX_SINGLE_STACK}-byte limit")
+endif()
+
 if(DEFINED OUTPUT)
   math(EXPR limit "((${maximum} + 15) / 16) * 16")
   math(EXPR limit_single "((${maximum_single} + 15) / 16) * 16")

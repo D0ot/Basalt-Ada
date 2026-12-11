@@ -6,7 +6,10 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from safetensors.numpy import save_file
+try:
+    from safetensors.numpy import save_file
+except ModuleNotFoundError:
+    save_file = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
@@ -48,6 +51,7 @@ def kld(p, left_p, q, left_q):
     return float((p * np.log(p / q)).sum() + left_p * np.log(left_p / left_q))
 
 
+@unittest.skipIf(save_file is None, "safetensors not installed")
 class ScorerTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

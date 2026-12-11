@@ -365,6 +365,7 @@ class Mode(unittest.TestCase):
         self.assertEqual((p["labels"], p["request_review"], p["merge"]), (["community-needs-review"], True, False))
 
 
+@unittest.skipUnless((ROOT / ".github/workflows/community-review.yml").is_file() and (ROOT / ".github/workflows/review.yml").is_file(), "workflows omitted in fork")
 class Workflows(unittest.TestCase):
     def text(self, name):
         return (ROOT / ".github/workflows" / name).read_text()

@@ -13,7 +13,7 @@ namespace basalt::kernels {
 
 /// Whether these kernels take a model's GDN geometry.
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps);
-/// Active GDN value head count (48 for Flash-Next, 32 for Qwen4-35B; default 48).
+/// Active GDN value head count (48 or 32; default 48).
 void gdn_prompt_set_v_heads(int v_heads);
 int gdn_prompt_v_heads();
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, h_v + h])  (ab: [T, 2 * h_v])
