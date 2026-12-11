@@ -33,6 +33,8 @@ constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 
 /// Allocate the kernel's scratch on the current device (outside a stream capture, once).
 void mid_chain_init();
+/// True when the current device supports the persistent sm_90+ TMA mid_chain kernel.
+bool mid_chain_available();
 /// The current device and these arguments run the kernel (device, row count, projection types, alignment).
 bool mid_chain_supported(const MidChainArgs& a);
 // the pair ring's slot count for a type triple (always even)

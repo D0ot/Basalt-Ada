@@ -636,8 +636,9 @@ int main(int argc, char** argv) {
     for (int l = 0; !synth && l < 64; ++l) {
         const basalt::GgufFile& gguf = *gguf_p;
         const auto* g = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
+        const auto* u = gguf.find("blk." + std::to_string(l) + ".ffn_up_exps.weight");
         const auto* d = gguf.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");
-        if (!g || !d) continue;
+        if (!g || !u || !d || u->type != g->type) continue;
         if (g->shape.size() == 3) {
             H = (int64_t) g->shape[0];
             FF = (int64_t) g->shape[1];

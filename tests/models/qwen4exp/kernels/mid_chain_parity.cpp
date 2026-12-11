@@ -132,7 +132,10 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--hold") == 0) hold_ms = std::atoi(argv[i + 1]);
     K::hc_fused_init();
     K::mid_chain_init();
-    if (!K::hc_fused_supported()) { std::printf("mid_chain_parity: no fused hc read on this device\n"); return 77; }
+    if (!K::hc_fused_supported() || !K::mid_chain_available()) {
+        std::printf("mid_chain_parity: mid_chain not available on this device (sm_90+ TMA required); skipped\n");
+        return 77;
+    }
     std::mt19937 rng(17);
     std::normal_distribution<float> nd(0.f, 1.f);
     Bufs b{};

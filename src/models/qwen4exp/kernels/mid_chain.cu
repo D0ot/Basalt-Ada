@@ -612,6 +612,11 @@ void mid_chain_init() {
     }
 }
 
+bool mid_chain_available() {
+    mid_chain_init();
+    return mid_dev().ok;
+}
+
 int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(type_q, type_z, type_o, 4).ns; }
 
 bool mid_chain_supported(const MidChainArgs& a) {
