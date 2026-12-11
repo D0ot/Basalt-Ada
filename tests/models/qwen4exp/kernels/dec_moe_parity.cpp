@@ -1491,24 +1491,29 @@ int main(int argc, char** argv) {
                 ck(cudaMemcpy(d_plan, &P, sizeof P, cudaMemcpyHostToDevice), "plan back");   // the checks below read it
             }
 
-            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows)
+            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows):
+            // kind 0 (dm_vram_kernel) and kind 1 (dm_vram_tma_kernel) stage one group's SwiGLU/down rows in
+            // shared memory sized to kDmMaxEnt = kVerifyMaxT (8), matching record_moe.cpp's `n <= kVerifyMaxT` guard;
+            // kinds 2 and 3 use global-memory scratch and GRP_NC loops across all T up to MT (16).
             {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
-                ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
-                K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
-                ck(cudaStreamSynchronize(s0), "vram");
-                const auto a3 = down(d_parts2, (size_t) n * H), b3 = down(d_p3, (size_t) n * H);
+                const auto a3 = down(d_parts2, (size_t) n * H);
                 std::vector<int> rows;
                 for (int i = 0; i < n; ++i) if (kind[i] == 0) rows.push_back(i);
-                std::snprintf(what, sizeof what, "fused VRAM T=%d (%d groups)", T, P.counts[0]);
-                report(what, l, ndiff_rows(a3, b3, rows), rows.size() * H);
-                ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
+                if (T <= kPeerMaxT) {
+                    ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
+                    K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
+                    ck(cudaStreamSynchronize(s0), "vram");
+                    const auto b3 = down(d_p3, (size_t) n * H);
+                    std::snprintf(what, sizeof what, "fused VRAM T=%d (%d groups)", T, P.counts[0]);
+                    report(what, l, ndiff_rows(a3, b3, rows), rows.size() * H);
+                }
                 int cc_major = 0;
                 ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc_major");
                 const bool has_tma = cc_major >= 9;
                 for (int kind : {1, 2, 3}) {
-                    // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes: wider rows have no such kernel
-                    if (kind == 1 && (!has_tma || L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
+                    // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes and up to kDmMaxEnt (8) group entries
+                    if (kind == 1 && (T > kPeerMaxT || !has_tma || L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
                     ck(cudaStreamSynchronize(s0), "vram kind");

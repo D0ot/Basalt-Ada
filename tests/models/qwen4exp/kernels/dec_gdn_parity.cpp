@@ -182,7 +182,8 @@ struct GdnSuite {
     }
 
     struct Bufs {
-        float *qkv, *z, *h, *gate, *beta, *y, *o_raw, *bo;
+        float *qkv, *z, *h, *gate, *beta, *y, *o_raw, *bo, *st_tmp;
+        int32_t* d_eight;
         void* xq;
         void* yq;
     };
@@ -196,13 +197,17 @@ struct GdnSuite {
         CK(cudaMalloc(&b.y, sizeof(float) * kMaxWinT * ZV));
         CK(cudaMalloc(&b.o_raw, sizeof(float) * kMaxWinT * ZV));
         CK(cudaMalloc(&b.bo, sizeof(float) * kMaxWinT * N));
+        CK(cudaMalloc(&b.st_tmp, sizeof(float) * S * HV * S));
+        CK(cudaMalloc(&b.d_eight, sizeof(int32_t)));
+        const int32_t eight = kVerifyMaxT;
+        CK(cudaMemcpy(b.d_eight, &eight, sizeof(int32_t), cudaMemcpyHostToDevice));
         CK(cudaMalloc(&b.xq, native_q8_1_bytes(std::max(N, ZV), kMaxWinT)));
         CK(cudaMalloc(&b.yq, native_q8_1_bytes(ZV, kMaxWinT)));
         return b;
     }
     static void free_bufs(Bufs& b) {
         for (void* p : {(void*) b.qkv, (void*) b.z, (void*) b.h, (void*) b.gate, (void*) b.beta, (void*) b.y,
-                        (void*) b.o_raw, (void*) b.bo, b.xq, b.yq})
+                        (void*) b.o_raw, (void*) b.bo, (void*) b.st_tmp, (void*) b.d_eight, b.xq, b.yq})
             CK(cudaFree(p));
     }
     static void clear(Bufs& b, cudaStream_t s) {
@@ -217,6 +222,34 @@ struct GdnSuite {
         CK(cudaMemsetAsync(b.yq, 0xff, native_q8_1_bytes(ZV, kMaxWinT), s));
     }
 
+    // Single-window verify reference kernels (gdn_conv_l2_multi, gdn_ab_multi, gdn_step_norm_multi) accept up to
+    // kVerifyMaxT (8) rows per launch; for T in 9..16 (kBatchVerifyMaxT), chain two <=8 slices via st_tmp so L.state
+    // stays untouched and CUDA Graph capture remains allocation-free.
+    static void run_ref_conv_ab(const float* conv, const float* qkv, const float* conv_w, const float* x,
+                                const uint16_t* wa, const uint16_t* wb, const float* dt, const float* ssm_a,
+                                float* h, float* gate, float* beta, int T, cudaStream_t s) {
+        for (int t0 = 0; t0 < T; t0 += kVerifyMaxT) {
+            const int nt = std::min(kVerifyMaxT, T - t0);
+            gdn_conv_l2_multi(conv, qkv, conv_w, h, C, 2 * HK, EPS, nt, s, t0);
+            gdn_ab_multi(x + (size_t) t0 * N, wa, wb, dt, ssm_a,
+                         gate + (size_t) t0 * HV, beta + (size_t) t0 * HV, N, HV, nt, s);
+        }
+    }
+    static void run_ref_step_norm(float* state, float* st_tmp, const int32_t* d_eight, const float* h,
+                                  const float* gate, const float* beta, const float* z, const float* gamma,
+                                  float* y, int T, cudaStream_t s) {
+        if (T <= kVerifyMaxT) {
+            gdn_step_norm_multi(state, h, C, gate, beta, z, gamma, EPS, y, HK, HV, T, nullptr, s, 0);
+            return;
+        }
+        CK(cudaMemcpyAsync(st_tmp, state, (size_t) S * HV * S * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        gdn_step_norm_multi(st_tmp, h, C, gate, beta, z, gamma, EPS, y, HK, HV, kVerifyMaxT, d_eight, s, 0);
+        gdn_step_norm_multi(st_tmp, h + (size_t) kVerifyMaxT * C, C,
+                            gate + (size_t) kVerifyMaxT * HV, beta + (size_t) kVerifyMaxT * HV,
+                            z + (size_t) kVerifyMaxT * ZV, gamma, EPS,
+                            y + (size_t) kVerifyMaxT * ZV, HK, HV, T - kVerifyMaxT, nullptr, s, 0);
+    }
+
     static void run_ref(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, int stages = 7) {
         const float* conv = L.state + (size_t) S * HV * S;
         if (stages & 1) {
@@ -224,11 +257,12 @@ struct GdnSuite {
             native_mmvq(L.tq, L.wqkv, b.xq, b.qkv, N, C, T, s);
         }
         if (stages & 2) {
-            gdn_conv_l2_multi(conv, b.qkv, L.conv_w, b.h, C, 2 * HK, EPS, T, s, 0);
-            gdn_ab_multi(x, L.wa, L.wb, L.dt, L.ssm_a, b.gate, b.beta, N, HV, T, s);
+            run_ref_conv_ab(conv, b.qkv, L.conv_w, x, L.wa, L.wb, L.dt, L.ssm_a, b.h, b.gate, b.beta, T, s);
         }
         if (stages & 1) native_mmvq(L.tz, L.wz, b.xq, b.z, N, ZV, T, s);
-        if (stages & 2) gdn_step_norm_multi(L.state, b.h, C, b.gate, b.beta, b.z, L.gamma, EPS, b.y, HK, HV, T, nullptr, s, 0);
+        if (stages & 2) {
+            run_ref_step_norm(L.state, b.st_tmp, b.d_eight, b.h, b.gate, b.beta, b.z, L.gamma, b.y, T, s);
+        }
         if (stages & 4) {
             native_quantize_q8_1(b.y, b.yq, ZV, T, s);
             native_mmvq(L.to, L.wo, b.yq, b.bo, ZV, N, T, s);
@@ -451,13 +485,14 @@ struct GdnSuite {
         constexpr int NL = 2;
         const int layer = 1;
 
-        // Build explicit multi-slot segment plans covering dual-slot 8+8=16, uneven 7+9=16, 16x1, and randomized windows
+        // Build explicit multi-slot segment plans covering dual-slot 8+8=16, uneven 7+9=16, 16x1, 4x8=32 (2*kDecMaxT), and randomized windows
         std::vector<std::vector<int>> plans = {
             {8, 8},
             {7, 9},
             {16},
             {4, 4, 4, 4},
             {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            {8, 8, 8, 8},
         };
         const int counts[4] = {1, 2, 5, 8};
         for (int trial = 0; trial < 3; ++trial)
@@ -478,7 +513,7 @@ struct GdnSuite {
             for (int k = 0; k < nseg; ++k) {
                 // gdn_commit_layers_seg commits up to kVerifyMaxT (8) rows per segment
                 const int max_keep = std::min(T[k], kVerifyMaxT);
-                keep[k] = (pi < 5) ? max_keep : (int) (rng() % (max_keep + 1));
+                keep[k] = (pi < 6) ? max_keep : (int) (rng() % (max_keep + 1));
                 row0[k] = R;
                 R += T[k];
                 tmax = std::max(tmax, T[k]);
@@ -508,14 +543,19 @@ struct GdnSuite {
             CK(cudaMalloc(&yq_f, yq_bytes + 64)); CK(cudaMemset(yq_f, 0xff, yq_bytes));
             CK(cudaMalloc(&yq_ss1, yq_bytes + 64)); CK(cudaMemset(yq_ss1, 0xff, yq_bytes));
             CK(cudaMalloc(&yq_ss2, yq_bytes + 64)); CK(cudaMemset(yq_ss2, 0xff, yq_bytes));
+            float* st_tmp = fbuf((size_t) S * HV * S);
+            int32_t* d_eight = nullptr;
+            CK(cudaMalloc(&d_eight, sizeof(int32_t)));
+            const int32_t eight_val = kVerifyMaxT;
+            CK(cudaMemcpy(d_eight, &eight_val, sizeof(int32_t), cudaMemcpyHostToDevice));
             CK(cudaDeviceSynchronize());
             for (int k = 0; k < nseg; ++k) {
                 const size_t r0 = row0[k];
                 float* st = sbase[k] + layer * SF;
-                gdn_conv_l2_multi(st + (size_t) S * HV * S, d_qkv + r0 * C, L.conv_w, h_r + r0 * C, C, 2 * HK, EPS, T[k], s, 0);
-                gdn_ab_multi(d_x + r0 * N, L.wa, L.wb, L.dt, L.ssm_a, g_r + r0 * HV, b_r + r0 * HV, N, HV, T[k], s);
-                gdn_step_norm_multi(st, h_r + r0 * C, C, g_r + r0 * HV, b_r + r0 * HV, d_z + r0 * ZV, L.gamma, EPS,
-                                    y_r + r0 * ZV, HK, HV, T[k], nullptr, s, 0);
+                run_ref_conv_ab(st + (size_t) S * HV * S, d_qkv + r0 * C, L.conv_w, d_x + r0 * N,
+                                L.wa, L.wb, L.dt, L.ssm_a, h_r + r0 * C, g_r + r0 * HV, b_r + r0 * HV, T[k], s);
+                run_ref_step_norm(st, st_tmp, d_eight, h_r + r0 * C, g_r + r0 * HV, b_r + r0 * HV,
+                                  d_z + r0 * ZV, L.gamma, y_r + r0 * ZV, T[k], s);
                 DecRecArgs a;
                 a.state = st; a.qkv = d_qkv + r0 * C; a.conv_w = L.conv_w; a.x = d_x + r0 * N; a.w_alpha = L.wa;
                 a.w_beta = L.wb; a.dt = L.dt; a.ssm_a = L.ssm_a; a.z = d_z + r0 * ZV; a.gamma = L.gamma;
@@ -539,9 +579,11 @@ struct GdnSuite {
             float *h_ss2 = fbuf((size_t) R * C), *g_ss2 = fbuf((size_t) R * HV), *b_ss2 = fbuf((size_t) R * HV),
                   *y_ss2 = fbuf((size_t) R * ZV), *o_ss2 = fbuf((size_t) R * ZV);
             CK(cudaDeviceSynchronize());
+            // dec_gdn_gates and dec_gdn_rec_seg_split accept up to 2 * kDecMaxT (32) total rows across segments
+            const bool test_seg_split = (R <= 2 * kDecMaxT);
             gdn_conv_l2_seg(d_rows, layer * SF + (size_t) S * HV * S, d_qkv, L.conv_w, h_s, C, 2 * HK, EPS, R, s);
             gdn_step_norm_seg(d_rows, layer * SF, h_r, C, g_r, b_r, d_z, L.gamma, EPS, y_s, HK, HV, R, s);
-            {
+            if (test_seg_split) {
                 DecRecArgs a1{};
                 a1.qkv = d_qkv; a1.conv_w = L.conv_w; a1.x = d_x; a1.w_alpha = L.wa; a1.w_beta = L.wb;
                 a1.dt = L.dt; a1.ssm_a = L.ssm_a; a1.z = d_z; a1.gamma = L.gamma;
@@ -571,17 +613,19 @@ struct GdnSuite {
             d += cmp_f("per-seg split gate", g_r, g_f1, (size_t) R * HV, ma);
             d += cmp_f("per-seg split beta", b_r, b_f1, (size_t) R * HV, ma);
             d += cmp_f("per-seg split y", y_r, y_f1, (size_t) R * ZV, ma);
-            // Verify Ada sm_89 dec_gdn_gates + dec_gdn_rec_seg_split (run_norm=true and run_norm=false + dec_gdn_rec_norm)
-            d += cmp_f("dec_gdn_gates alpha", g_f1, d_gates, (size_t) R * HV, ma);
-            d += cmp_f("dec_gdn_gates beta", b_f1, d_gates + (size_t) R * HV, (size_t) R * HV, ma);
-            d += cmp_f("seg_split(norm=1) h", h_f1, h_ss1, (size_t) R * C, ma);
-            d += cmp_f("seg_split(norm=1) gate", g_f1, g_ss1, (size_t) R * HV, ma);
-            d += cmp_f("seg_split(norm=1) beta", b_f1, b_ss1, (size_t) R * HV, ma);
-            d += cmp_f("seg_split(norm=1) y", y_f1, y_ss1, (size_t) R * ZV, ma);
-            d += cmp_b("seg_split(norm=1) yq", yq_r, yq_ss1, yq_bytes);
-            d += cmp_f("seg_split(norm=0)+norm h", h_f1, h_ss2, (size_t) R * C, ma);
-            d += cmp_f("seg_split(norm=0)+norm y", y_f1, y_ss2, (size_t) R * ZV, ma);
-            d += cmp_b("seg_split(norm=0)+norm yq", yq_r, yq_ss2, yq_bytes);
+            if (test_seg_split) {
+                // Verify Ada sm_89 dec_gdn_gates + dec_gdn_rec_seg_split (run_norm=true and run_norm=false + dec_gdn_rec_norm)
+                d += cmp_f("dec_gdn_gates alpha", g_f1, d_gates, (size_t) R * HV, ma);
+                d += cmp_f("dec_gdn_gates beta", b_f1, d_gates + (size_t) R * HV, (size_t) R * HV, ma);
+                d += cmp_f("seg_split(norm=1) h", h_f1, h_ss1, (size_t) R * C, ma);
+                d += cmp_f("seg_split(norm=1) gate", g_f1, g_ss1, (size_t) R * HV, ma);
+                d += cmp_f("seg_split(norm=1) beta", b_f1, b_ss1, (size_t) R * HV, ma);
+                d += cmp_f("seg_split(norm=1) y", y_f1, y_ss1, (size_t) R * ZV, ma);
+                d += cmp_b("seg_split(norm=1) yq", yq_r, yq_ss1, yq_bytes);
+                d += cmp_f("seg_split(norm=0)+norm h", h_f1, h_ss2, (size_t) R * C, ma);
+                d += cmp_f("seg_split(norm=0)+norm y", y_f1, y_ss2, (size_t) R * ZV, ma);
+                d += cmp_b("seg_split(norm=0)+norm yq", yq_r, yq_ss2, yq_bytes);
+            }
             if (has_clusters) {
                 d += cmp_f("rec seg h", h_f1, h_f, (size_t) R * C, ma);
                 d += cmp_f("rec seg gate", g_f1, g_f, (size_t) R * HV, ma);
@@ -590,14 +634,18 @@ struct GdnSuite {
                 d += cmp_b("rec seg yq", yq_r, yq_f, yq_bytes);
             }
             double ec = 0, ey = 0;
+            const float* g_chk = test_seg_split ? g_ss1 : g_f1;
+            const float* b_chk = test_seg_split ? b_ss1 : b_f1;
+            const float* h_chk = test_seg_split ? h_ss1 : h_f1;
+            const float* y_chk = test_seg_split ? y_ss1 : y_f1;
             for (int k = 0; k < nseg; ++k) {
                 const size_t r0 = row0[k];
                 const std::vector<float> sl(st0[k].begin() + layer * SF, st0[k].begin() + (layer + 1) * SF);
                 const CpuSeg c = cpu_seg(sl, std::vector<float>(qkv.begin() + r0 * C, qkv.begin() + (r0 + T[k]) * C),
                                          std::vector<float>(z.begin() + r0 * ZV, z.begin() + (r0 + T[k]) * ZV), cw, gam,
-                                         down(g_ss1 + r0 * HV, (size_t) T[k] * HV), down(b_ss1 + r0 * HV, (size_t) T[k] * HV),
+                                         down(g_chk + r0 * HV, (size_t) T[k] * HV), down(b_chk + r0 * HV, (size_t) T[k] * HV),
                                          T[k]);
-                const std::vector<float> hs = down(h_ss1 + r0 * C, (size_t) T[k] * C), ys = down(y_ss1 + r0 * ZV, (size_t) T[k] * ZV);
+                const std::vector<float> hs = down(h_chk + r0 * C, (size_t) T[k] * C), ys = down(y_chk + r0 * ZV, (size_t) T[k] * ZV);
                 ec = std::max(ec, max_err(hs.data(), c.h.data(), c.h.size()));
                 ey = std::max(ey, max_err(ys.data(), c.y.data(), c.y.size()));
             }
@@ -654,7 +702,7 @@ struct GdnSuite {
                             yq_r, yq_f, yq_ss1, yq_ss2, (void*) h_s, (void*) y_s, (void*) h_f, (void*) g_f, (void*) b_f,
                             (void*) y_f, (void*) d_gates, (void*) h_ss1, (void*) g_ss1, (void*) b_ss1, (void*) y_ss1,
                             (void*) o_ss1, (void*) h_ss2, (void*) g_ss2, (void*) b_ss2, (void*) y_ss2, (void*) o_ss2,
-                            (void*) d_hL, (void*) d_qL, (void*) d_gL, (void*) d_bL})
+                            (void*) d_hL, (void*) d_qL, (void*) d_gL, (void*) d_bL, (void*) st_tmp, (void*) d_eight})
                 CK(cudaFree(p));
         }
         free_layer(L);
