@@ -55,12 +55,20 @@ double get_float(const char* name, double default_val, double min_val = -INFINIT
 std::string get_choice(const char* name, std::initializer_list<std::string_view> allowed,
                        std::string_view default_val);
 
+/// True when `name` carries a secret credential token (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, etc.,
+/// excluding `BASALT_ALLOW_*` booleans and `*_FILE` / `*_PATH` / `*_DIR` path knobs).
+bool is_sensitive_name(std::string_view name) noexcept;
+
+/// Masks `val` as `"***REDACTED***"` whenever `is_sensitive_name(name)` holds.
+std::string redact_for_log(std::string_view name, std::string_view val);
+
 enum class KnobKind {
     Bool,
     TriBool,
     Int,
     Float,
     Mode,
+    Path,
 };
 
 struct KnobSpec {
@@ -73,12 +81,13 @@ struct KnobSpec {
 /// Catalog of supported engine runtime `BASALT_*` environment knobs.
 const std::vector<KnobSpec>& known_knobs();
 
-/// Returns `(name, raw_value)` for every non-empty `BASALT_*` runtime knob currently active in the environment,
-/// sorted by variable name. Test-only fixture variables (`BASALT_*_PACK`, `BASALT_GRAMMAR_*`) are excluded.
+/// Returns `(name, display_value)` for every non-empty `BASALT_*` engine runtime knob currently active in the
+/// environment, sorted by variable name. Non-engine Serve/script/test variables are excluded, and any unrecognized
+/// sensitive variable value is redacted as `"***REDACTED***"`.
 std::vector<std::pair<std::string, std::string>> active_overrides();
 
 /// Emits a single `basalt::log::info(tag, ...)` line summarizing active `BASALT_*` overrides (no-op when none are set)
-/// and warns on unrecognized `BASALT_*` environment names or malformed values.
+/// and warns on unrecognized `BASALT_*` environment names or malformed values (always redacting sensitive values).
 void log_active_overrides(const char* tag = "basalt env");
 
 }  // namespace basalt::platform::env

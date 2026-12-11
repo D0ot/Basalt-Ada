@@ -4,6 +4,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -16,17 +17,8 @@
 namespace basalt::models::bailingmoe3 {
 namespace {
 
-const char* env_str(const char* name) {
-    const char* v = std::getenv(name);
-    return (v && *v) ? v : nullptr;
-}
-
 double env_num(const char* name, double def) {
-    const char* v = env_str(name);
-    if (!v) return def;
-    char* end = nullptr;
-    const double x = std::strtod(v, &end);
-    return (end && end != v) ? x : def;
+    return basalt::platform::env::get_float(name, def);
 }
 
 int max_chunks_of(int64_t max_context, int C) {
@@ -48,9 +40,9 @@ constexpr size_t kDecSplitScratchBytes = (kDecMlCount + kDecOpCount + kDecCounte
 
 bool ZhaMlaConfig::load_from_env(const Geometry& g, std::string& err) {
     *this = ZhaMlaConfig{};
-    const char* p = env_str("BASALT_BM3_ZHA");
+    const auto p = basalt::platform::env::get_raw("BASALT_BM3_ZHA");
     if (!p) return true;
-    path = p;
+    path = *p;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
         err = "bailingmoe3 ZHA: cannot open " + path;
@@ -86,11 +78,11 @@ bool ZhaMlaConfig::load_from_env(const Geometry& g, std::string& err) {
     }
     std::fclose(f);
 
-    params.recent = (int) env_num("BASALT_BM3_ZHA_RECENT", 1024);
+    params.recent = (int) basalt::platform::env::get_int("BASALT_BM3_ZHA_RECENT", 1024);
     params.budget = (float) env_num("BASALT_BM3_ZHA_BUDGET", 0.16);
-    params.max_sel = (int) env_num("BASALT_BM3_ZHA_MAX", 256);
+    params.max_sel = (int) basalt::platform::env::get_int("BASALT_BM3_ZHA_MAX", 256);
     params.stick = (float) env_num("BASALT_BM3_ZHA_STICK", 1.0);
-    pool_chunks = (int) env_num("BASALT_BM3_ZHA_POOL", 384);
+    pool_chunks = (int) basalt::platform::env::get_int("BASALT_BM3_ZHA_POOL", 384);
     if (!(params.budget > 0.f && params.budget <= 1.f && params.max_sel >= 1 &&
           pool_chunks >= 1 + params.max_sel && pool_chunks <= 1024 && params.recent >= 64)) {
         err = "bailingmoe3 ZHA: invalid BASALT_BM3_ZHA_* parameters (pool must be in [1+max_sel, 1024])";

@@ -21,6 +21,8 @@ namespace basalt::platform::env {
 
 namespace {
 
+constexpr std::string_view kRedactedValue = "***REDACTED***";
+
 std::string_view trim_ascii(std::string_view s) noexcept {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
         s.remove_prefix(1);
@@ -38,10 +40,47 @@ bool iequals(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
-bool is_test_fixture_var(std::string_view name) noexcept {
+/// Variables owned by outer Python HTTP server, container/launch scripts, CMake, or test harnesses.
+/// The C++ engine ignores these during startup override auditing so cross-layer variables never emit
+/// false-positive unrecognized-knob warnings or dump server credentials into engine logs.
+bool is_non_engine_var(std::string_view name) noexcept {
     if (name.size() > 5 && name.substr(name.size() - 5) == "_PACK") return true;
-    if (name.rfind("BASALT_GRAMMAR_", 0) == 0) return true;
-    if (name == "BASALT_VERSION") return true;
+    for (std::string_view prefix : {
+             std::string_view("BASALT_GRAMMAR_"),
+             std::string_view("BASALT_BENCH_"),
+             std::string_view("BASALT_BATCH_IDENTITY_"),
+             std::string_view("BASALT_STDIN_STOP_"),
+             std::string_view("BASALT_TOKENIZER_"),
+             std::string_view("BASALT_TEST_"),
+             std::string_view("BASALT_REVIEW_APP_"),
+             std::string_view("BASALT_MODEL_"),
+         }) {
+        if (name.rfind(prefix, 0) == 0) return true;
+    }
+    for (std::string_view exact : {
+             std::string_view("BASALT_VERSION"),
+             std::string_view("BASALT_API_KEY"),
+             std::string_view("BASALT_API_KEY_FILE"),
+             std::string_view("BASALT_ALLOW_UNAUTHENTICATED"),
+             std::string_view("BASALT_ALLOW_LOCAL_FILES"),
+             std::string_view("BASALT_ALLOW_EMPTY_AUTHORIZED_KEYS"),
+             std::string_view("BASALT_MAX_HTTP_THREADS"),
+             std::string_view("BASALT_PRECISION_MODE"),
+             std::string_view("BASALT_MODEL"),
+             std::string_view("BASALT_MODELS"),
+             std::string_view("BASALT_PLE_MODEL"),
+             std::string_view("BASALT_DIR"),
+             std::string_view("BASALT_BUILD"),
+             std::string_view("BASALT_BIN"),
+             std::string_view("BASALT_PYTHON"),
+             std::string_view("BASALT_VENV"),
+             std::string_view("BASALT_TESTING"),
+             std::string_view("BASALT_RUNTIME_OUTPUT_DIR"),
+             std::string_view("BASALT_SOURCE_DIR"),
+             std::string_view("BASALT_CMAKE_ROOT"),
+         }) {
+        if (name == exact) return true;
+    }
     return false;
 }
 
@@ -57,6 +96,8 @@ bool knob_value_valid(const KnobSpec& spec, std::string_view raw) noexcept {
             return parse_int_opt(v).has_value();
         case KnobKind::Float:
             return parse_float_opt(v).has_value();
+        case KnobKind::Path:
+            return true;
         case KnobKind::Mode:
             if (std::strcmp(spec.name, "BASALT_SUB8_GY") == 0) {
                 return iequals(v, "auto") || parse_int_opt(v).has_value();
@@ -86,8 +127,13 @@ bool knob_value_valid(const KnobSpec& spec, std::string_view raw) noexcept {
     return true;
 }
 
-std::vector<std::pair<std::string, std::string>> scan_basalt_environ() {
-    std::vector<std::pair<std::string, std::string>> out;
+struct RawEnvEntry {
+    std::string name;
+    std::string raw_val;
+};
+
+std::vector<RawEnvEntry> scan_basalt_environ() {
+    std::vector<RawEnvEntry> out;
 #if defined(_WIN32)
     if (wchar_t* block = GetEnvironmentStringsW()) {
         for (const wchar_t* p = block; *p != L'\0'; p += std::wcslen(p) + 1) {
@@ -107,7 +153,7 @@ std::vector<std::pair<std::string, std::string>> scan_basalt_environ() {
             if (eq == std::string::npos) continue;
             const std::string key = entry.substr(0, eq);
             const std::string_view val = trim_ascii(std::string_view(entry).substr(eq + 1));
-            if (!val.empty() && !is_test_fixture_var(key)) out.emplace_back(key, std::string(val));
+            if (!val.empty() && !is_non_engine_var(key)) out.push_back(RawEnvEntry{key, std::string(val)});
         }
         FreeEnvironmentStringsW(block);
     }
@@ -120,15 +166,50 @@ std::vector<std::pair<std::string, std::string>> scan_basalt_environ() {
             if (eq == std::string_view::npos) continue;
             const std::string_view key = entry.substr(0, eq);
             const std::string_view val = trim_ascii(entry.substr(eq + 1));
-            if (!val.empty() && !is_test_fixture_var(key)) out.emplace_back(std::string(key), std::string(val));
+            if (!val.empty() && !is_non_engine_var(key)) {
+                out.push_back(RawEnvEntry{std::string(key), std::string(val)});
+            }
         }
     }
 #endif
-    std::sort(out.begin(), out.end());
+    std::sort(out.begin(), out.end(), [](const RawEnvEntry& a, const RawEnvEntry& b) { return a.name < b.name; });
     return out;
 }
 
 }  // namespace
+
+bool is_sensitive_name(std::string_view name) noexcept {
+    name = trim_ascii(name);
+    if (name.empty()) return false;
+    if (name.size() >= 13 && iequals(name.substr(0, 13), "BASALT_ALLOW_")) return false;
+
+    std::string_view last_seg;
+    bool has_secret_token = false;
+    size_t pos = 0;
+    while (pos <= name.size()) {
+        const size_t next = name.find('_', pos);
+        const std::string_view seg = (next == std::string_view::npos) ? name.substr(pos) : name.substr(pos, next - pos);
+        if (!seg.empty()) {
+            last_seg = seg;
+            if (iequals(seg, "KEY") || iequals(seg, "KEYS") || iequals(seg, "TOKEN") || iequals(seg, "TOKENS") ||
+                iequals(seg, "SECRET") || iequals(seg, "SECRETS") || iequals(seg, "PASSWORD") ||
+                iequals(seg, "PASSWD") || iequals(seg, "CREDENTIAL") || iequals(seg, "CREDENTIALS") ||
+                iequals(seg, "PRIVATE") || iequals(seg, "BEARER")) {
+                has_secret_token = true;
+            }
+        }
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
+    }
+    if (!has_secret_token) return false;
+    if (iequals(last_seg, "FILE") || iequals(last_seg, "PATH") || iequals(last_seg, "DIR")) return false;
+    return true;
+}
+
+std::string redact_for_log(std::string_view name, std::string_view val) {
+    if (is_sensitive_name(name)) return std::string(kRedactedValue);
+    return std::string(val);
+}
 
 std::optional<std::string> get_raw(const char* name) {
     if (name == nullptr || *name == '\0') return std::nullopt;
@@ -227,6 +308,12 @@ const std::vector<KnobSpec>& known_knobs() {
         {"BASALT_ADA_READAHEAD", KnobKind::Bool, "0", "enable L2 streaming read-ahead below sm_90"},
         {"BASALT_ASYNC_LOAN_RETURN", KnobKind::Bool, "1", "return borrowed prompt-workspace slots asynchronously"},
         {"BASALT_BF16_MMA", KnobKind::Bool, "0", "use BF16 Tensor Core MMA on multi-column BF16 projections"},
+        {"BASALT_BM3_ZHA", KnobKind::Path, "", "MLA-ZHA reference archive (.zhar) path"},
+        {"BASALT_BM3_ZHA_BUDGET", KnobKind::Float, "0.16", "MLA-ZHA selection budget fraction"},
+        {"BASALT_BM3_ZHA_MAX", KnobKind::Int, "256", "MLA-ZHA max selected chunks"},
+        {"BASALT_BM3_ZHA_POOL", KnobKind::Int, "384", "MLA-ZHA resident chunk pool size"},
+        {"BASALT_BM3_ZHA_RECENT", KnobKind::Int, "1024", "MLA-ZHA recent window tokens"},
+        {"BASALT_BM3_ZHA_STICK", KnobKind::Float, "1.0", "MLA-ZHA stickiness weight"},
         {"BASALT_DF2_DYN_HEAD", KnobKind::Bool, "1", "adaptively score 4 vs 7 listed draft-head columns"},
         {"BASALT_DFLASH2_GRAPH", KnobKind::Bool, "1", "capture block-drafter step as a CUDA graph"},
         {"BASALT_DFLASH2_HEAD", KnobKind::Mode, "listed", "block-drafter LM head mode (listed|whole)"},
@@ -240,13 +327,17 @@ const std::vector<KnobSpec>& known_knobs() {
         {"BASALT_HC8_FFN_Q8", KnobKind::Bool, "1", "fuse inline Q8_1 quantization into Half-1 hc8_up"},
         {"BASALT_HC_FFN", KnobKind::TriBool, "auto", "fuse Half-1 hyper-connection read in verify graph"},
         {"BASALT_HC_FUSED", KnobKind::TriBool, "auto", "enable fused hyper-connection read kernel"},
+        {"BASALT_INK_ZHA", KnobKind::Path, "", "ZHA reference archive (.zhar) path"},
+        {"BASALT_INK_ZHA_BUDGET", KnobKind::Float, "0.16", "ZHA selection budget fraction"},
+        {"BASALT_INK_ZHA_MAX", KnobKind::Int, "512", "ZHA max selected chunks"},
+        {"BASALT_INK_ZHA_POOL", KnobKind::Int, "600", "ZHA resident chunk pool size"},
+        {"BASALT_L2_PERSIST", KnobKind::Bool, "1", "pin hot score/KV scratch windows in GPU persisting L2 cache"},
         {"BASALT_MMAP_PREFETCH", KnobKind::Bool, "1", "prefetch memory-mapped spilled expert ranges"},
         {"BASALT_NVFP4_ROT", KnobKind::TriBool, "0", "apply Walsh-Hadamard rotation to NVFP4 KV cells"},
         {"BASALT_NVFP4_VBIAS", KnobKind::Bool, "1", "apply 16x E4M3 scale bias on NVFP4 V micro-blocks"},
         {"BASALT_QSA_DEC_TC", KnobKind::Bool, "0", "use BF16 Tensor Core MMA in sparse decode attention"},
-        {"BASALT_QSA_IDX_FP8", KnobKind::TriBool, "0", "default --qsa-idx auto to FP8 E4M3 pooled keys"},
-        {"BASALT_L2_PERSIST", KnobKind::Bool, "1", "pin hot score/KV scratch windows in GPU persisting L2 cache"},
         {"BASALT_QSA_FP8_MMA", KnobKind::Bool, "1", "use sm_89+ FP8 E4M3 Tensor Core MMA on --qsa-idx fp8 prompt scoring"},
+        {"BASALT_QSA_IDX_FP8", KnobKind::TriBool, "0", "default --qsa-idx auto to FP8 E4M3 pooled keys"},
         {"BASALT_QSA_PREFILL_FP32", KnobKind::Mode, "auto", "3xTF32 block threshold for FP32 sparse indexer"},
         {"BASALT_SH_DEFER_GATE", KnobKind::Bool, "1", "defer shared-expert gate multiply after down projection"},
         {"BASALT_SH_DTC", KnobKind::TriBool, "auto", "route shared expert through dense_tc vs MMVQ"},
@@ -261,7 +352,13 @@ const std::vector<KnobSpec>& known_knobs() {
 }
 
 std::vector<std::pair<std::string, std::string>> active_overrides() {
-    return scan_basalt_environ();
+    const auto raw = scan_basalt_environ();
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(raw.size());
+    for (const auto& e : raw) {
+        out.emplace_back(e.name, redact_for_log(e.name, e.raw_val));
+    }
+    return out;
 }
 
 void log_active_overrides(const char* tag) {
@@ -270,19 +367,20 @@ void log_active_overrides(const char* tag) {
 
     const auto& specs = known_knobs();
     std::string summary;
-    for (const auto& [name, val] : active) {
+    for (const auto& e : active) {
+        const std::string safe_val = redact_for_log(e.name, e.raw_val);
         const auto it = std::find_if(specs.begin(), specs.end(),
-                                     [&](const KnobSpec& s) { return name == s.name; });
+                                     [&](const KnobSpec& s) { return e.name == s.name; });
         if (it == specs.end()) {
-            basalt::log::warn(tag, "unrecognized runtime environment variable %s=%s", name.c_str(), val.c_str());
-        } else if (!knob_value_valid(*it, val)) {
-            basalt::log::warn(tag, "malformed value %s=%s (falling back to default %s)", name.c_str(), val.c_str(),
-                              it->default_repr);
+            basalt::log::warn(tag, "unrecognized runtime environment variable %s=%s", e.name.c_str(), safe_val.c_str());
+        } else if (!knob_value_valid(*it, e.raw_val)) {
+            basalt::log::warn(tag, "malformed value %s=%s (falling back to default %s)", e.name.c_str(),
+                              safe_val.c_str(), it->default_repr);
         }
         if (!summary.empty()) summary += ' ';
-        summary += name;
+        summary += e.name;
         summary += '=';
-        summary += val;
+        summary += safe_val;
     }
     basalt::log::info(tag, "active overrides: %s", summary.c_str());
 }
