@@ -77,23 +77,30 @@ int64_t device_l2_bytes(int ordinal = -1);
 
 // Pin `[base_ptr, base_ptr + num_bytes)` inside the current GPU's persisting L2 set-aside (`cudaAccessPolicyWindow`)
 // for kernels launched on `stream` (no-op if stream is capturing or hardware lacks persisting L2).
-bool set_stream_l2_persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio = 1.0f);
-void reset_stream_l2_persistence(void* stream);
+bool set_stream_l2_persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio = 1.0f,
+                               uint64_t* out_win_bytes = nullptr);
+void reset_stream_l2_persistence(void* stream, const void* base_ptr = nullptr, uint64_t win_bytes = 0);
+void reset_context_persisting_l2_cache() noexcept;
 
 class ScopedStreamL2Persistence {
 public:
     ScopedStreamL2Persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio = 1.0f)
         : stream_(stream),
-          active_(stream != nullptr && set_stream_l2_persistence(stream, base_ptr, num_bytes, hit_ratio)) {}
+          base_ptr_(base_ptr),
+          active_(stream != nullptr &&
+                  set_stream_l2_persistence(stream, base_ptr, num_bytes, hit_ratio, &win_bytes_)) {}
     ~ScopedStreamL2Persistence() {
-        if (active_) reset_stream_l2_persistence(stream_);
+        if (active_) reset_stream_l2_persistence(stream_, base_ptr_, win_bytes_);
     }
     ScopedStreamL2Persistence(const ScopedStreamL2Persistence&) = delete;
     ScopedStreamL2Persistence& operator=(const ScopedStreamL2Persistence&) = delete;
     bool active() const noexcept { return active_; }
+    uint64_t window_bytes() const noexcept { return win_bytes_; }
 
 private:
     void* stream_ = nullptr;
+    const void* base_ptr_ = nullptr;
+    uint64_t win_bytes_ = 0;
     bool active_ = false;
 };
 

@@ -688,6 +688,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return 0;
         }
         g_kv_host_bytes += bytes;
+        st.host.format = static_cast<basalt::kernels::KvFormat>(qsa_kv_format(st));
         Cursor hc{d};
         if (st.kv_q4 || st.kv_nvfp4) {
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);

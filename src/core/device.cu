@@ -30,6 +30,17 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
     if (i < n_floats) p[i] = __int_as_float(0x7fc00000);
 }
 
+// Stream-ordered 128-byte L2 cache-line read touch executed under `cudaAccessPropertyNormal` to demote prior
+// `cudaAccessPropertyPersisting` lines back to normal LRU priority without mutating memory or stalling `cudaStreamNonBlocking`.
+__global__ void l2_normal_touch_kernel(const uint8_t* __restrict__ base, uint64_t n_lines, uint32_t* __restrict__ sink) {
+    const uint64_t idx = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t stride = (uint64_t) gridDim.x * blockDim.x;
+    uint32_t acc = 0;
+    for (uint64_t line = idx; line < n_lines; line += stride) {
+        acc ^= (uint32_t) *reinterpret_cast<const volatile uint8_t*>(base + (line << 7));
+    }
+    if (sink != nullptr && acc == 0xffffffffu) *sink = acc;
+}
 
 }  // namespace
 
@@ -61,12 +72,31 @@ int device_sm_count(int ordinal) { return kernels::cuda_sm_count(ordinal); }
 
 int64_t device_l2_bytes(int ordinal) { return kernels::cuda_l2_bytes(ordinal); }
 
-bool set_stream_l2_persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio) {
-    return kernels::cuda_set_stream_l2_persistence((cudaStream_t) stream, base_ptr, num_bytes, hit_ratio);
+bool set_stream_l2_persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio,
+                               uint64_t* out_win_bytes) {
+    return kernels::cuda_set_stream_l2_persistence((cudaStream_t) stream, base_ptr, num_bytes, hit_ratio, out_win_bytes);
 }
 
-void reset_stream_l2_persistence(void* stream) {
-    kernels::cuda_reset_stream_l2_persistence((cudaStream_t) stream);
+void reset_stream_l2_persistence(void* stream, const void* base_ptr, uint64_t win_bytes) {
+    const cudaStream_t cs = (cudaStream_t) stream;
+    if (base_ptr != nullptr && win_bytes > 0 && kernels::cuda_set_stream_l2_normal_window(cs, base_ptr, win_bytes)) {
+        const uint64_t n_lines = (win_bytes + 127ull) >> 7;
+        if (n_lines > 0) {
+            constexpr uint32_t kBlock = 256;
+            const uint32_t grid = (uint32_t) std::min<uint64_t>((n_lines + kBlock - 1) / kBlock, 256ull);
+            l2_normal_touch_kernel<<<grid, kBlock, 0, cs>>>(static_cast<const uint8_t*>(base_ptr), n_lines, nullptr);
+            (void) cudaGetLastError();
+        }
+    }
+    kernels::cuda_reset_stream_l2_persistence(cs);
+}
+
+void reset_context_persisting_l2_cache() noexcept {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    if (cudaCtxResetPersistingL2Cache() != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+#endif
 }
 
 int device_count() {

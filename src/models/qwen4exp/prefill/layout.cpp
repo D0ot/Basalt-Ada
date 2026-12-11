@@ -63,21 +63,6 @@ bool fused_ring() {
     return true;
 }
 
-// Streamed sessions (`kv_mode == 1`) resolve Top-K selected blocks directly through each layer's Clock-Sweep VRAM
-// slots (`st.map` + `qsa_attn_pools(st)`), requiring zero full-context per-layer staging VRAM (`0 B` vs 576..1152 MiB @ 1M).
-void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
-                basalt::kernels::KvHostPools& st, bool& ok) {
-    (void) o; (void) ss; (void) s; (void) ok;
-    st = basalt::kernels::KvHostPools{};
-}
-basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table) {
-    basalt::kernels::QsaAttnPools p;
-    p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
-    p.k_q4 = h.k_q4; p.v_q4 = h.v_q4; p.nvfp4 = h.nvfp4;
-    p.format = h.format;
-    p.page_table = table;
-    return p;
-}
 
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
 // into the residual, and only then its MoE, so the three sets of scratch are never live at once: one region the size
@@ -360,7 +345,6 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.loop_anchor = m.loop_m0 = m.loop_mprev = m.loop_mid = m.loop_delta = m.loop_rms = nullptr;
         m.loop_cat16 = m.loop_mid16 = nullptr;
     }
-    take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
 }
@@ -446,8 +430,6 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         f(T * D);
         f(T * 2 * HC);
     }
-    basalt::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
     return o.used + kSizingSlack;
 }
 

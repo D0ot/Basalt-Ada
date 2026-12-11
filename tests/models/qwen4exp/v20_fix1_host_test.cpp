@@ -30,9 +30,21 @@ void test_qsa_prefill_select_plan() {
 
     // Threshold parsing
     check(parse_qsa_prefill_fp32_threshold(nullptr, false) == kAutoFp32Blocks, "default auto threshold is 4096 blocks (256K)");
-    check(parse_qsa_prefill_fp32_threshold("auto", false) == kAutoFp32Blocks, "explicit auto threshold is 4096 blocks");
-    check(parse_qsa_prefill_fp32_threshold("1", false) == 0, "BASALT_QSA_PREFILL_FP32=1 forces 3xTF32 at all depths");
-    check(parse_qsa_prefill_fp32_threshold("0", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=0 keeps BF16 at all depths");
+    check(parse_qsa_prefill_fp32_threshold("auto", false) == kAutoFp32Blocks &&
+          parse_qsa_prefill_fp32_threshold(" AUTO ", false) == kAutoFp32Blocks,
+          "explicit auto/AUTO threshold is 4096 blocks");
+    check(parse_qsa_prefill_fp32_threshold("1", false) == 0 &&
+          parse_qsa_prefill_fp32_threshold("ON", false) == 0 &&
+          parse_qsa_prefill_fp32_threshold("TRUE", false) == 0 &&
+          parse_qsa_prefill_fp32_threshold("FP32", false) == 0 &&
+          parse_qsa_prefill_fp32_threshold("TF32X3", false) == 0,
+          "BASALT_QSA_PREFILL_FP32 case-insensitive truthy/FP32 tokens force 3xTF32");
+    check(parse_qsa_prefill_fp32_threshold("0", false) == INT64_MAX &&
+          parse_qsa_prefill_fp32_threshold("OFF", false) == INT64_MAX &&
+          parse_qsa_prefill_fp32_threshold("FALSE", false) == INT64_MAX &&
+          parse_qsa_prefill_fp32_threshold("NO", false) == INT64_MAX &&
+          parse_qsa_prefill_fp32_threshold("BF16", false) == INT64_MAX,
+          "BASALT_QSA_PREFILL_FP32 case-insensitive falsy/BF16 tokens keep BF16");
     check(parse_qsa_prefill_fp32_threshold("2048", false) == 2048, "custom block threshold parsed");
     check(parse_qsa_prefill_fp32_threshold("0", true) == 0, "--exp qsa_select_3x=1 overrides env");
 
@@ -104,8 +116,13 @@ void test_qsa_prefill_select_plan() {
         check(qsa_l2_window_score_bytes(36ll << 20) == (24ll << 20), "RTX 4070 36 MiB L2 selects 24 MiB window");
         check(qsa_l2_window_score_bytes(72ll << 20) == (48ll << 20), "RTX 4090 72 MiB L2 widens to 48 MiB window");
         check(qsa_l2_window_score_bytes(6ll << 20) == (4ll << 20), "6 MiB L2 shrinks score window to 4 MiB");
-        check(parse_qsa_fp8_mma_enabled(nullptr) && parse_qsa_fp8_mma_enabled("1"), "BASALT_QSA_FP8_MMA enabled by default");
-        check(!parse_qsa_fp8_mma_enabled("0") && !parse_qsa_fp8_mma_enabled("off"), "BASALT_QSA_FP8_MMA=0/off disables FP8 MMA");
+        check(parse_qsa_fp8_mma_enabled(nullptr) && parse_qsa_fp8_mma_enabled("1") &&
+              parse_qsa_fp8_mma_enabled("TRUE") && parse_qsa_fp8_mma_enabled("ON"),
+              "BASALT_QSA_FP8_MMA enabled by default and uppercase truthy tokens");
+        check(!parse_qsa_fp8_mma_enabled("0") && !parse_qsa_fp8_mma_enabled("off") &&
+              !parse_qsa_fp8_mma_enabled("OFF") && !parse_qsa_fp8_mma_enabled("FALSE") &&
+              !parse_qsa_fp8_mma_enabled("NO") && !parse_qsa_fp8_mma_enabled(" Off "),
+              "BASALT_QSA_FP8_MMA case-insensitive 0/off/OFF/FALSE/NO disables FP8 MMA");
 
         const auto p_small_l2 = plan_qsa_prefill_select(2048, max_blocks_1m, 2048, tp_bytes, /*idx_fp8=*/false,
                                                         /*bf16_ready=*/true, kAutoFp32Blocks, /*l2_bytes=*/6ll << 20);

@@ -44,6 +44,18 @@ __host__ __device__ Runs runs_int8(const QsaAttnPools& slots, const KvHostPools&
     return r;
 }
 
+int checked_stream_kv_format(const KvHostPools& host, int fmt, const char* caller) {
+    if (fmt == kKvAuto && host.format != kKvAuto) {
+        fmt = static_cast<int>(host.format);
+    }
+    if (host.present() && host.format != kKvAuto && static_cast<int>(host.format) != fmt) {
+        basalt::log::error("basalt", "kv_stream (%s): KvHostPools::format (%d) != requested fmt (%d)",
+                           caller, static_cast<int>(host.format), fmt);
+        std::exit(1);
+    }
+    return fmt;
+}
+
 __host__ __device__ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
@@ -327,6 +339,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
+    fmt = checked_stream_kv_format(host, fmt, "resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
 }
@@ -352,6 +365,7 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
 
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                      int64_t n_slots, const QsaShapes& s, void* stream) {
+    fmt = checked_stream_kv_format(host, fmt, "ring_restore");
     const Runs r = runs_of(slots, host, fmt, s);
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);
@@ -365,6 +379,7 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 
 void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1, int64_t n_slots,
                   const QsaShapes& s, void* stream) {
+    fmt = checked_stream_kv_format(host, fmt, "ring_save");
     const Runs r = runs_of(slots, host, fmt, s);
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);
@@ -379,6 +394,7 @@ void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, i
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream) {
     if (n_blocks <= 0) return;
+    fmt = checked_stream_kv_format(host, fmt, "stage_from_host");
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,

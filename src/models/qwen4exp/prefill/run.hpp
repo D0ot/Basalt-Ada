@@ -27,6 +27,7 @@ using namespace detail;
 
 /// The two-pass QSA scorer's device counters (--exp qsa_two_pass_check=1), logged and zeroed at a prompt's end.
 void log_two_pass_counts(cudaStream_t cs);
+bool qsa_l2_persist_enabled() noexcept;
 
 struct Prefill::Run {
     struct Chunk;

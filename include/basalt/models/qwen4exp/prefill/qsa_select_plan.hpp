@@ -6,9 +6,12 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace basalt::prefill {
 
@@ -16,8 +19,8 @@ namespace basalt::prefill {
 ///   - `BASALT_QSA_PREFILL_FP32` unset / `"auto"` -> switch `!idx_fp8` from 7-bit BF16 MMA to 3xTF32 (~20-bit) once
 ///     `tp_nbid >= kAutoFp32Blocks` (4,096 blocks, preserving full BF16 throughput across standard contexts while
 ///     protecting long-tail Top-K recall on deep `--qsa-idx fp32` presets and matching decode's FP32 indexer scoring).
-///   - `"1"` / `"on"` / `"fp32"` / `"tf32x3"` -> always use 3xTF32 (`threshold = 0`).
-///   - `"0"` / `"off"` / `"bf16"` -> keep single-pass BF16 MMA at all depths (`threshold = INT64_MAX`).
+///   - `"1"` / `"on"` / `"true"` / `"yes"` / `"fp32"` / `"tf32x3"` (case-insensitive) -> always use 3xTF32 (`threshold = 0`).
+///   - `"0"` / `"off"` / `"false"` / `"no"` / `"bf16"` (case-insensitive) -> keep BF16 MMA at all depths (`threshold = INT64_MAX`).
 ///   - positive integer `<blocks>` -> custom block threshold.
 inline constexpr int64_t kAutoFp32Blocks = 4096;
 
@@ -28,6 +31,29 @@ inline constexpr int64_t kDefaultWindowScoreBytes = 24ll << 20;
 inline constexpr int64_t kMinWindowScoreBytes = 4ll << 20;
 inline constexpr int64_t kMaxWindowScoreBytes = 64ll << 20;
 
+namespace qsa_plan_detail {
+
+inline std::string_view trim_sv(const char* s) noexcept {
+    if (s == nullptr) return {};
+    std::string_view v(s);
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '\r' || v.front() == '\n'))
+        v.remove_prefix(1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r' || v.back() == '\n'))
+        v.remove_suffix(1);
+    return v;
+}
+
+inline bool ieq_sv(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+}  // namespace qsa_plan_detail
+
 inline constexpr int64_t qsa_l2_window_score_bytes(int64_t l2_bytes) noexcept {
     if (l2_bytes <= 0) return kDefaultWindowScoreBytes;
     const int64_t target = (l2_bytes * 2) / 3;
@@ -35,29 +61,46 @@ inline constexpr int64_t qsa_l2_window_score_bytes(int64_t l2_bytes) noexcept {
 }
 
 inline bool parse_qsa_fp8_mma_enabled(const char* env_val) noexcept {
-    if (env_val == nullptr || *env_val == '\0') return true;
-    if (std::strcmp(env_val, "0") == 0 || std::strcmp(env_val, "off") == 0 ||
-        std::strcmp(env_val, "false") == 0 || std::strcmp(env_val, "no") == 0) {
+    const std::string_view v = qsa_plan_detail::trim_sv(env_val);
+    if (v.empty()) return true;
+    if (v == "0" || qsa_plan_detail::ieq_sv(v, "off") || qsa_plan_detail::ieq_sv(v, "false") ||
+        qsa_plan_detail::ieq_sv(v, "no")) {
         return false;
+    }
+    if (v == "1" || qsa_plan_detail::ieq_sv(v, "on") || qsa_plan_detail::ieq_sv(v, "true") ||
+        qsa_plan_detail::ieq_sv(v, "yes")) {
+        return true;
+    }
+    int64_t n = 0;
+    std::string_view num = v;
+    if (!num.empty() && num.front() == '+') num.remove_prefix(1);
+    if (!num.empty()) {
+        const auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), n, 10);
+        if (ec == std::errc{} && ptr == num.data() + num.size()) return n != 0;
     }
     return true;
 }
 
 inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_select_3x = false) noexcept {
     if (exp_select_3x) return 0;
-    if (env_val == nullptr || *env_val == '\0' || std::strcmp(env_val, "auto") == 0) return kAutoFp32Blocks;
-    if (std::strcmp(env_val, "1") == 0 || std::strcmp(env_val, "on") == 0 ||
-        std::strcmp(env_val, "true") == 0 || std::strcmp(env_val, "fp32") == 0 ||
-        std::strcmp(env_val, "tf32x3") == 0) {
+    const std::string_view v = qsa_plan_detail::trim_sv(env_val);
+    if (v.empty() || qsa_plan_detail::ieq_sv(v, "auto")) return kAutoFp32Blocks;
+    if (v == "1" || qsa_plan_detail::ieq_sv(v, "on") || qsa_plan_detail::ieq_sv(v, "true") ||
+        qsa_plan_detail::ieq_sv(v, "yes") || qsa_plan_detail::ieq_sv(v, "fp32") ||
+        qsa_plan_detail::ieq_sv(v, "tf32x3")) {
         return 0;
     }
-    if (std::strcmp(env_val, "0") == 0 || std::strcmp(env_val, "off") == 0 ||
-        std::strcmp(env_val, "false") == 0 || std::strcmp(env_val, "bf16") == 0) {
+    if (v == "0" || qsa_plan_detail::ieq_sv(v, "off") || qsa_plan_detail::ieq_sv(v, "false") ||
+        qsa_plan_detail::ieq_sv(v, "no") || qsa_plan_detail::ieq_sv(v, "bf16")) {
         return INT64_MAX;
     }
-    char* end = nullptr;
-    const long long blocks = std::strtoll(env_val, &end, 10);
-    if (end != env_val && *end == '\0' && blocks > 0) return (int64_t) blocks;
+    int64_t blocks = 0;
+    std::string_view num = v;
+    if (!num.empty() && num.front() == '+') num.remove_prefix(1);
+    if (!num.empty()) {
+        const auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), blocks, 10);
+        if (ec == std::errc{} && ptr == num.data() + num.size() && blocks > 0) return blocks;
+    }
     return kAutoFp32Blocks;
 }
 

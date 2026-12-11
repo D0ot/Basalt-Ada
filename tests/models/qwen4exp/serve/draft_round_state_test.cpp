@@ -1,5 +1,6 @@
 // tests/models/qwen4exp/serve/draft_round_state_test.cpp - host tests for explicit KvFormat resolution,
 // Dflash2WindowState transitions, and SlotDraftRound segment/draft invariants.
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "models/qwen4exp/serve/draft_round_state.hpp"
@@ -54,6 +55,17 @@ int main() {
     seg.k_scale = dummy_u16;
     seg.v_scale = dummy_u16;
     check(seg.kv_fmt() == kKvInt8 && seg.pools().format == kKvInt8, "QsaSegSlot propagates explicit KvFormat to pools()");
+
+    KvHostPools empty_host{};
+    check(!empty_host.present() && empty_host.format == kKvAuto,
+          "unallocated resident KvHostPools keeps all-null + kKvAuto invariant");
+    KvHostPools streamed_host{};
+    streamed_host.k_q4 = dummy_u8;
+    streamed_host.v_q4 = dummy_u8;
+    streamed_host.nvfp4 = true;
+    streamed_host.format = kKvNvfp4;
+    check(streamed_host.present() && streamed_host.format == kKvNvfp4,
+          "allocated streamed KvHostPools carries explicit KvFormat");
 
     // 2. Dflash2WindowState lifecycle & dynamic listed-head cap.
     Dflash2WindowState df;

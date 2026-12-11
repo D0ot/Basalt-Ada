@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 
 #if defined(__CUDACC__) || defined(CUDART_VERSION)
 #include <cuda_runtime.h>
@@ -103,8 +104,9 @@ inline int64_t cuda_access_policy_max_window_bytes(int ordinal = -1) noexcept {
 }
 
 inline bool cuda_set_stream_l2_persistence(cudaStream_t stream, const void* base_ptr, uint64_t num_bytes,
-                                           float hit_ratio = 1.0f) noexcept {
+                                           float hit_ratio = 1.0f, uint64_t* out_win_bytes = nullptr) noexcept {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    if (out_win_bytes != nullptr) *out_win_bytes = 0;
     if (base_ptr == nullptr || num_bytes == 0) return false;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
@@ -120,20 +122,31 @@ inline bool cuda_set_stream_l2_persistence(cudaStream_t stream, const void* base
     static std::atomic<int> pool_state[kMaxCachedCudaOrdinals] = {};
     static std::atomic<size_t> pool_bytes[kMaxCachedCudaOrdinals] = {};
     int st = pool_state[dev].load(std::memory_order_acquire);
-    if (st == 0) {
-        const size_t target = (size_t) std::min<int64_t>(max_persist, (l2 * 2) / 3);
-        size_t cur = 0;
-        if (cudaDeviceGetLimit(&cur, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur >= target) {
-            pool_bytes[dev].store(cur, std::memory_order_relaxed);
-            st = 1;
-        } else if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target) == cudaSuccess) {
-            pool_bytes[dev].store(target, std::memory_order_relaxed);
-            st = 1;
-        } else {
-            (void) cudaGetLastError();
-            st = 2;
+    while (st <= 0) {
+        if (st == 0) {
+            int expected = 0;
+            if (pool_state[dev].compare_exchange_strong(expected, -1, std::memory_order_acq_rel)) {
+                const size_t target = (size_t) std::min<int64_t>(max_persist, (l2 * 2) / 3);
+                size_t cur = 0;
+                if (cudaDeviceGetLimit(&cur, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur >= target) {
+                    pool_bytes[dev].store(cur, std::memory_order_relaxed);
+                    st = 1;
+                } else if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target) == cudaSuccess) {
+                    pool_bytes[dev].store(target, std::memory_order_relaxed);
+                    st = 1;
+                } else {
+                    (void) cudaGetLastError();
+                    st = 2;
+                }
+                pool_state[dev].store(st, std::memory_order_release);
+                break;
+            }
+            st = expected;
         }
-        pool_state[dev].store(st, std::memory_order_release);
+        if (st == -1) {
+            std::this_thread::yield();
+            st = pool_state[dev].load(std::memory_order_acquire);
+        }
     }
     if (st != 1) return false;
 
@@ -153,12 +166,43 @@ inline bool cuda_set_stream_l2_persistence(cudaStream_t stream, const void* base
         (void) cudaGetLastError();
         return false;
     }
+    if (out_win_bytes != nullptr) *out_win_bytes = win_bytes;
     return true;
 #else
     (void) stream;
     (void) base_ptr;
     (void) num_bytes;
     (void) hit_ratio;
+    if (out_win_bytes != nullptr) *out_win_bytes = 0;
+    return false;
+#endif
+}
+
+inline bool cuda_set_stream_l2_normal_window(cudaStream_t stream, const void* base_ptr, uint64_t win_bytes) noexcept {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    if (base_ptr == nullptr || win_bytes == 0) return false;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int64_t max_win = cuda_access_policy_max_window_bytes(-1);
+    const uint64_t clamped = max_win > 0 ? std::min<uint64_t>(win_bytes, (uint64_t) max_win) : win_bytes;
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
+    attr.accessPolicyWindow.num_bytes = (size_t) clamped;
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    (void) stream;
+    (void) base_ptr;
+    (void) win_bytes;
     return false;
 #endif
 }

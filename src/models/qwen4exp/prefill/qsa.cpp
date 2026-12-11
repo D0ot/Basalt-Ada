@@ -25,6 +25,11 @@
 namespace basalt::prefill {
 using namespace detail;
 
+bool qsa_l2_persist_enabled() noexcept {
+    static const bool on = basalt::platform::env::get_bool("BASALT_L2_PERSIST", false);
+    return on;
+}
+
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // ======================= QSA =======================
     const core::QsaState& st = ss.qsa_states[qsa_index];
@@ -98,11 +103,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         const auto raw = basalt::platform::env::get_raw("BASALT_QSA_PREFILL_FP32");
         return parse_qsa_prefill_fp32_threshold(raw ? raw->c_str() : nullptr, exp_3x);
     }();
-    static const bool fp8_mma_on = [&] {
-        const auto raw = basalt::platform::env::get_raw("BASALT_QSA_FP8_MMA");
-        return parse_qsa_fp8_mma_enabled(raw ? raw->c_str() : nullptr);
-    }();
-    static const bool l2_persist_on = basalt::platform::env::get_bool("BASALT_L2_PERSIST", true);
+    static const bool fp8_mma_on = basalt::platform::env::get_bool("BASALT_QSA_FP8_MMA", true);
+    const bool l2_persist_on = qsa_l2_persist_enabled();
     static const bool tp_check = !exp_3x && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
     const uint64_t tp_bytes = m.attn_bytes;
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +

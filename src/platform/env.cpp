@@ -331,7 +331,7 @@ const std::vector<KnobSpec>& known_knobs() {
         {"BASALT_INK_ZHA_BUDGET", KnobKind::Float, "0.16", "ZHA selection budget fraction"},
         {"BASALT_INK_ZHA_MAX", KnobKind::Int, "512", "ZHA max selected chunks"},
         {"BASALT_INK_ZHA_POOL", KnobKind::Int, "600", "ZHA resident chunk pool size"},
-        {"BASALT_L2_PERSIST", KnobKind::Bool, "1", "pin hot score/KV scratch windows in GPU persisting L2 cache"},
+        {"BASALT_L2_PERSIST", KnobKind::Bool, "0", "pin hot score/KV scratch windows in GPU persisting L2 cache"},
         {"BASALT_MMAP_PREFETCH", KnobKind::Bool, "1", "prefetch memory-mapped spilled expert ranges"},
         {"BASALT_NVFP4_ROT", KnobKind::TriBool, "0", "apply Walsh-Hadamard rotation to NVFP4 KV cells"},
         {"BASALT_NVFP4_VBIAS", KnobKind::Bool, "1", "apply 16x E4M3 scale bias on NVFP4 V micro-blocks"},
