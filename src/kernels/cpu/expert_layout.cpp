@@ -30,12 +30,18 @@ bool cpu_avx512_ok() {
         if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
         const unsigned long long xcr0 = platform::xgetbv0();
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
+        if (!cpu_avx2_ok()) return false;                   // FMA + F16C + AVX2
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
-        // F, BW, VL, VNNI, VBMI, and BMI2 (the i-quant rows' sign masks)
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u) &&
-               ((ebx >> 8) & 1u);
+        // F (16), DQ (17), BW (30), VL (31), VNNI (ecx 11), VBMI (ecx 1), and BMI2 (8)
+        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) &&
+               ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u) && ((ebx >> 8) & 1u);
     }();
+    return ok;
+}
+
+bool cpu_avx512_bf16_ok() {
+    static const bool ok = cpu_avx512_ok() && platform::cpu_has_avx512_bf16();
     return ok;
 }
 

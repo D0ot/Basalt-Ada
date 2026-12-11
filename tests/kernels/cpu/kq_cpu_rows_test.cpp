@@ -3,6 +3,7 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
+#include "basalt/kernels/cpu/kq_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 
@@ -408,6 +409,49 @@ int main(int argc, char** argv) {
     }
     failures += test_native_dispatch(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_1, 512, 256, glus[0], 440);
     failures += test_native_dispatch(GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, 512, 256, glus[1], 441);
+
+    if (cpu_avx512_ok()) {
+        for (ggml_type t : types) {
+            if (!kq512_supported((int) t)) {
+                std::printf("FAIL kq512_supported(%s) == false\n", ggml_type_name(t));
+                ++failures;
+            }
+            const int cols_list[2] = {(t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q8_0) ? 96 : 256, 2304};
+            for (int cols : cols_list) {
+                const int rows = 29;
+                const auto* tc = ggml_get_type_traits_cpu(t);
+                const size_t rb = ggml_row_size(t, cols);
+                const auto w = quantize_rows(t, rows, cols, 600 + (uint32_t) t + (uint32_t) cols);
+                constexpr int kMaxNt = 11;
+                const auto acts = quantize_acts(tc->vec_dot_type, kMaxNt, cols, 700 + (uint32_t) t);
+                const void* ap[kMaxNt];
+                for (int i = 0; i < kMaxNt; ++i) ap[i] = acts[(size_t) i].data();
+                std::vector<float> ref((size_t) kMaxNt * rows);
+                for (int i = 0; i < kMaxNt; ++i)
+                    for (int r = 0; r < rows; ++r)
+                        tc->vec_dot(cols, &ref[(size_t) i * rows + r], 0, w.data() + (size_t) r * rb, 0, ap[i], 0, 1);
+                for (int nt : {0, 1, 2, 3, 5, 8, 11}) {
+                    constexpr float kSent = -5432.125f;
+                    std::vector<float> got((size_t) kMaxNt * rows, kSent);
+                    float* op[kMaxNt];
+                    for (int i = 0; i < kMaxNt; ++i) op[i] = got.data() + (size_t) i * rows;
+                    kq512_rows((int) t, w.data(), rb, cols, ap, nt, op, 3, rows - 4);
+                    for (int i = 0; i < kMaxNt; ++i)
+                        for (int r = 0; r < rows; ++r) {
+                            const size_t idx = (size_t) i * rows + r;
+                            const float want = (i < nt && r >= 3 && r < rows - 4) ? ref[idx] : kSent;
+                            if (std::memcmp(&got[idx], &want, 4) != 0) {
+                                std::printf("FAIL kq512_rows %s cols=%d nt=%d\n", ggml_type_name(t), cols, nt);
+                                ++failures;
+                                goto next_kq512;
+                            }
+                        }
+                }
+            next_kq512:;
+            }
+        }
+        std::printf("  kq512_rows: bit-exact vs ggml across all 8 KQ/Q5/Q8 formats (even & odd blocks)\n");
+    }
 
     std::printf("kq_cpu_rows_test: %d failures\n", failures);
     if (failures != 0) return 1;

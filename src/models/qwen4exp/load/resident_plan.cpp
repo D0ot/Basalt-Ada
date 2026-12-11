@@ -252,12 +252,16 @@ int resident_plan(Context& context) {
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",
                          pool.p_cores(), pool.p_threads(), pool.e_cores(), pool.workers(), aff_str);
         }
+        const auto l3_groups = basalt::platform::cpu_l3_groups();
+        const bool l3_split = !o.no_pool && !pool.is_hybrid() && pool.split_by_groups(l3_groups);
+        char l3_note[48] = "";
+        if (l3_split) std::snprintf(l3_note, sizeof l3_note, " across %zu L3 groups", l3_groups.size());
         char quota_note[64] = "";
         if (plan.pool_workers_src == bp::AutoSource::Auto && in.cpu_quota > 0 &&
             plan.pool_workers == (std::max)(1, (int) in.cpu_quota - 1))
             std::snprintf(quota_note, sizeof quota_note, " (quota %.2f CPUs)", in.cpu_quota);
-        basalt::log::info("basalt generate", "%d expert-pool workers%s + the host thread%s", pool.workers(), quota_note,
-                     o.no_pool ? " (UNUSED: --no-pool)" : "");
+        basalt::log::info("basalt generate", "%d expert-pool workers%s%s + the host thread%s", pool.workers(),
+                     l3_note, quota_note, o.no_pool ? " (UNUSED: --no-pool)" : "");
         drive.d.pool = &pool;
     }
     auto& pool = *pool_store;

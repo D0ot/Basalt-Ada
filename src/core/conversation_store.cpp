@@ -15,6 +15,8 @@
 // A conversation stores the state of its root checkpoint (the end of the system prompt) and of its last kTurnStates
 // turn ends; the checkpoints a stride inside a long prompt and older turn ends are not written.
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/hash_avx512.hpp"
 
 #include "basalt/log.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -298,6 +300,8 @@ bool write_container(const std::string& path, Header h, Srcs& srcs, std::vector<
 }  // namespace
 
 uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed) {
+    static const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
+    if (avx512 && n >= 32) return basalt::kernels::cpu::xxh64_avx512(data, n, seed);
     const uint8_t* p = static_cast<const uint8_t*>(data);
     const uint8_t* const end = p + n;
     uint64_t h;

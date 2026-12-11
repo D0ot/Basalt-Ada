@@ -157,6 +157,28 @@ template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     }
 };
 
+template <> struct Fmt<23> {   // IQ4_XS: d (2B), scales_h (2B), scales_l[4] (4B), qs[128] - 136 B, 8 signed 6-bit scales
+    static constexpr int bytes = 136;
+    static constexpr float K = 1.0f;
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+        const __m256i raw = _mm256_loadu_si256((const __m256i*) (b + 8 + 32 * j));
+        const __m256i m4 = _mm256_set1_epi8(0x0f);
+        const __m256i lo = _mm256_and_si256(raw, m4);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);
+        const __m512i lh = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+        const __m512i codes = _mm512_shuffle_i64x2(lh, lh, _MM_SHUFFLE(3, 1, 2, 0));
+        const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+        const __m512i q4 = _mm512_shuffle_epi8(values, codes);
+        g = _mm512_abs_epi8(q4);
+        m = _mm512_movepi8_mask(q4);
+        const uint16_t sh = u16(b + 2);
+        const uint8_t sl = b[4 + j];
+        const int ls0 = (int) ((sl & 0x0f) | (((sh >> (4 * j)) & 3) << 4)) - 32;
+        const int ls1 = (int) ((sl >> 4) | (((sh >> (4 * j + 2)) & 3) << 4)) - 32;
+        sc = scales2(ls0, ls1);
+    }
+};
+
 
 // ---- IQ1_S (19), NT tokens: per token ggml's AVX2 dot with the 64-value steps widened to 512 bits.  The integer sums
 // are exact and folded to ggml's eight int32 lanes, and each token's float accumulation keeps ggml's order, so every
@@ -416,6 +438,7 @@ void exact_gu_rows_nt(int type, const uint8_t* blob, size_t gu_row, size_t up_of
         case 18: exact_gu_rows_k<18>(k, blob, gu_row, up_off, nb, sg, su, scaled, limit, act + t0, ff + t0, r0, r1); break;
         case 21: exact_gu_rows_k<21>(k, blob, gu_row, up_off, nb, sg, su, scaled, limit, act + t0, ff + t0, r0, r1); break;
         case 22: exact_gu_rows_k<22>(k, blob, gu_row, up_off, nb, sg, su, scaled, limit, act + t0, ff + t0, r0, r1); break;
+        case 23: exact_gu_rows_k<23>(k, blob, gu_row, up_off, nb, sg, su, scaled, limit, act + t0, ff + t0, r0, r1); break;
         case 29: exact_gu_rows_k<29>(k, blob, gu_row, up_off, nb, sg, su, scaled, limit, act + t0, ff + t0, r0, r1); break;
         default: break;
         }
@@ -436,6 +459,7 @@ void exact_rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const vo
         case 18: exact_rows_k<18>(k, w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
         case 21: exact_rows_k<21>(k, w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
         case 22: exact_rows_k<22>(k, w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+        case 23: exact_rows_k<23>(k, w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
         case 29: exact_rows_k<29>(k, w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
         default: break;
         }
@@ -583,7 +607,7 @@ void quantize_q8_K_avx512(const float* x, void* dst, int64_t k) {
 }
 
 bool iq512_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22;
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }
 
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
@@ -594,6 +618,7 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         case 18: gu_rows_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 23: gu_rows_nt<23>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
 }
@@ -606,6 +631,7 @@ void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         case 18: dot_rows_nt<18>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 21: dot_rows_nt<21>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 22: dot_rows_nt<22>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 23: dot_rows_nt<23>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
 }
@@ -623,7 +649,7 @@ void iq1s_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const*
 }
 
 bool iq_exact_512_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29;
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29;
 }
 
 void iq_exact_512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
@@ -634,6 +660,135 @@ void iq_exact_512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t u
 void iq_exact_512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                        float* const* out, int r0, int r1) {
     exact_rows_nt(type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+
+namespace {
+
+constexpr int kIq4NlMaxBlocks = 128;   // up to 4096 columns
+alignas(16) constexpr uint8_t kIq4NlBiased[16] = {
+    1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241};
+
+template <int R, int NT>
+void iq4nl512_pass(const uint8_t* row0, size_t row_bytes, int nb, const block_q8_0* const* y, const float* dy,
+                   const __m512i* seed_pair, const __m256i* seed_tail, float* const* out, int r) {
+    const __m512i values512 = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) kIq4NlBiased));
+    const __m256i m4 = _mm256_set1_epi8(0x0f);
+    __m512 acc[R][NT];
+    for (int i = 0; i < R; ++i)
+        for (int t = 0; t < NT; ++t) acc[i][t] = _mm512_setzero_ps();
+
+    const int npairs = nb / 2;
+    for (int p = 0; p < npairs; ++p) {
+        const int ib = 2 * p;
+        __m512i q8p[NT];
+        for (int t = 0; t < NT; ++t) {
+            q8p[t] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[t][ib].qs)),
+                                        _mm256_loadu_si256((const __m256i*) y[t][ib + 1].qs), 1);
+        }
+        for (int i = 0; i < R; ++i) {
+            const uint8_t* b0 = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
+            const uint8_t* b1 = b0 + sizeof(block_iq4_nl);
+            _mm_prefetch((const char*) (b0 + prefetch_ahead), _MM_HINT_T0);
+            const __m256i raw = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) (b0 + 2))),
+                _mm_loadu_si128((const __m128i*) (b1 + 2)), 1);
+            const __m256i lo = _mm256_and_si256(raw, m4);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);
+            const __m512i lh = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            const __m512i codes = _mm512_shuffle_i64x2(lh, lh, _MM_SHUFFLE(3, 1, 2, 0));
+            const __m512i q4 = _mm512_shuffle_epi8(values512, codes);
+            const float dx0 = h2f(u16(b0)), dx1 = h2f(u16(b1));
+            for (int t = 0; t < NT; ++t) {
+                const __m512i dot = _mm512_dpbusd_epi32(seed_pair[t * (kIq4NlMaxBlocks / 2) + p], q4, q8p[t]);
+                const float s0 = dy[t * kIq4NlMaxBlocks + ib] * dx0;
+                const float s1 = dy[t * kIq4NlMaxBlocks + ib + 1] * dx1;
+                const __m512 sc = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(s0)),
+                                                     _mm256_set1_ps(s1), 1);
+                acc[i][t] = _mm512_fmadd_ps(sc, _mm512_cvtepi32_ps(dot), acc[i][t]);
+            }
+        }
+    }
+
+    float res[R][NT];
+    for (int i = 0; i < R; ++i)
+        for (int t = 0; t < NT; ++t) {
+            const __m256 sum256 = _mm256_add_ps(_mm512_castps512_ps256(acc[i][t]),
+                                                _mm512_extractf32x8_ps(acc[i][t], 1));
+            res[i][t] = hsum8(sum256);
+        }
+
+    if (nb & 1) {
+        const int ib = nb - 1;
+        for (int i = 0; i < R; ++i) {
+            const uint8_t* blk = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
+            const float dx = h2f(u16(blk));
+            const uint8_t* qs = blk + 2;
+            (void) seed_tail;
+            for (int t = 0; t < NT; ++t) {
+                int sumi1 = 0, sumi2 = 0;
+                for (int j = 0; j < QK4_NL / 2; ++j) {
+                    sumi1 += y[t][ib].qs[j] * kvalues_iq4nl[qs[j] & 0x0f];
+                    sumi2 += y[t][ib].qs[j + QK4_NL / 2] * kvalues_iq4nl[qs[j] >> 4];
+                }
+                res[i][t] += (dy[t * kIq4NlMaxBlocks + ib] * dx) * (float) (sumi1 + sumi2);
+            }
+        }
+    }
+
+    for (int i = 0; i < R; ++i)
+        for (int t = 0; t < NT; ++t) out[t][r + i] = res[i][t];
+}
+
+template <int R, int NT>
+void iq4nl512_rows_nt(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
+                      int r0, int r1) {
+    const int nb = n / QK4_NL;
+    const int npairs = nb / 2;
+    alignas(64) float dy[NT * kIq4NlMaxBlocks];
+    alignas(64) __m512i seed_pair[NT * (kIq4NlMaxBlocks / 2)];
+    const __m512i zero512 = _mm512_setzero_si512();
+    const __m512i bias512 = _mm512_set1_epi8((char) 0x80);
+    for (int t = 0; t < NT; ++t) {
+        for (int ib = 0; ib < nb; ++ib) dy[t * kIq4NlMaxBlocks + ib] = h2f(u16((const uint8_t*) &y[t][ib].d));
+        for (int p = 0; p < npairs; ++p) {
+            const __m512i q8p = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[t][2 * p].qs)),
+                _mm256_loadu_si256((const __m256i*) y[t][2 * p + 1].qs), 1);
+            seed_pair[t * (kIq4NlMaxBlocks / 2) + p] =
+                _mm512_sub_epi32(zero512, _mm512_dpbusd_epi32(zero512, bias512, q8p));
+        }
+    }
+    int r = r0;
+    for (; r + R <= r1; r += R)
+        iq4nl512_pass<R, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, seed_pair, nullptr, out, r);
+    for (; r < r1; ++r)
+        iq4nl512_pass<1, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, seed_pair, nullptr, out, r);
+}
+
+}  // namespace
+
+bool iq4nl512_fits(int n) noexcept {
+    return n > 0 && n % QK4_NL == 0 && n / QK4_NL <= kIq4NlMaxBlocks;
+}
+
+void iq4nl512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
+                        int r0, int r1) {
+    if (nt <= 0 || r0 >= r1 || !iq4nl512_fits(n)) return;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        const block_q8_0* y[8];
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
+        switch (k) {
+            case 1: iq4nl512_rows_nt<4, 1>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 2: iq4nl512_rows_nt<4, 2>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 3: iq4nl512_rows_nt<2, 3>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 4: iq4nl512_rows_nt<2, 4>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 5: iq4nl512_rows_nt<2, 5>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 6: iq4nl512_rows_nt<2, 6>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 7: iq4nl512_rows_nt<1, 7>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            default: iq4nl512_rows_nt<1, 8>(w, row_bytes, n, y, out + t0, r0, r1); break;
+        }
+    }
 }
 
 }  // namespace basalt::kernels::cpu

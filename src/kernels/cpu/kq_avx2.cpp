@@ -5,6 +5,8 @@
 // loop inside the block loop (and unpacking only one sub-block at a time so weight vectors stay in YMM registers)
 // amortizes weight loads and bit-unpacking across tokens while preserving every integer sum and float FMA order.
 #include "basalt/kernels/cpu/kq_avx2.hpp"
+#include "basalt/kernels/cpu/kq_avx512.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/ggml/ggml.h"
 
@@ -20,7 +22,6 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-constexpr int MAXT = 8;   // the verify window's tokens per group (kVerifyMaxT)
 
 inline float h2f(ggml_half h) {
     uint16_t u;
@@ -507,6 +508,20 @@ bool kq256_supported(int type) noexcept {
 }
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
+    static const bool avx512_bf16 = cpu_avx512_bf16_ok();
+    static const bool avx512 = cpu_avx512_ok();
+    if (avx512_bf16 && rows >= 1024 && nt >= 3) {
+        bf16_rows_dot_multi_avx512_bf16(w, rows, cols, x, nt, out);
+        return;
+    }
+    if (avx512) {
+        bf16_rows_dot_multi_avx512(w, rows, cols, x, nt, out);
+        return;
+    }
+    bf16_rows_dot_multi_avx2(w, rows, cols, x, nt, out);
+}
+
+void bf16_rows_dot_multi_avx2(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
     if (rows <= 0 || nt <= 0) return;
     // each row is read once per chunk of up to MAXT tokens: the router streams once per prediction
     for (int t0 = 0; t0 < nt; t0 += MAXT) {

@@ -109,17 +109,25 @@ endfunction()
 # alone because -mavx2 and -mavx512* do not enable BMI2 either, so that branch is out on both platforms.
 if(MSVC)
   set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")
+  set(_isa_avx512bf16_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512BF16__=1")
   set(_isa_avx2_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1")
-  set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1")
+  set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1;-D__AVXVNNIINT8__=1")
   set(_isa_avx1_flags "/arch:AVX")
 else()
   set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+  set(_isa_avx512bf16_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512bf16;-mf16c;-mfma")
   set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
   set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
   # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
   # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
-  set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-mavxvnniint8" BASALT_HAS_FLAG_AVXVNNIINT8)
+  if(BASALT_HAS_FLAG_AVXVNNIINT8)
+    set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
+  else()
+    set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mno-avx512f")
+  endif()
   set(_isa_avx1_flags "-mavx")
 endif()
 
@@ -2024,7 +2032,9 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                           src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
-                                         src/kernels/cpu/kq_avx2.cpp
+                                         src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
+                                         src/kernels/cpu/kq_avx512_bf16.cpp src/kernels/cpu/dequant_avx512.cpp
+                                         src/kernels/cpu/hash_avx512.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
@@ -2049,13 +2059,17 @@ set_source_files_properties(src/kernels/cpu/nvfp4_avx2_dpbusd.cpp PROPERTIES COM
 set_source_files_properties(src/kernels/cpu/mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
+set_source_files_properties(src/kernels/cpu/kq_avx512_bf16.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512bf16_flags}")
+set_source_files_properties(src/kernels/cpu/dequant_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
+set_source_files_properties(src/kernels/cpu/hash_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
 # the router lookahead's AVX1 dot (called behind cpu_avx1_ok)
 set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx1_flags}")
 target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
-  cmake_language(DEFER CALL basalt_arm64_disable avx_bench iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
+  cmake_language(DEFER CALL basalt_arm64_disable avx_bench iq_avx2_test iq1_avx2_test iq_avx512_test avx512_aux_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
 endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
@@ -2398,6 +2412,10 @@ if(BUILD_TESTING)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_avx512_test COMMAND iq_avx512_test)
   set_property(TEST iq_avx512_test APPEND PROPERTY LABELS avx512)
+  add_executable(avx512_aux_test tests/kernels/cpu/avx512_aux_test.cpp)
+  target_link_libraries(avx512_aux_test PRIVATE kernels_cpu platform artifact)
+  basalt_cpu_test(NAME avx512_aux_test COMMAND avx512_aux_test)
+  set_property(TEST avx512_aux_test APPEND PROPERTY LABELS avx512)
 
   # DirectFile has a Linux backend and a Windows backend, and this test covers those two; macOS is not a platform
   # the engine builds for.
@@ -2414,6 +2432,7 @@ endif()
 if(BUILD_TESTING AND BASALT_MODEL_QWEN4EXP)
   add_custom_target(qwen4exp_test_suite DEPENDS
     platform_env_test
+    avx512_aux_test
     qwen4exp_tier_rank_test
     qwen4exp_draft_round_state_test
     qwen4exp_kv_batch_test

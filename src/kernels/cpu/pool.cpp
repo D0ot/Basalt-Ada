@@ -305,10 +305,24 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
         for (int c : groups[(size_t) g]) cg[(size_t) c] = g;
     idle_stop();
     wait_parked("before pinning the workers to their groups");
+    std::vector<std::vector<int>> group_phys((size_t) G);
+    for (int c : topo_.worker_cores) {
+        if (c >= 0 && c < (int) cg.size() && cg[(size_t) c] >= 0) {
+            group_phys[(size_t) cg[(size_t) c]].push_back(c);
+        }
+    }
+    std::vector<size_t> next_phys((size_t) G, 0);
     std::vector<int> wg((size_t) n_);
     for (int i = 0; i < n_; ++i) {
-        wg[(size_t) i] = i % G;
-        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) (i % G)])) {
+        const int g = i % G;
+        wg[(size_t) i] = g;
+        std::vector<int> single_core;
+        const std::vector<int>* pin_set = &groups[(size_t) g];
+        if (next_phys[(size_t) g] < group_phys[(size_t) g].size()) {
+            single_core.push_back(group_phys[(size_t) g][next_phys[(size_t) g]++]);
+            pin_set = &single_core;
+        }
+        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], *pin_set)) {
             basalt::log::warn("basalt", "expert pool: cannot pin worker %d to its L3 group", i);
             return false;
         }

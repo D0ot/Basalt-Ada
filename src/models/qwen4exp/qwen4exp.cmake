@@ -54,7 +54,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/loop_ops.cu)
-target_link_libraries(model_qwen4exp_kernels PUBLIC kernels)
+target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/expert_dispatch.cpp

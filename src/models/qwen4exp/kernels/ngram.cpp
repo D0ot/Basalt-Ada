@@ -5,6 +5,8 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/kernels/cpu/dequant_simd.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/mapped_file.hpp"
@@ -133,6 +135,11 @@ const int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 
 int iq4nl_code(int code) { return kIq4Nl[code & 15]; }
 
 void iq4nl_dequant_row(const uint8_t* row, float* out, int head_dim) {
+    static const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
+    if (avx512 && head_dim > 0 && (head_dim % 32) == 0) {
+        basalt::kernels::cpu::dequant_row_iq4_nl_avx512(row, out, head_dim);
+        return;
+    }
     for (int b = 0; b < head_dim / 32; ++b) {
         const uint8_t* blk = row + (size_t) b * 18;
         uint16_t dbits;
@@ -190,6 +197,16 @@ struct PleTable::Impl {
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     int head_dim = PLE_HEAD_DIM;      // elements per row (160 for Flash-Next, 128 for Qwen4-35B)
     void decode(const uint8_t* row, float* out) const {
+        static const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
+        if (avx512) {
+            switch (fmt) {
+            case PleFormat::Q5_0: basalt::kernels::cpu::dequant_row_q5_0_avx512(row, out, head_dim); return;
+            case PleFormat::Q5_1: basalt::kernels::cpu::dequant_row_q5_1_avx512(row, out, head_dim); return;
+            case PleFormat::Q8_0: basalt::kernels::cpu::dequant_row_q8_0_avx512(row, out, head_dim); return;
+            case PleFormat::BF16: basalt::kernels::cpu::dequant_row_bf16_avx512(row, out, head_dim); return;
+            default: basalt::kernels::cpu::dequant_row_iq4_nl_avx512(row, out, head_dim); return;
+            }
+        }
         switch (fmt) {
         case PleFormat::Q5_0:
             for (int b = 0; b < head_dim / 32; ++b) basalt::dequantize_q5_0(row + (size_t) b * 22, out + b * 32);

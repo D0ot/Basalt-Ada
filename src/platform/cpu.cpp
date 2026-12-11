@@ -469,10 +469,21 @@ CpuInfo cpu_info() {
 std::vector<std::vector<int>> cpu_l3_groups() {
     std::vector<std::vector<int>> groups;
     std::set<std::vector<int>> seen;
-    std::vector<char> online, mark;
+    std::vector<char> online, mark, allow_mark;
     if (!read_cpu_list("/sys/devices/system/cpu/online", online)) return groups;
+    std::vector<int> allowed;
+    std::vector<unsigned long> allowed_mask;
+    if (detail::get_thread_affinity(allowed_mask, &allowed) == 0 && !allowed.empty()) {
+        int max_c = 0;
+        for (int c : allowed) if (c > max_c) max_c = c;
+        allow_mark.assign((size_t) max_c + 1, 0);
+        for (int c : allowed) if (c >= 0) allow_mark[(size_t) c] = 1;
+    }
+    auto is_allowed = [&](size_t c) -> bool {
+        return allow_mark.empty() || (c < allow_mark.size() && allow_mark[c] != 0);
+    };
     for (size_t c = 0; c < online.size(); ++c) {
-        if (!online[c]) continue;
+        if (!online[c] || !is_allowed(c)) continue;
         // the cache whose level is 3 among the CPU's index<N> entries
         for (int idx = 0; idx < 8; ++idx) {
             const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index" + std::to_string(idx);
@@ -482,8 +493,8 @@ std::vector<std::vector<int>> cpu_l3_groups() {
             if (level != 3 || !read_cpu_list((dir + "/shared_cpu_list").c_str(), mark)) continue;
             std::vector<int> g;
             for (size_t k = 0; k < mark.size(); ++k)
-                if (mark[k]) g.push_back((int) k);
-            if (seen.insert(g).second) groups.push_back(std::move(g));
+                if (mark[k] && is_allowed(k)) g.push_back((int) k);
+            if (!g.empty() && seen.insert(g).second) groups.push_back(std::move(g));
             break;
         }
     }

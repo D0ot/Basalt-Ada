@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
         }
         if (qdiff) { std::printf("FAIL: native_quant_h Q8_K differs from ggml ref (%zu trials)\n", qdiff); ++bad; }
 
-        for (int type : {16, 17, 18, 19, 21, 22, 29}) {
+        for (int type : {16, 17, 18, 19, 21, 22, 23, 29}) {
             cpu::NativeFmt f{};
             std::string err;
             if (!cpu::native_fmt(type, type, kRows, kCols, f, err)) {
@@ -283,7 +283,83 @@ int main(int argc, char** argv) {
                 ++bad;
             }
         }
-        std::printf("  exact AVX-512 IQ gu/down rows & Q8_K quant_h (cols=%d): %s\n", kCols, bad ? "FAIL" : "bit-exact ok");
+        // Also verify IQ4_XS fast 512-bit gu/dot rows (token invariance + double ref) and IQ4_NL 512-bit VNNI bit-exactness vs ggml (even & odd block counts).
+        {
+            cpu::NativeFmt fx{};
+            std::string xerr;
+            if (!cpu::native_fmt(23, 20, H, FF, fx, xerr)) {
+                std::printf("native_fmt(23, 20): %s\n", xerr.c_str());
+                return 1;
+            }
+            std::vector<uint8_t> xblob(2 * fx.up_off);
+            fill(xblob, 23, 2300, 0);
+            std::vector<std::vector<uint8_t>> xact(MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+            std::vector<float> xfl(H);
+            const void* xap[MAXT];
+            for (int t = 0; t < MAXT; ++t) {
+                for (float& v : xfl) v = nd(rng);
+                cpu::native_quant_act(fx, xfl.data(), xact[(size_t) t].data());
+                xap[t] = xact[(size_t) t].data();
+            }
+            std::vector<std::vector<float>> one_gu(MAXT, std::vector<float>(FF)), one_dt(MAXT, std::vector<float>(FF));
+            for (int t = 0; t < MAXT; ++t) {
+                float* f1[1] = {one_gu[(size_t) t].data()};
+                float* d1[1] = {one_dt[(size_t) t].data()};
+                cpu::iq512_gu_rows(23, xblob.data(), fx.gu_row, fx.up_off, H, xap + t, 1, f1, 0, FF);
+                cpu::iq512_rows(23, xblob.data(), fx.gu_row, H, xap + t, 1, d1, 0, FF);
+            }
+            for (int nt : {2, 5, 8}) {
+                std::vector<std::vector<float>> gg(nt, std::vector<float>(FF)), dd(nt, std::vector<float>(FF));
+                float *gp[MAXT], *dp[MAXT];
+                for (int t = 0; t < nt; ++t) { gp[t] = gg[(size_t) t].data(); dp[t] = dd[(size_t) t].data(); }
+                cpu::iq512_gu_rows(23, xblob.data(), fx.gu_row, fx.up_off, H, xap, nt, gp, 0, FF);
+                cpu::iq512_rows(23, xblob.data(), fx.gu_row, H, xap, nt, dp, 0, FF);
+                for (int t = 0; t < nt; ++t) {
+                    if (std::memcmp(gp[t], one_gu[(size_t) t].data(), (size_t) FF * 4) != 0 ||
+                        std::memcmp(dp[t], one_dt[(size_t) t].data(), (size_t) FF * 4) != 0) {
+                        std::printf("FAIL: IQ4_XS iq512 token-count variance at nt=%d\n", nt);
+                        ++bad;
+                    }
+                }
+            }
+
+            const auto* t20 = ggml_get_type_traits_cpu(GGML_TYPE_IQ4_NL);
+            const auto* tq8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+            for (int cols20 : {96, 512, 2048}) {
+                const int rows20 = 37;
+                const size_t rb20 = ggml_row_size(GGML_TYPE_IQ4_NL, cols20);
+                std::vector<uint8_t> w20((size_t) rows20 * rb20);
+                fill(w20, 20, 2020 + (uint64_t) cols20, 0);
+                std::vector<std::vector<uint8_t>> a20(MAXT, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, cols20)));
+                std::vector<float> tmp20((size_t) cols20);
+                const void* ap20[MAXT];
+                for (int t = 0; t < MAXT; ++t) {
+                    for (float& v : tmp20) v = nd(rng);
+                    tq8->from_float(tmp20.data(), a20[(size_t) t].data(), cols20);
+                    ap20[t] = a20[(size_t) t].data();
+                }
+                std::vector<std::vector<float>> ref20(MAXT, std::vector<float>(rows20));
+                for (int t = 0; t < MAXT; ++t)
+                    for (int r = 0; r < rows20; ++r)
+                        t20->vec_dot(cols20, &ref20[(size_t) t][(size_t) r], 0, w20.data() + (size_t) r * rb20, 0, ap20[t], 0, 1);
+                for (int nt : {1, 2, 3, 4, 6, 8}) {
+                    constexpr float kGuard20 = -777.f;
+                    std::vector<std::vector<float>> got20(nt, std::vector<float>(rows20, kGuard20));
+                    float* op20[MAXT];
+                    for (int t = 0; t < nt; ++t) op20[t] = got20[(size_t) t].data();
+                    cpu::iq4nl512_down_rows(w20.data(), rb20, cols20, ap20, nt, op20, 2, rows20 - 3);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < rows20; ++r) {
+                            const float want = (r >= 2 && r < rows20 - 3) ? ref20[(size_t) t][(size_t) r] : kGuard20;
+                            if (std::memcmp(&got20[(size_t) t][(size_t) r], &want, 4) != 0) {
+                                std::printf("FAIL: iq4nl512_down_rows cols=%d nt=%d r=%d differs from ggml\n", cols20, nt, r);
+                                ++bad;
+                            }
+                        }
+                }
+            }
+        }
+        std::printf("  exact AVX-512 IQ gu/down rows (incl. IQ4_XS & IQ4_NL) & Q8_K quant_h (cols=%d): %s\n", kCols, bad ? "FAIL" : "bit-exact ok");
     }
     // ---- multi-token bounds (nt <= 0 no-op, nt = 9, 13 chunking bitwise vs nt = 1) and Q8_K zero/NaN edge cases
     {
@@ -409,7 +485,7 @@ int main(int argc, char** argv) {
         const double q_vec = bench_q([&] { cpu::native_quant_h(qf, h.data(), hq_buf.data()); });
         std::printf("  bench quant_h Q8_K (cols=%d): ggml %.2f us, native %.2f us (%.2fx)\n", kDownCols, q_ref, q_vec,
                     q_ref / q_vec);
-        for (int type : {16, 17, 18, 19, 21, 22, 29}) {
+        for (int type : {16, 17, 18, 19, 21, 22, 23, 29}) {
             cpu::NativeFmt f{};
             std::string err;
             cpu::native_fmt(type, type, kDownRows, kDownCols, f, err);

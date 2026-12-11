@@ -162,13 +162,13 @@ inline float f16_round(float x) {
 #endif
 }
 
-/// Whether this CPU, and the OS saving its AVX-512 state, can run AVX512_BF16 with AVX512BW.
+/// Whether this CPU, and the OS saving its AVX-512 state, can run AVX512_BF16 with AVX512BW and AVX512VL.
 inline bool cpu_has_avx512_bf16() {
 #if !defined(BASALT_ARCH_X86)
     return false;
 #elif defined(_MSC_VER)
-    // The same readings GCC's run-time probe takes: the OS has to save the AVX-512 state, and leaf 7 subleaf 0
-    // names AVX512BW (EBX bit 30) and AVX512_BF16 (ECX bit 5).
+    // Leaf 7 subleaf 0 names max-subleaf in EAX and AVX512F/BW/VL in EBX bits 16/30/31; leaf 7 subleaf 1 names
+    // AVX512_BF16 in EAX bit 5.
     unsigned r[4];
     cpuid(0, 0, r);
     if (r[0] < 7u) return false;
@@ -176,9 +176,32 @@ inline bool cpu_has_avx512_bf16() {
     if (!((r[2] >> 27) & 1u)) return false;                 // OSXSAVE
     if ((xgetbv0() & 0xE6) != 0xE6) return false;           // the OS saves the AVX-512 state
     cpuid(7, 0, r);
-    return ((r[1] >> 30) & 1u) != 0 && ((r[2] >> 5) & 1u) != 0;   // AVX512BW, AVX512_BF16
+    if (r[0] < 1u) return false;                            // leaf 7 subleaf 1 must exist
+    if (!(((r[1] >> 16) & 1u) && ((r[1] >> 30) & 1u) && ((r[1] >> 31) & 1u))) return false;
+    cpuid(7, 1, r);
+    return ((r[0] >> 5) & 1u) != 0;                         // AVX512_BF16
 #else
-    return __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512bw");
+    return __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl");
+#endif
+}
+
+/// Whether this CPU, and the OS saving its AVX-512 state, can run AVX512DQ with AVX512VL (`vpmullq` / `vprolq`).
+inline bool cpu_has_avx512_dq() {
+#if !defined(BASALT_ARCH_X86)
+    return false;
+#elif defined(_MSC_VER)
+    unsigned r[4];
+    cpuid(0, 0, r);
+    if (r[0] < 7u) return false;
+    cpuid(1, 0, r);
+    if (!((r[2] >> 27) & 1u)) return false;
+    if ((xgetbv0() & 0xE6) != 0xE6) return false;
+    cpuid(7, 0, r);
+    return (((r[1] >> 16) & 1u) && ((r[1] >> 17) & 1u) && ((r[1] >> 31) & 1u));
+#else
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("avx512vl");
 #endif
 }
 

@@ -14,7 +14,15 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__AVXVNNIINT8__)
 #define BASALT_NVFP4_VNNI_INT8 1
 #define BASALT_NVFP4_VNNI 0
+#elif defined(__AVXVNNI__)
+#define BASALT_NVFP4_VNNI_INT8 0
+#define BASALT_NVFP4_VNNI 1
+#else
+#define BASALT_NVFP4_VNNI_INT8 0
+#define BASALT_NVFP4_VNNI 0
+#endif
 #define BASALT_NVFP4_EXPORT(name) name##_vnni
 #include "nvfp4_avx2_rows.inc"

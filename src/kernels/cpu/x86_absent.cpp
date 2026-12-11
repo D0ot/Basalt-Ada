@@ -8,6 +8,9 @@
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
+#include "basalt/kernels/cpu/kq_avx512.hpp"
+#include "basalt/kernels/cpu/dequant_simd.hpp"
+#include "basalt/kernels/cpu/hash_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/log.hpp"
@@ -29,9 +32,11 @@ bool iq512_supported(int) noexcept { return false; }
 bool iq256_supported(int) noexcept { return false; }
 bool iq_exact_512_supported(int) noexcept { return false; }
 bool iq1s_512_fits(int) noexcept { return false; }
+bool iq4nl512_fits(int) noexcept { return false; }
 bool iq4nl256_fits(int) noexcept { return false; }
 bool nvfp4_512_fits(int, int) noexcept { return false; }
 bool nvfp4_256_fits(int, int) noexcept { return false; }
+bool kq512_supported(int) noexcept { return false; }
 bool kq256_supported(int) noexcept { return false; }
 
 // ---- the kernels: never reached ----
@@ -87,6 +92,26 @@ void nvfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const 
 void nvfp4_256_down_rows(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int) {
     absent("nvfp4_256_down_rows");
 }
+
+void iq4nl512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq4nl512_down_rows");
+}
+void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq512_gu_rows");
+}
+void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq512_rows"); }
+void bf16_rows_dot_multi(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi"); }
+void bf16_rows_dot_multi_avx2(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi_avx2"); }
+void bf16_rows_dot_multi_avx512(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi_avx512"); }
+void bf16_rows_dot_multi_avx512_bf16(const uint16_t*, int, int, const float*, int, float*) {
+    absent("bf16_rows_dot_multi_avx512_bf16");
+}
+void dequant_row_q8_0_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_q8_0_avx512"); }
+void dequant_row_iq4_nl_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_iq4_nl_avx512"); }
+void dequant_row_bf16_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_bf16_avx512"); }
+void dequant_row_q5_0_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_q5_0_avx512"); }
+void dequant_row_q5_1_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_q5_1_avx512"); }
+uint64_t xxh64_avx512(const void*, size_t, uint64_t) noexcept { absent("xxh64_avx512"); }
 
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_gu_rows");
