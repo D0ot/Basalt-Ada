@@ -1,4 +1,4 @@
-// include/basalt/kernels/cpu/kq_avx512.hpp - AVX-512 VNNI / BF16 multi-token dot products for K-quant, Q5_0, Q5_1,
+// include/basalt/kernels/cpu/kq_avx512.hpp - AVX-512 VNNI multi-token dot products for K-quant, Q5_0, Q5_1,
 // Q8_0, and BF16 router rows.  Every K-quant / Q5 / Q8 row kernel is bit-exact against ggml-cpu's single-token vec_dot.
 #pragma once
 
@@ -18,8 +18,5 @@ void kq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const 
 
 /// 512-bit ZMM FP32 FMA BF16 router dot product for `nt` tokens, out[t * rows + r].
 void bf16_rows_dot_multi_avx512(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out);
-
-/// AVX-512 BF16 (`vdpbf16ps`) two-limb FP32 x BF16 router dot product (rel < 1e-6 vs FP64), out[t * rows + r].
-void bf16_rows_dot_multi_avx512_bf16(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out);
 
 }  // namespace basalt::kernels::cpu

@@ -40,11 +40,6 @@ bool cpu_avx512_ok() {
     return ok;
 }
 
-bool cpu_avx512_bf16_ok() {
-    static const bool ok = cpu_avx512_ok() && platform::cpu_has_avx512_bf16();
-    return ok;
-}
-
 bool cpu_avx2_ok() {
     static const bool ok = [] {
         if (cpu_isa_cap() < 2) return false;

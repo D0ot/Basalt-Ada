@@ -508,12 +508,7 @@ bool kq256_supported(int type) noexcept {
 }
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
-    static const bool avx512_bf16 = cpu_avx512_bf16_ok();
     static const bool avx512 = cpu_avx512_ok();
-    if (avx512_bf16 && rows >= 1024 && nt >= 3) {
-        bf16_rows_dot_multi_avx512_bf16(w, rows, cols, x, nt, out);
-        return;
-    }
     if (avx512) {
         bf16_rows_dot_multi_avx512(w, rows, cols, x, nt, out);
         return;

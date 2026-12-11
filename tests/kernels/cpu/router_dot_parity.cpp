@@ -62,10 +62,8 @@ int main() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / it;
         std::printf("  %-5s one layer's router, 4 tokens: %.3f ms\n", tag, ms);
     };
-    std::printf("router_dot_parity: %s (avx512_bf16 %d, avx512 %d, avx2 %d, avx %d)\n", cpu::cpu_name().c_str(),
-                (int) cpu::cpu_avx512_bf16_ok(), (int) cpu::cpu_avx512_ok(), (int) cpu::cpu_avx2_ok(),
-                (int) cpu::cpu_avx1_ok());
-    if (cpu::cpu_avx512_bf16_ok()) run("bf16", cpu::bf16_rows_dot_multi_avx512_bf16);
+    std::printf("router_dot_parity: %s (avx512 %d, avx2 %d, avx %d)\n", cpu::cpu_name().c_str(),
+                (int) cpu::cpu_avx512_ok(), (int) cpu::cpu_avx2_ok(), (int) cpu::cpu_avx1_ok());
     if (cpu::cpu_avx512_ok()) run("avx512", cpu::bf16_rows_dot_multi_avx512);
     if (cpu::cpu_avx2_ok()) {
         run("auto", cpu::bf16_rows_dot_multi);

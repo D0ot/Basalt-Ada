@@ -103,9 +103,6 @@ void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float
 void bf16_rows_dot_multi(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi"); }
 void bf16_rows_dot_multi_avx2(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi_avx2"); }
 void bf16_rows_dot_multi_avx512(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi_avx512"); }
-void bf16_rows_dot_multi_avx512_bf16(const uint16_t*, int, int, const float*, int, float*) {
-    absent("bf16_rows_dot_multi_avx512_bf16");
-}
 void dequant_row_q8_0_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_q8_0_avx512"); }
 void dequant_row_iq4_nl_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_iq4_nl_avx512"); }
 void dequant_row_bf16_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_bf16_avx512"); }
