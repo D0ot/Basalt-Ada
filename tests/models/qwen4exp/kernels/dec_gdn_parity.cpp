@@ -693,7 +693,8 @@ struct GdnSuite {
             for (int k = 0; k < nseg; ++k) std::printf("%d%s", T[k], k + 1 < nseg ? "," : "");
             std::printf("} keep={");
             for (int k = 0; k < nseg; ++k) std::printf("%d%s", keep[k], k + 1 < nseg ? "," : "");
-            std::printf("}: gates+seg_split %s; CPU max rel err conv %.2g recurrence %.2g commit %.2g\n",
+            std::printf("}: %s %s; CPU max rel err conv %.2g recurrence %.2g commit %.2g\n",
+                        test_seg_split ? "gates+seg_split" : "seg+commit (R>32, gates+seg_split skipped)",
                         d == 0 ? "bitwise" : "DIFF", ec, ey, es);
             ok = ok && d == 0 && ec < 1e-4 && ey < 1e-3 && es < 1e-3;
             for (int k = 0; k < nseg; ++k) { CK(cudaFree(sbase[k])); CK(cudaFree(sref[k])); }

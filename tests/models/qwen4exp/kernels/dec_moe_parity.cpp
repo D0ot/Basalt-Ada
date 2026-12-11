@@ -26,6 +26,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -651,6 +652,10 @@ int main(int argc, char** argv) {
         if (!seen) auto_layers.push_back(l);
     }
     if (layers.empty()) layers = auto_layers;
+    if (layers.empty()) {
+        std::fprintf(stderr, "dec_moe_parity: no complete MoE layers found\n");
+        return 2;
+    }
     if (stress_n > 0) {   // the first listed layer only
         if (!two || fmt[layers[0]].first < 0) { std::fprintf(stderr, "--stress: two cards and a layer with experts\n"); return 2; }
         stress(gguf_p.get(), layers[0], fmt[layers[0]].first, fmt[layers[0]].second, stress_n, stress_dup, stress_torn, stress_seed,
@@ -1501,7 +1506,7 @@ int main(int argc, char** argv) {
                 const auto a3 = down(d_parts2, (size_t) n * H);
                 std::vector<int> rows;
                 for (int i = 0; i < n; ++i) if (kind[i] == 0) rows.push_back(i);
-                if (T <= kPeerMaxT) {
+                if (T <= K::kVerifyMaxT) {
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
                     ck(cudaStreamSynchronize(s0), "vram");
@@ -1513,8 +1518,8 @@ int main(int argc, char** argv) {
                 ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc_major");
                 const bool has_tma = cc_major >= 9;
                 for (int kind : {1, 2, 3}) {
-                    // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes and up to kDmMaxEnt (8) group entries
-                    if (kind == 1 && (T > kPeerMaxT || !has_tma || L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
+                    // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes and up to kDmMaxEnt = kVerifyMaxT (8) group entries
+                    if (kind == 1 && (T > K::kVerifyMaxT || !has_tma || L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
                     ck(cudaStreamSynchronize(s0), "vram kind");

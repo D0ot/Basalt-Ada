@@ -230,8 +230,9 @@ void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, cons
 /// entry e's row into row plan->dst[e] of `out`.  `sync`: kDmCap + 1 zeroed device words, left zeroed.
 size_t dec_moe_vram_scratch_bytes(int n_ff);
 /// kind 0: one launch (co-resident blocks, group counters); 1: the same with the weight rows through bulk copies into
-/// shared memory; 2 / 3: gate/up with 1 / 2 rows a warp and each lane's weight parts loaded first, then
-/// native_expert_grouped's SwiGLU and down launches over `cap` possible groups (the window's entries).
+/// shared memory (kinds 0 and 1 stage up to `kVerifyMaxT = 8` rows per expert group in shared memory; windows with
+/// `n > kVerifyMaxT` use `dec_moe_glue` or `native_expert_grouped`); 2 / 3: gate/up with 1 / 2 rows a warp and each
+/// lane's weight parts loaded first, then native_expert_grouped's SwiGLU and down launches over `cap` possible groups.
 void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* xq, void* scratch, float* out,
                   unsigned int* sync, void* stream, int kind = 0, int cap = kDmCap);
 
