@@ -1,6 +1,8 @@
 """A thinking budget on the text path: the pass that reaches it ends on the budget's token, so the next pass extends what
 the engine holds (the engine decodes whole windows and cannot take back a token it has written)."""
+import contextlib
 import http.client
+import io
 import json
 import threading
 import unittest
@@ -187,6 +189,19 @@ class BudgetWrap(unittest.TestCase):
         self.assertTrue(256 <= kept <= 256 + WRAP_SOFT_MAX, kept)
         self.assertEqual(msg["content"], WindowEngine.ANSWER)
         self.assert_extends()
+
+    def test_single_token_loop_with_drain_tail_jump_logs_single_token_repeat(self):
+        self.start(WindowEngine)
+        self.svc.thinking_loop_tokens = 256
+        # 256 % 7 == 4: token 256 ('a') triggers soft.set() mid-window, then tokens 257..259 ('b','c','d') drain and reset run_n
+        self.engine.THOUGHT = ("a" * 256) + "bcdefghijklmn"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code, b = self.chat()
+        self.assertEqual(code, 200, b)
+        out = buf.getvalue()
+        self.assertIn("thinking repeated one token 256 times, ending it", out)
+        self.assertNotIn("periodic loop", out)
 
 
 if __name__ == "__main__":

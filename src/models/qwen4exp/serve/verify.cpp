@@ -253,8 +253,10 @@ int QfnRuntime::capture_windows() {
         const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
         const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
         policy.emplace(S, 0.03, true, off_card, true);   // timed online-calibrated DFlash2 block-drafter policy
+        policy_off_card = off_card;
     } else {
         policy.emplace(S, 0.03, false);   // MTP or lookup window, learned over the whole process
+        policy_off_card = -1.0;
     }
     // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images and videos.  The
     // file is one or more basalt-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt

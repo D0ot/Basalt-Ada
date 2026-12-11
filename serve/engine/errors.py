@@ -41,6 +41,10 @@ class ModelBusy(RuntimeError):
     """A model control was refused because requests are active or queued."""
 
 
+class EngineBusy(ValueError):
+    """The engine refused a control command (TRIM, VRAM) because batch slots are actively decoding."""
+
+
 class EngineSilent(EngineDied):
     """The engine was silent too long (or ignored a STOP) and the server ended it; the next request restarts it."""
 

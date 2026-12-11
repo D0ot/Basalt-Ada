@@ -93,7 +93,11 @@ Flow QfnRequest::read_to(int64_t to) {
     int64_t rto = to;
     if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
-        if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
+        if ((!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) &&
+            (!runtime_.dflash2_on || n - p0 <= runtime_.dflash2.max_verify_S())) {
+            rto = p0;
+            fold_p0 = p0;
+        }
     }
     if (win && !refill_or_async({}, runtime_.err)) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());

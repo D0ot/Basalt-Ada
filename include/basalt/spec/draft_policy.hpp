@@ -65,6 +65,11 @@ public:
     void observe_chances(const float* chance, int t, int accepted);
     /// Reset empirical chance-to-acceptance bins when sampling temperature shifts across requests, keeping learned round costs.
     void reset_chances();
+    /// Whether online round-time calibration has recorded at least one timed verify round.
+    bool has_cost_samples() const noexcept { return round_ > 0; }
+    /// Copy measured round-time calibration (`scale_`, `base_`, `base_n_`, `seen_`, `round_`) from `src` without overwriting
+    /// this policy's own empirical chance-to-acceptance bins.
+    void inherit_costs(const DraftPolicy& src) noexcept;
     /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
     void observe_cost(int t, double round_ms);
 

@@ -264,8 +264,10 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
         const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
         const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
         (*policy) = basalt::spec::DraftPolicy(S, 0.03, true, off_card, true);
+        policy_off_card = off_card;
     } else {
         (*policy) = basalt::spec::DraftPolicy(S, 0.03, false);
+        policy_off_card = -1.0;
     }
     policy_temp = -1.0f;
     (*bpolicy) = dflash2_on ? (*policy) : basalt::spec::DraftPolicy(S, 0.03, false);

@@ -4,6 +4,7 @@ import http.client
 import json
 import unittest
 
+from serve.engine.errors import EngineBusy
 from serve.tests.test_concurrency import Slots
 
 
@@ -55,6 +56,15 @@ class Trim(Slots):
             self.trims += 1
             raise ValueError("TRIM: not while batch slots are decoding")
         self.engine.trim = race_trim
+        status, body = self.trim()
+        self.assertEqual((status, body["status"]), (409, "busy"))
+        self.assertEqual(self.trims, 1)
+
+    def test_typed_engine_busy_returns_409(self):
+        def busy_trim():
+            self.trims += 1
+            raise EngineBusy("TRIM: not while batch slots are decoding")
+        self.engine.trim = busy_trim
         status, body = self.trim()
         self.assertEqual((status, body["status"]), (409, "busy"))
         self.assertEqual(self.trims, 1)

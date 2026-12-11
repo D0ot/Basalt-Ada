@@ -55,7 +55,12 @@ void QfnRequest::seed_tiers() {
 
 void QfnRequest::decode_state_begin() {
     if (runtime_.dflash2_on && runtime_.policy.has_value()) {
-        if (runtime_.policy_temp >= 0.0f && std::fabs(req_temperature - runtime_.policy_temp) > 0.15f) {
+        const double total_e = std::max(1.0, (double) runtime_.g.n_layers * (double) runtime_.g.n_expert);
+        const double off_card = std::clamp(1.0 - (double) runtime_.xcache.slots() / total_e, 0.0, 1.0);
+        if (runtime_.policy_off_card < 0.0 || std::fabs(off_card - runtime_.policy_off_card) > 0.15) {
+            runtime_.policy.emplace(runtime_.S, 0.03, true, off_card, true);
+            runtime_.policy_off_card = off_card;
+        } else if (runtime_.policy_temp >= 0.0f && std::fabs(req_temperature - runtime_.policy_temp) > 0.15f) {
             runtime_.policy->reset_chances();
         }
         runtime_.policy_temp = req_temperature;

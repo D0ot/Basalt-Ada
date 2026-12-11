@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
+from serve.engine.errors import EngineBusy, EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
@@ -472,6 +472,8 @@ class Service:
                     return busy
             try:
                 got = self.engine.trim()
+            except EngineBusy:
+                return busy
             except ValueError as e:
                 if "while batch slots are decoding" in str(e):
                     return busy
@@ -1715,6 +1717,7 @@ class Service:
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
                         looped = False                  # the wrap is for a repeated token or phrase, not the budget
                         loop_at = None                  # token count where a thinking loop requested stop_soon
+                        loop_single_n = 0               # repeated single-token count captured at loop detection
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
@@ -1814,12 +1817,15 @@ class Service:
                                         and not parser.buf and not detok.pending()):
                                     if loop_at is None and (run_n >= self.thinking_loop_tokens
                                                             or _has_periodic_loop(think_ids, self.thinking_loop_tokens)):
+                                        loop_single_n = run_n if run_n >= self.thinking_loop_tokens else 0
                                         if soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
                                             wrap = looped = True
                                             break
                                         soft.set()
                                         loop_at = n
                                     elif loop_at is not None and n - loop_at >= WRAP_SOFT_MAX:
+                                        if run_n >= self.thinking_loop_tokens:
+                                            loop_single_n = max(loop_single_n, run_n)
                                         wrap = looped = True
                                         break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
@@ -1920,6 +1926,8 @@ class Service:
                             if parser.state == "reasoning" and not parser.buf and not detok.pending():
                                 wrap = True
                                 if loop_at is not None:
+                                    if run_n >= self.thinking_loop_tokens:
+                                        loop_single_n = max(loop_single_n, run_n)
                                     looped = True
                                 else:
                                     asked = not over
@@ -1958,8 +1966,9 @@ class Service:
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
-                                if run_n >= self.thinking_loop_tokens:
-                                    print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                                single_n = max(loop_single_n, run_n if run_n >= self.thinking_loop_tokens else 0)
+                                if single_n >= self.thinking_loop_tokens:
+                                    print(f"[server] thinking repeated one token {single_n} times, ending it", flush=True)
                                 else:
                                     print(f"[server] thinking entered a periodic loop after {thinking_n} tokens, ending it",
                                           flush=True)

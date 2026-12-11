@@ -60,19 +60,19 @@ inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t m
     const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
     p.sel_stride = cols;
 
-    // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select.
+    // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select,
+    // even when `layout.cpp` widens `sel_batch` (e.g. 2048 at T=2048) inside the shared MoE scratch region at 512K-1M.
     constexpr int64_t kWindowScoreBytes = 24ll << 20;
-    const int64_t rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
-    if (rows <= sel_batch) return p;
-
-    int64_t target_win = std::min<int64_t>(rows, 4096);
+    const int64_t max_rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4));
+    const int64_t min_win = std::min<int64_t>(256, p.sel_win);
+    int64_t target_win = std::clamp<int64_t>((max_rows / 256) * 256, min_win, 4096);
     const bool may_use_two_pass = !p.force_3x && (idx_fp8 || !bf16_ready) && (tp_nbid + 1 >= tp::kMinBlocks);
     if (may_use_two_pass) {
-        while (target_win > sel_batch && tp::layout(target_win, cols).total > tp_bytes) {
+        while (target_win > min_win && tp::layout(target_win, cols).total > tp_bytes) {
             target_win -= 256;
         }
     }
-    if (target_win > sel_batch) p.sel_win = target_win;
+    p.sel_win = target_win;
     return p;
 }
 

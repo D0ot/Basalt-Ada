@@ -81,6 +81,23 @@ void test_qsa_prefill_select_plan() {
         check(tp::layout(p.sel_win, p.sel_stride).total <= tight_tp, "1M two-pass sel_win respects m.attn scratch ceiling");
         check(!qsa_can_use_topk_part(true), "topk_part disabled when two-pass holds key norms in m.attn");
     }
+
+    // 5. Widened sel_batch = 2048 (layout.cpp at T = 2048 inside shared MoE region) at 1M context (tp_nbid = 16383):
+    // Must shrink sel_win down to 256 (<= 24 MiB L2 score window) and respect two-pass tp_bytes instead of returning 2048 (134 MiB)!
+    {
+        const uint64_t tight_tp_256 = tp::layout(256, max_blocks_1m).total;
+        const auto p_fp8 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tight_tp_256, /*idx_fp8=*/true,
+                                                   /*bf16_ready=*/true, kAutoFp32Blocks);
+        check(p_fp8.sel_win == 256, "widened sel_batch=2048 shrinks sel_win to 256 at 1M depth inside 24 MiB L2 budget");
+        check((uint64_t) p_fp8.sel_win * (uint64_t) p_fp8.sel_stride * sizeof(float) <= (24ull << 20),
+              "1M score window stays within 24 MiB L2 budget");
+        check(tp::layout(p_fp8.sel_win, p_fp8.sel_stride).total <= tight_tp_256,
+              "widened sel_batch=2048 shrinks two-pass scratch below m.attn ceiling");
+
+        const auto p_fp32 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tp_bytes, /*idx_fp8=*/false,
+                                                    /*bf16_ready=*/true, kAutoFp32Blocks);
+        check(p_fp32.force_3x && p_fp32.sel_win == 256, "1M FP32 3xTF32 also shrinks widened sel_batch=2048 down to 256");
+    }
 }
 
 void test_folded_window_admit_draft_contract() {
@@ -156,6 +173,22 @@ void test_slot_draft_policy_persistence() {
     pol.reset_chances();
     check(std::fabs(pol.chance_rate(0.85f) - 0.85) < 1e-6, "reset_chances restores stated prior on temp shift");
     check(std::fabs(pol.cost_ms(8) - learned_cost8) < 1e-9, "reset_chances preserves learned hardware cost curve");
+
+    // Cold startup init_batch() check: a slot dpolicy created before rt.policy has cost samples must later inherit
+    // calibrated costs from rt.policy without losing its own batch-observed chance bins.
+    DraftPolicy rt_cold(8, 0.03, /*timed=*/true, /*off_card_share=*/0.45, /*block_drafter=*/true);
+    DraftPolicy slot_pol(8, 0.03, /*timed=*/true, /*off_card_share=*/0.45, /*block_drafter=*/true);
+    check(!rt_cold.has_cost_samples() && !slot_pol.has_cost_samples(), "startup policies begin with 0 cost samples");
+    for (int r = 0; r < 24; ++r) slot_pol.observe_chances(ch, 8, 1); // batch-only rounds learn chance bins, 0 cost samples
+    const double batch_chance = slot_pol.chance_rate(0.85f);
+    check(batch_chance < 0.70 && !slot_pol.has_cost_samples(), "batch rounds calibrate chance bins without cost samples");
+
+    check(pol.has_cost_samples(), "solo-calibrated policy reports has_cost_samples() == true");
+    slot_pol.inherit_costs(pol);
+    check(slot_pol.has_cost_samples(), "slot policy marks cost samples present after inherit_costs");
+    check(std::fabs(slot_pol.cost_ms(8) - learned_cost8) < 1e-9, "slot policy inherits solo-calibrated hardware costs");
+    check(std::fabs(slot_pol.chance_rate(0.85f) - batch_chance) < 1e-12,
+          "inherit_costs preserves slot's own empirical batch chance calibration");
 }
 
 // Reference narrow residual picker (`sampler.cu:drawn_pick`) vs wide chunked residual picker (`sampler_wide_out_kernel`).

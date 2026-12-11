@@ -269,8 +269,11 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     {
         std::string we;
-        (void) ver.wait_commit(we);
-        (void) finish_loan_return(true, we);
+        if (!ver.wait_commit(we) || !finish_loan_return(true, we)) {
+            basalt::log::warn("basalt serve", "conversation cache: skipped disk spill after stream sync failure (%s)",
+                              we.c_str());
+            return 0;
+        }
     }
     size_t written = 0;
     const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);

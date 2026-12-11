@@ -60,6 +60,15 @@ void DraftPolicy::reset_chances() {
     c_n_.fill(0.0);
 }
 
+void DraftPolicy::inherit_costs(const DraftPolicy& src) noexcept {
+    if (!src.has_cost_samples()) return;
+    scale_ = src.scale_;
+    base_ = src.base_;
+    base_n_ = src.base_n_;
+    seen_ = src.seen_;
+    round_ = src.round_;
+}
+
 int DraftPolicy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
 }

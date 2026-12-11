@@ -56,16 +56,18 @@ void QfnSlotSession::reset() {
             const auto& sp = rt_.slot_sampling[(size_t) b_];
             req_temp = sp.greedy ? 0.0f : std::max(0.0f, sp.temperature);
         }
+        const bool can_inherit_rt_costs = rt_.policy.has_value() && rt_.policy->has_cost_samples() &&
+                                          rt_.policy_off_card >= 0.0 &&
+                                          std::fabs(off_card - rt_.policy_off_card) <= 0.15;
         if (!dpolicy_.has_value() || policy_off_card_ < 0.0 || std::fabs(off_card - policy_off_card_) > 0.15) {
-            if (!dpolicy_.has_value() && rt_.policy.has_value()) {
-                dpolicy_ = rt_.policy;
-                dpolicy_->reset_chances();
-            } else {
-                dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
-            }
+            dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
+            if (can_inherit_rt_costs) dpolicy_->inherit_costs(*rt_.policy);
             policy_off_card_ = off_card;
             policy_temp_ = req_temp;
         } else {
+            if (!dpolicy_->has_cost_samples() && can_inherit_rt_costs) {
+                dpolicy_->inherit_costs(*rt_.policy);
+            }
             if (policy_temp_ >= 0.0f && std::fabs(req_temp - policy_temp_) > 0.15f) {
                 dpolicy_->reset_chances();
             }

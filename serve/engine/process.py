@@ -54,7 +54,7 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
+from serve.engine.errors import EngineBusy, EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY, PromptText, room_error
 from serve.util import vram
@@ -819,7 +819,10 @@ class ProcessEngine:
                 raise EngineDied("the engine ended")
             line = line.strip()
             if line.startswith("ERR"):
-                raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
+                msg = line[4:].strip() or f"the engine refused the {what} command"
+                if "while batch slots are decoding" in msg:
+                    raise EngineBusy(msg)
+                raise ValueError(msg)
             if line.startswith(reply):
                 out = {}
                 for kv in line.split()[1:]:
