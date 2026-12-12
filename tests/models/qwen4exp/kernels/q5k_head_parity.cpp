@@ -70,6 +70,7 @@ int run_mmvq_width(int n_in, int rows, int iters, unsigned seed) {
     ck(cudaStreamSynchronize(s), "solo sync");
     {
         double max_rel = 0.0;
+        size_t nonfinite = 0;
         std::vector<float> w_row((size_t) n_in);
         for (int c = 0; c < MT; c += 5) {
             std::vector<double> x_deq((size_t) n_in);
@@ -83,12 +84,16 @@ int run_mmvq_width(int n_in, int rows, int iters, unsigned seed) {
                     basalt::dequantize_q5_K(&hw[((size_t) r * (size_t) bpr + (size_t) b) * blk], w_row.data() + b * 256);
                 double ref = 0.0;
                 for (int i = 0; i < n_in; ++i) ref += (double) w_row[(size_t) i] * x_deq[(size_t) i];
-                const double err = std::fabs((double) solo[(size_t) c * (size_t) rows + (size_t) r] - ref);
+                const double got = (double) solo[(size_t) c * (size_t) rows + (size_t) r];
+                if (!std::isfinite(got) || !std::isfinite(ref)) { ++nonfinite; continue; }
+                const double err = std::fabs(got - ref);
                 max_rel = std::max(max_rel, err / std::max(1e-3, std::fabs(ref)));
             }
         }
-        std::printf("q5k_head_mmvq n_in=%d vs CPU FP64 sampled rows: max rel %.3e\n", n_in, max_rel);
-        if (max_rel > 2e-3) { cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1); cudaStreamDestroy(s); return 1; }
+        std::printf("q5k_head_mmvq n_in=%d vs CPU FP64 sampled rows: max rel %.3e (nonfinite %zu)\n", n_in, max_rel, nonfinite);
+        if (nonfinite || !std::isfinite(max_rel) || max_rel > 2e-3) {
+            cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1); cudaStreamDestroy(s); return 1;
+        }
     }
 
     int fail = 0;
@@ -225,7 +230,8 @@ int main(int argc, char** argv) {
                 ck(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost), "lb");
                 for (size_t i = 0; i < a.size(); ++i) logit_bad += std::memcmp(&a[i], &b[i], 4) != 0;
                 id_bad += a_id != b_id;
-                max_rel = std::max(max_rel, (double) std::fabs(a_p - b_p) / std::max(1e-30, (double) std::fabs(a_p)));
+                if (!std::isfinite(a_p) || !std::isfinite(b_p)) ++id_bad;
+                else max_rel = std::max(max_rel, (double) std::fabs(a_p - b_p) / std::max(1e-30, (double) std::fabs(a_p)));
             }
             float ms[2] = {0, 0};
             for (int rep = 0; rep < 2; ++rep) {
@@ -288,7 +294,8 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(&id, d_id, 4, cudaMemcpyDeviceToHost), "id");
             ck(cudaMemcpy(&p, d_p, 4, cudaMemcpyDeviceToHost), "p");
             bad += id != map[(size_t) best];
-            max_rel = std::max(max_rel, std::fabs((double) p - 1.0 / sum) * sum);
+            if (!std::isfinite(p) || !std::isfinite(sum) || sum <= 0.0) ++bad;
+            else max_rel = std::max(max_rel, std::fabs((double) p - 1.0 / sum) * sum);
             k::q5k_head_mmvq(w, xc, y1, n_in, rr, 1, s);
             k::q5k_head_mask_unmapped(y1, d_map, rr, s);
             ck(cudaStreamSynchronize(s), "sync");

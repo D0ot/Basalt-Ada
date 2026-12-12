@@ -999,10 +999,12 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     Hc8Gr p{};
     for (int t = 0; t < n_tok; ++t) {
         const FusedGrArgs& x = a[t];
+        if (((x.xq != nullptr) != (a[0].xq != nullptr)) || (x.xq != nullptr && x.xq_ieee != a[0].xq_ieee)) {
+            return false;
+        }
         if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed || (inj && !x.inject_out) || x.apply != a[0].apply ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
-            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || ((x.xq != nullptr) != (a[0].xq != nullptr)) ||
-            (x.xq != nullptr && x.xq_ieee != a[0].xq_ieee)) {
+            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm) {
             basalt::log::error("basalt", "hc8_gr_read: invalid arguments for token %d", t);
             std::exit(1);
         }

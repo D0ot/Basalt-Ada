@@ -334,13 +334,15 @@ __device__ __forceinline__ void split_f32_to_bf16x2(float f0, float f1, uint32_t
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(hi2) : "f"(f1), "f"(f0));
     const float h0 = __uint_as_float((hi2 & 0xffffu) << 16);
     const float h1 = __uint_as_float(hi2 & 0xffff0000u);
-    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lo2) : "f"(f1 - h1), "f"(f0 - h0));
+    const float r0 = ((hi2 & 0x7f80u) != 0x7f80u) ? (f0 - h0) : 0.0f;
+    const float r1 = ((hi2 & 0x7f800000u) != 0x7f800000u) ? (f1 - h1) : 0.0f;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lo2) : "f"(r1), "f"(r0));
 #else
     const uint16_t b0 = bf16_from_f32(f0), b1 = bf16_from_f32(f1);
     hi2 = (uint32_t) b0 | ((uint32_t) b1 << 16);
-    const uint16_t r0 = bf16_from_f32(f0 - f32_from_bf16(b0));
-    const uint16_t r1 = bf16_from_f32(f1 - f32_from_bf16(b1));
-    lo2 = (uint32_t) r0 | ((uint32_t) r1 << 16);
+    const float r0 = ((b0 & 0x7f80u) != 0x7f80u) ? (f0 - f32_from_bf16(b0)) : 0.0f;
+    const float r1 = ((b1 & 0x7f80u) != 0x7f80u) ? (f1 - f32_from_bf16(b1)) : 0.0f;
+    lo2 = (uint32_t) bf16_from_f32(r0) | ((uint32_t) bf16_from_f32(r1) << 16);
 #endif
 }
 

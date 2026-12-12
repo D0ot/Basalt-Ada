@@ -1436,7 +1436,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
                                                              float* gate, float* up, float* out, unsigned int* sync) {
     __shared__ DmShared sm;
     const int tid = threadIdx.x;
-    const int ng = plan->counts[0];
+    const int raw_ng = plan->counts[0];
+    const int ng = raw_ng <= kDmCap ? raw_ng : kDmCap;
     for (int i = tid; i <= ng; i += kDmThreads) {
         sm.start[i] = plan->start[i];
         if (i < ng) sm.gptr[i] = plan->ptr[i];
@@ -1447,7 +1448,11 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
     }
     if (tid == 0) sm.ng = ng;
     __syncthreads();
-    dm_experts<TG, TD>(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x);
+    bool bad = raw_ng < 0 || raw_ng > kDmCap;
+    for (int g = 0; g < ng; ++g)
+        bad |= (sm.start[g + 1] - sm.start[g] > kDmMaxEnt) || (sm.start[g + 1] < sm.start[g]) || (sm.start[g + 1] > kDmCap);
+    if (!bad)
+        dm_experts<TG, TD>(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x);
     if (dm_arrive(sync, gridDim.x, sync + 1, ng)) sync[0] = 0u;
 }
 

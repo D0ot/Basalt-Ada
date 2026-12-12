@@ -1008,8 +1008,8 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
                      int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
-        basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
+    if (rope.rot <= 0 || rope.rot > hd || rope.rot > 128 || rope.rot % 2 || (hd != 128 && hd != 256)) {
+        basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads (max 128)", rope.rot, hd);
         std::exit(1);
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
@@ -1028,8 +1028,8 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
                           int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
-        basalt::log::error("basalt", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
+    if (rope.rot <= 0 || rope.rot > 128 || rope.rot % 2) {
+        basalt::log::error("basalt", "attn_qk_prepare_bf16: a rotary width of %d (max 128)", rope.rot);
         std::exit(1);
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));

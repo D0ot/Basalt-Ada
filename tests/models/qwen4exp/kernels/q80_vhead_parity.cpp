@@ -150,20 +150,23 @@ static int run_width(int kNin, int rows, int iters) {
     ck(cudaStreamSynchronize(s), "one sync");
     {
         double max_abs = 0.0, max_scaled = 0.0;
+        size_t nonfinite = 0;
         std::vector<int> sample(planted);
         for (int r = 0; r < rows; r += 97) sample.push_back(r);
         for (int c = 0; c < kMaxT; ++c)
             for (int r : sample) {
                 const double ref = dot_ref(&hw[(size_t) r * kRb], &hxq[(size_t) c * kBpr * 36], kBpr);
-                const double e = std::fabs((double) one[(size_t) c * rows + r] - ref);
+                const double got = (double) one[(size_t) c * rows + r];
+                if (!std::isfinite(got) || !std::isfinite(ref)) { ++nonfinite; continue; }
+                const double e = std::fabs(got - ref);
                 max_abs = std::max(max_abs, e);
                 // Zero-mean Gaussian rows sum 64..80 O(0.1) block products and can cancel near 0 while carrying ~2e-6
                 // FP32 summation noise; scale by max(1, |ref|) so near-zero rows check atol and planted rows check rtol.
                 max_scaled = std::max(max_scaled, e / std::max(1.0, std::fabs(ref)));
             }
-        std::printf("native_mmvq vs CPU reference (%zu rows x %d columns): max abs %.3e, max err/max(1,|ref|) %.3e\n",
-                    sample.size(), kMaxT, max_abs, max_scaled);
-        if (max_scaled > 1e-4) fail = 1;
+        std::printf("native_mmvq vs CPU reference (%zu rows x %d columns): max abs %.3e, max err/max(1,|ref|) %.3e (nonfinite %zu)\n",
+                    sample.size(), kMaxT, max_abs, max_scaled, nonfinite);
+        if (nonfinite || !std::isfinite(max_scaled) || max_scaled > 1e-4) fail = 1;
     }
     for (int nc = 1; nc <= kMaxT; ++nc) {
         k::native_mmvq(8, w8, xq, y0, kNin, rows, nc, s);

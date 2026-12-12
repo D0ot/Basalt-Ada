@@ -417,6 +417,11 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
     }
 #endif  // the TMA path
     if (kind == 1) { basalt::log::error("basalt", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
+    if (L.n_ff <= 0 || L.n_ff > 640 || L.n_ff % 32 != 0 || cap > kDmCap) {
+        basalt::log::error("basalt", "dec_moe_vram: n_ff %lld or cap %d exceeds shared-memory bounds (n_ff<=640 mult of 32, cap<=%d)",
+                           (long long) L.n_ff, cap, kDmCap);
+        std::exit(1);
+    }
     blocks = dm_vram_pair_launch(L, false, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
     if (blocks <= 0) {
         basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);

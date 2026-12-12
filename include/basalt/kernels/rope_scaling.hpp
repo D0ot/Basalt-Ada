@@ -227,7 +227,7 @@ ROPE_SCALING_HD inline float rope_reduce_two_pi_cyc4(int32_t pos, const RopeCyc4
     const float p0 = (float) r0;
     const float p1 = (float) (r1 << 12);
     constexpr float kTwoPiHi = 0x1.921fb6p+2f;
-    constexpr float kTwoPiLo = -0x1.777a5cp-22f;
+    constexpr float kTwoPiLo = -0x1.777a5cp-23f;
 #if defined(__CUDA_ARCH__)
     float s_hi = 0.0f, s_lo = __fmul_rn((float) pos, c.tail);
     rope_acc_mod1_f32(__fmul_rn(p1, c.hi), s_hi, s_lo);

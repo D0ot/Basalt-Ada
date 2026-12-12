@@ -975,6 +975,33 @@ int main(int argc, char** argv) {
                     std::snprintf(what, sizeof what, "split route skip_xq T=%d", T);
                     report(what, l, bad_skip, (size_t) 6);
                 }
+                {   // single-launch route (mode 0) with pre-quantized inline IEEE q8_1 (skip_xq = true)
+                    h_rings[5] = K::DmRing{};
+                    std::memset(h_x + (size_t) 5 * MT * H, 0, (size_t) T * H * 4);
+                    std::memset(h_xq + 5 * xq_stride, 0, q1.size());
+                    h_words[0] = h_words[16] = 0;
+                    ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "memset");
+                    ck(cudaMemcpyAsync(d_xq2, q2.data(), q2.size(), cudaMemcpyHostToDevice, s0), "pre-fill xq m0");
+                    K::DmRouteArgs r0 = ra;
+                    r0.mode = 0; r0.skip_xq = true; r0.xq_pub = nullptr;
+                    K::dec_moe_route(r0, s0);
+                    ck(cudaStreamSynchronize(s0), "mode0 route skip_xq");
+                    K::DmPlan P2;
+                    ck(cudaMemcpy(&P2, d_plan, sizeof P2, cudaMemcpyDeviceToHost), "plan m0");
+                    const auto q3 = down((const uint8_t*) d_xq2, q1.size());
+                    size_t bad_m0 = std::memcmp(P.counts, P2.counts, sizeof P.counts) != 0;
+                    for (int g = 0; g <= P.counts[0]; ++g)
+                        bad_m0 += P.start[g] != P2.start[g] || (g < P.counts[0] && P.ptr[g] != P2.ptr[g]);
+                    for (int e = 0; e < P.counts[1]; ++e) bad_m0 += P.dst[e] != P2.dst[e] || P.tok[e] != P2.tok[e];
+                    for (int i = 0; i < n; ++i) bad_m0 += P.kind[i] != P2.kind[i];
+                    bad_m0 += std::memcmp(q3.data(), q2.data(), q2.size()) != 0;
+                    bad_m0 += std::memcmp(ring0.data(), h_rings + 5, ring0.size()) != 0;
+                    if (nc > 0) bad_m0 += std::memcmp(xm0.data(), h_x + (size_t) 5 * MT * H, xm0.size()) != 0;
+                    if (np > 0) bad_m0 += std::memcmp(xqm0.data(), h_xq + 5 * xq_stride, xqm0.size()) != 0;
+                    bad_m0 += h_words[0] != w0 || h_words[16] != w16;
+                    std::snprintf(what, sizeof what, "mode0 route skip_xq T=%d", T);
+                    report(what, l, bad_m0, (size_t) 6);
+                }
             }
 
             // tail: new = grouped into parts by the device plan, then dec_moe_combine reading the tiers' rows

@@ -204,7 +204,7 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
         if (mode == 5 || mode == 6) {
             const auto hq = down(q, n);
             double max_ref = 0.0, max_error = 0.0, rel_l2 = 0.0, ref_l2 = 0.0;
-            size_t batch_diff = 0;
+            size_t batch_diff = 0, nonfinite = 0;
             auto deq = [&](int plane, size_t row, int d) {
                 return mode == 6 ? dequant_nv4(plane, row, d) : dequant_q4(plane, row, d);
             };
@@ -243,7 +243,9 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
                     }
                     for (int d = 0; d < D; ++d) {
                         const double ref = sum > 0.0 ? acc[d] / sum : 0.0;
-                        const double error = ref - x[offset + d];
+                        const double val = x[offset + d];
+                        if (!std::isfinite(ref) || !std::isfinite(val)) { ++nonfinite; continue; }
+                        const double error = ref - val;
                         max_ref = std::max(max_ref, std::fabs(ref));
                         max_error = std::max(max_error, std::fabs(error));
                         ref_l2 += ref * ref;
@@ -251,11 +253,12 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
                     }
                 }
             }
-            const bool ok = batch_diff == 0 && max_error <= 1e-5 * std::max(max_ref, 1e-6);
+            const bool ok = batch_diff == 0 && nonfinite == 0 && std::isfinite(max_error) &&
+                            max_error <= 1e-5 * std::max(max_ref, 1e-6);
             if (!ok) ++g_fail;
-            std::printf("   %s CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | %s\n",
+            std::printf("   %s CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | nonfinite %zu | %s\n",
                         mode == 6 ? "NVFP4" : "Q4_0",
-                        max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff, ok ? "ok" : "FAIL");
+                        max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff, nonfinite, ok ? "ok" : "FAIL");
         }
         if (bench) {
             cudaEvent_t e0, e1;
