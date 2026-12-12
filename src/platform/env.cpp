@@ -96,10 +96,23 @@ bool parse_i64_strict(std::string_view raw, int64_t& out) {
 
 bool parse_f64_strict(const std::string& raw, double& out) {
     if (raw.empty()) return false;
-    errno = 0;
-    char* end = nullptr;
-    const double v = std::strtod(raw.c_str(), &end);
-    if (errno == ERANGE || end != raw.c_str() + raw.size() || !std::isfinite(v)) return false;
+    std::string_view s(raw);
+    if (s[0] == '+') {
+        s.remove_prefix(1);
+        if (s.empty() || s[0] == '+' || s[0] == '-') return false;
+    }
+    // Strict ASCII decimal float only (matching serve/engine/env.py; reject whitespace, hex floats, nan/inf).
+    const unsigned char first = static_cast<unsigned char>(s[0]);
+    if (!((first >= '0' && first <= '9') || first == '.' || first == '-')) return false;
+    for (char ch : s) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        if (!((uc >= '0' && uc <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-')) {
+            return false;
+        }
+    }
+    double v = 0.0;
+    const auto res = std::from_chars(s.data(), s.data() + s.size(), v, std::chars_format::general);
+    if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || !std::isfinite(v)) return false;
     out = v;
     return true;
 }
@@ -221,11 +234,12 @@ void validate_knob(const char* name, const EngineKnobSpec& spec) {
             const std::string lo = lower_ascii(*raw);
             bool b = false;
             int64_t v = 0;
-            const bool ok = lo == "a" || lo == "auto" || lo == "48k" || lo == "max" || lo == "99k" ||
-                            match_bool_token(lo, b) || (parse_i64_strict(*raw, v) && v >= 1024 && v <= 262144);
+            const bool ok = lo == "auto" || lo == "default" || lo == "a" || lo == "48k" || lo == "max" ||
+                            lo == "99k" || match_bool_token(lo, b) ||
+                            (parse_i64_strict(*raw, v) && v >= 1024 && v <= 262144);
             if (!ok && warn_once_guard(name)) {
                 basalt::log::warn("basalt env",
-                                  "invalid BASALT_DTC_TILE='%s' (expected 0/off, 1/on/max, a/auto, or bytes in [1024, 262144]); using default",
+                                  "invalid BASALT_DTC_TILE='%s' (expected auto/default, 0/off, 1/on/max/99k, a/48k, or bytes in [1024, 262144]); using default",
                                   raw->c_str());
             }
             break;
@@ -368,7 +382,8 @@ int env_dtc_tile(int default_bytes) {
     const auto raw = get_env_trimmed(kName);
     if (!raw) return default_bytes;
     const std::string lo = lower_ascii(*raw);
-    if (lo == "a" || lo == "auto" || lo == "48k") return 48 * 1024;
+    if (lo == "auto" || lo == "default") return default_bytes;
+    if (lo == "a" || lo == "48k") return 48 * 1024;
     if (lo == "max" || lo == "99k") return 99 * 1024;
     bool b = false;
     if (match_bool_token(lo, b)) return b ? (99 * 1024) : 0;
@@ -376,7 +391,7 @@ int env_dtc_tile(int default_bytes) {
     if (parse_i64_strict(*raw, v) && v >= 1024 && v <= 262144) return static_cast<int>(v);
     if (warn_once_guard(kName)) {
         basalt::log::warn("basalt env",
-                          "invalid BASALT_DTC_TILE='%s' (expected 0/off, 1/on/max, a/auto, or bytes in [1024, 262144]); using default %d",
+                          "invalid BASALT_DTC_TILE='%s' (expected auto/default, 0/off, 1/on/max/99k, a/48k, or bytes in [1024, 262144]); using default %d",
                           raw->c_str(), default_bytes);
     }
     return default_bytes;

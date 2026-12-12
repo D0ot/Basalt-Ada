@@ -597,6 +597,73 @@ class ConvertTest(unittest.TestCase):
         self.assertNotIn("per_layer_token_embd.weight", meta2["tensors"])
         self.assertTrue(verify_pack.verify(str(out_pack2), [str(full_gguf)], workers=1))
 
+    def test_verify_pack_quantized_mtp_dense_and_sections_from_mtp_gguf(self):
+        """verify_pack accepts quantized MTP tensors converted into mtp/dense under --compat-bf16 (present in both
+        mtp/dense and mtp/gguf) as well as --sections-from packs that copy mtp/gguf from a donor."""
+        from unittest import mock
+        import verify_pack
+        self.tok["vocab.json"] = json.dumps({tok: i for i, tok in enumerate(TOKENS)}).encode()
+        rng = np.random.default_rng(7)
+        q8_k = S.q8_0(rng.standard_normal((2, 32)).astype(np.float32))
+        q8_q = S.q8_0(rng.standard_normal((2, 32)).astype(np.float32))
+
+        g_donor = GGUFWriter()
+        g_donor.add("general.architecture", "qwen")
+        g_donor.add("general.name", "TinyMtp")
+        g_donor.add("qwen.block_count", 2, "u32")
+        g_donor.add("qwen.nextn_predict_layers", 1, "u32")
+        g_donor.add("tokenizer.ggml.tokens", TOKENS)
+        g_donor.add("tokenizer.chat_template", "{{ x }}")
+        g_donor.add_f32("token_embd.weight", self.embd)
+        g_donor.add_f32("per_layer_token_embd.weight", self.ple)
+        g_donor.add_f32("blk.0.ffn_gate_inp.weight", self.router)
+        for role in ("gate", "up", "down"):
+            g_donor.add_f32(f"blk.0.ffn_{role}_exps.weight", self.experts[(0, role)])
+        # MTP layer 1: blk.1.attn_k.weight is Q8_0 (converted to BF16 in mtp/dense under --compat-bf16 AND retained
+        # in mtp/gguf); blk.1.attn_q.weight is Q8_0 (lives in mtp/gguf).
+        g_donor.add_raw("blk.1.attn_k.weight", [32, 2], "Q8_0", q8_k)
+        g_donor.add_raw("blk.1.attn_q.weight", [32, 2], "Q8_0", q8_q)
+        g_donor.add_f32("blk.1.ffn_gate_inp.weight", self.router)
+        for role in ("gate", "up", "down"):
+            g_donor.add_f32(f"blk.1.ffn_{role}_exps.weight", self.experts[(1, role)])
+        donor_gguf = g_donor.write(self.t / "donor-mtp-q8.gguf")
+
+        q_arch = convert.A.for_architecture("qwen")
+        donor_pack = self.t / "donor_mtp_q8.basalt"
+        with mock.patch.object(q_arch, "mtp_layers", lambda kv: [1] if int(kv.get("qwen.nextn_predict_layers", 0)) else []), \
+                mock.patch.object(q_arch, "form_table", {**q_arch.form_table, "attn_k.weight": "BF16"}):
+            convert.convert(self.args(gguf=[str(donor_gguf)], out=str(donor_pack), mmproj=None,
+                                      no_vision=True, compat_bf16=True))
+            dm = ModelFile(str(donor_pack))
+            self.assertIn("mtp/gguf", dm.sections)
+            self.assertIn("mtp/dense", dm.sections)
+            dmeta = json.loads(dm.read("meta"))
+            self.assertIn("blk.1.attn_k.weight", dmeta.get("mtp", {}).get("tensors", {}))
+            conv_names = {r["name"] for r in (dmeta.get("conversions") or {}).get("tensors") or []}
+            self.assertIn("blk.1.attn_k.weight", conv_names)
+            self.assertTrue(verify_pack.verify(str(donor_pack), [str(donor_gguf)], workers=1))
+
+            # Now repack a trunk-only GGUF (no MTP layer) copying mtp/* (including mtp/gguf) via --sections-from.
+            g_trunk = GGUFWriter()
+            g_trunk.add("general.architecture", "qwen")
+            g_trunk.add("general.name", "TinyMtp")
+            g_trunk.add("qwen.block_count", 1, "u32")
+            g_trunk.add("tokenizer.ggml.tokens", TOKENS)
+            g_trunk.add("tokenizer.chat_template", "{{ x }}")
+            g_trunk.add_f32("token_embd.weight", self.embd)
+            g_trunk.add_f32("per_layer_token_embd.weight", self.ple)
+            g_trunk.add_f32("blk.0.ffn_gate_inp.weight", self.router)
+            for role in ("gate", "up", "down"):
+                g_trunk.add_f32(f"blk.0.ffn_{role}_exps.weight", self.experts[(0, role)])
+            trunk_only = g_trunk.write(self.t / "trunk-no-mtp.gguf")
+
+            repack = self.t / "repack_copied_mtp_gguf.basalt"
+            convert.convert(self.args(gguf=[str(trunk_only)], out=str(repack), sections_from=str(donor_pack),
+                                      mmproj=None, compat_bf16=True))
+            rm = ModelFile(str(repack))
+            self.assertIn("mtp/gguf", rm.sections)
+            self.assertTrue(verify_pack.verify(str(repack), [str(trunk_only)], workers=1))
+
     def test_checkpoint_path_takes_mtp_dense_only(self):
         run = lambda *x: subprocess.run([sys.executable, str(Path(convert.__file__)), "--sections-from", str(self.t / "b"),
                                          "--checkpoint", str(self.t), "--out", str(self.t / "o"), *x],

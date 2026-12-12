@@ -845,6 +845,35 @@ def param_end(text: str, final: bool = False, name: str | None = None) -> int:
     return fallback if final else (-2 if fallback >= 0 else -1)
 
 
+def _func_end(text: str) -> int:
+    """End index (immediately after `</function>`) of a `<function=...>` call body, walking parameters with `param_end`
+    so quoted `</function>` inside a parameter value is not split early. Returns -1 if incomplete or malformed."""
+    s = text.lstrip()
+    pos = len(text) - len(s)
+    if not s.startswith("<function="):
+        return -1
+    gt = text.find(">", pos)
+    if gt < 0:
+        return -1
+    pos = gt + 1
+    while True:
+        rest = text[pos:]
+        s = rest.lstrip()
+        pos += len(rest) - len(s)
+        if s.startswith(PARAM_START):
+            gt = text.find(">", pos)
+            if gt < 0:
+                return -1
+            end = param_end(text[gt + 1:], final=True, name=text[pos:gt].split("=", 1)[1].strip())
+            if end < 0:
+                return -1
+            pos = gt + 1 + end + len(PARAM_END)
+        elif s.startswith(FUNC_END):
+            return pos + len(FUNC_END)
+        else:
+            return -1
+
+
 def call_end(text: str, final: bool = False) -> int:
     """Where a call body ends: the `</tool_call>` after its own `</function>` (found via param_end); -1: incomplete.
     A body not in the call format ends at the first `</tool_call>`."""
@@ -1045,6 +1074,8 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     props = _tool_properties(schema)
     args = {}
     while "<parameter=" in rest:
+        if rest.lstrip().startswith(FUNC_END):
+            break
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
         pname = rest[:rest.index(">")]
         rest = rest[rest.index(">") + 1:]
@@ -1680,14 +1711,17 @@ class OutputParser(CodeTracker):
         out = self.feed("", final=True)
         if self.state == "call" and self.think_open:
             raw = self.buf
+            fn_end = _func_end(raw)
             name = raw.strip()[len("<function="):].split(">", 1)[0] if raw.strip().startswith("<function=") else ""
-            if "</function>" in raw and name:
+            if fn_end >= 0 and name:
+                body, rest = raw[:fn_end], raw[fn_end:]
                 try:
-                    call = parse_tool_call(raw, self.schemas.get(name))
+                    call = parse_tool_call(body, self.schemas.get(name))
                 except ValueError:
                     call = None
                 if call is not None:
                     if self.stream_tools:
+                        self._buf = body
                         out += self._scan(final=True)
                         out += self._close_scan()
                         if self.scall is not None:
@@ -1697,6 +1731,9 @@ class OutputParser(CodeTracker):
                     self.buf = ""
                     self._reset_scan()
                     self.state, self.lead = "content", True
+                    if rest:
+                        self.buf = rest
+                        out += self.finish()
                     return out
             k_end = raw.find(CALL_END)
             k_th = raw.find(THINK_END)

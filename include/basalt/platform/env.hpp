@@ -54,14 +54,15 @@ double env_f64_or(std::string_view primary, std::string_view legacy_fallback, do
 /// Specialized polymorphic parsers shared by kernel call sites and startup validation:
 ///   BASALT_SUB8_GY:     unset / "auto" -> -1; "0"/false/off/no -> 0; integer in [1, 128] -> N.
 int env_sub8_gy();
-///   BASALT_DTC_TILE:    unset -> default_bytes; "a"/"auto" -> 49152; "0"/false/off -> 0;
+///   BASALT_DTC_TILE:    unset / "auto" / "default" -> default_bytes; "a" / "48k" -> 49152; "0"/false/off -> 0;
 ///                       "1"/true/on/max/99k -> 101376; integer in [1024, 262144] -> bytes.
 int env_dtc_tile(int default_bytes);
 ///   BASALT_DUAL_MTP_TH: unset / "auto" -> -1.0f; "0"/false/off -> 0.0f; float in (0.0f, 0.99f] -> floor.
 float env_dual_mtp_th();
-///   BASALT_QSA_PREFILL_FP32: unset / "auto" -> default_blocks (4096); "1"/on/true/yes/fp32/tf32x3 -> 0;
-///                            "0"/off/false/no/bf16 -> INT64_MAX; positive integer <blocks> -> <blocks>.
-int64_t env_qsa_prefill_fp32(int64_t default_blocks = 4096);
+///   BASALT_QSA_PREFILL_FP32: unset / "auto" -> default_blocks (65536 = 256K tokens at idx_block=4);
+///                            "1"/on/true/yes/fp32/tf32x3 -> 0; "0"/off/false/no/bf16 -> INT64_MAX;
+///                            positive integer <blocks> -> <blocks>.
+int64_t env_qsa_prefill_fp32(int64_t default_blocks = 65536);
 
 template <typename Enum>
 struct EnvEnumEntry {

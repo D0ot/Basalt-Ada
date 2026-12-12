@@ -128,6 +128,43 @@ class CallInsideTheThinking(unittest.TestCase):
                 self.assertEqual([c.name for c in calls(evs)], ["bash"])
                 self.assertEqual(joined(evs, "reasoning"), "I will use <tool_call> here\n")
 
+    def test_missing_close_tag_inside_thinking_preserves_answer_and_subsequent_calls(self):
+        # 1) Inline call inside <think> omits </tool_call>, followed by </think> and the final answer.
+        text1 = (
+            f"Let me check.\n{CALL_START}\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+            "</think>\n\nThe answer is 42."
+        )
+        for stream_tools in (False, True):
+            for width in WIDTHS:
+                with self.subTest(case="answer", stream_tools=stream_tools, width=width):
+                    p, evs = parse(text1, width, stream_tools=stream_tools)
+                    self.assertEqual(joined(evs, "reasoning"), "Let me check.\n")
+                    self.assertEqual([c.name for c in calls(evs)], ["bash"])
+                    self.assertEqual(calls(evs)[0].arguments, {"command": "ls"})
+                    self.assertEqual(joined(evs, "content"), "The answer is 42.")
+                    self.assertFalse(p.think_open)
+
+        # 2) Two </tool_call>-less inline calls inside <think> must remain distinct without merging parameters.
+        tools2 = [
+            {"name": "a", "parameters": {"properties": {"x": {"type": "integer"}}}},
+            {"name": "b", "parameters": {"properties": {"y": {"type": "integer"}}}},
+        ]
+        text2 = (
+            f"plan\n{CALL_START}\n<function=a>\n<parameter=x>1</parameter>\n</function>\n"
+            f"{CALL_START}\n<function=b>\n<parameter=y>2</parameter>\n</function>"
+        )
+        for stream_tools in (False, True):
+            for width in WIDTHS:
+                with self.subTest(case="two_calls", stream_tools=stream_tools, width=width):
+                    p = OutputParser(thinking=True, tools=tools2, stream_tools=stream_tools)
+                    evs = []
+                    for i in range(0, len(text2), width):
+                        evs += p.feed(text2[i:i + width])
+                    evs += p.finish()
+                    cs = calls(evs)
+                    self.assertEqual([(c.name, c.arguments) for c in cs], [("a", {"x": 1}), ("b", {"y": 2})])
+                    self.assertEqual(joined(evs, "reasoning"), "plan\n")
+
 
 class ReplyThatEndsInItsCall(unittest.TestCase):
     """The reply the log captured: thinking, its call, the turn's end. One pass, one call, no second generation."""

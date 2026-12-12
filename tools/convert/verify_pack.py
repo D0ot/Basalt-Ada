@@ -137,7 +137,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             bad(f"{loc[0]} holds {name}, which the source does not have")
             return
         have = where.setdefault(name, [])
-        if have and {have[0][0], loc[0]} not in ({"dense", "gguf"}, {"mtp/dense", "gguf"}):
+        if have and {have[0][0], loc[0]} not in ({"dense", "gguf"}, {"mtp/dense", "gguf"}, {"mtp/dense", "mtp/gguf"}):
             bad(f"{name} is stored twice ({have[0][0]} and {loc[0]})")
         else:
             have.append(loc)
@@ -199,8 +199,18 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
+    mtp_gguf_copied = "mtp/gguf" in copied
+    mtp_gguf_size = m.section("mtp/gguf")[1] if "mtp/gguf" in m.sections else -1
     for name, e in ((meta.get("mtp") or {}).get("tensors") or {}).items():
-        place(name, (e.get("section", "mtp/gguf"), e["offset"], e["bytes"], e))
+        sec_name = e.get("section", "mtp/gguf")
+        off, ln = e["offset"], e["bytes"]
+        if mtp_gguf_copied and sec_name == "mtp/gguf":
+            if off % TENSOR_ALIGN:
+                bad(f"{name}: offset {off} in mtp/gguf is not 4096 aligned")
+            if off < 0 or ln < 0 or off + ln > mtp_gguf_size:
+                bad(f"{name}: ({off}+{ln}) lies outside mtp/gguf ({mtp_gguf_size} bytes)")
+            continue
+        place(name, (sec_name, off, ln, e))
     if no_ple and "per_layer_token_embd.weight" in meta["tensors"]:
         bad("meta.ple.embedded is False, yet per_layer_token_embd.weight is present in meta.tensors")
     omitted = {"per_layer_token_embd.weight"} if no_ple else set()
@@ -232,8 +242,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             e = loc[3]
             if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
-            if loc[0] in ("gguf", "mtp/gguf") and loc[1] % TENSOR_ALIGN:
-                bad(f"{name}: offset {loc[1]} in {loc[0]} is not 4096 aligned")
+            if loc[0] in ("gguf", "mtp/gguf"):
+                sec_sz = m.section(loc[0])[1] if loc[0] in m.sections else -1
+                if loc[1] % TENSOR_ALIGN:
+                    bad(f"{name}: offset {loc[1]} in {loc[0]} is not 4096 aligned")
+                if loc[1] < 0 or loc[2] < 0 or loc[1] + loc[2] > sec_sz:
+                    bad(f"{name}: ({loc[1]}+{loc[2]}) lies outside {loc[0]} ({sec_sz} bytes)")
 
     # bytes: one task per tensor
     def pack_bytes_hash(name, loc):

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 from typing import Mapping, Sequence, TypeVar
 
@@ -15,6 +16,8 @@ T = TypeVar("T")
 _TRUE_TOKENS = frozenset({"1", "true", "yes", "on", "y", "t"})
 _FALSE_TOKENS = frozenset({"0", "false", "no", "off", "n", "f"})
 _AUTO_TOKENS = frozenset({"auto", "default", "-1"})
+_INT_RE = re.compile(r"^[+-]?(?:[0-9]+|0[xX][0-9a-fA-F]+)$")
+_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 _WARNED: set[str] = set()
 
 
@@ -85,18 +88,17 @@ def env_int(
     raw = get_env_trimmed(name, environ)
     if raw is None:
         return default
-    s = raw
-    neg = False
-    if s[0] in "+-":
-        neg = s[0] == "-"
-        s = s[1:]
-    base = 10
-    if s.startswith(("0x", "0X")):
-        base = 16
-        s = s[2:]
-    ok = bool(s) and s[0] not in "+-" and "_" not in s
+    ok = _INT_RE.fullmatch(raw) is not None
     val = default
     if ok:
+        s = raw
+        neg = False
+        if s[0] in "+-":
+            neg = s[0] == "-"
+            s = s[1:]
+        base = 16 if s.startswith(("0x", "0X")) else 10
+        if base == 16:
+            s = s[2:]
         try:
             mag = int(s, base)
             val = -mag if neg else mag
@@ -121,7 +123,7 @@ def env_float(
     raw = get_env_trimmed(name, environ)
     if raw is None:
         return default
-    ok = "_" not in raw
+    ok = _FLOAT_RE.fullmatch(raw) is not None
     val = default
     if ok:
         try:

@@ -44,9 +44,18 @@ class EnvParserTests(unittest.TestCase):
         self.assertEqual(env_tristate("T", -1, {"T": "false"}), 0)
         self.assertEqual(env_tristate("T", -1, {"T": "on"}), 1)
         self.assertEqual(env_int("M", 0, 0, 1024, {"M": "0x3f"}), 63)
+        self.assertEqual(env_int("M", 0, -100, 100, {"M": "-0x3f"}), -63)
+        self.assertEqual(env_int("M", 0, 0, 1024, {"M": "007"}), 7)
         self.assertEqual(env_int("M", 9, 0, 1024, {"M": "12abc"}), 9)
+        for bad_int in ("- -5", "+ -5", "+ 5", "0x 10", "1_000", "\u0661\u0662"):
+            reset_env_warnings_for_testing()
+            self.assertEqual(env_int("BAD_I", -999, -100, 100, {"BAD_I": bad_int}), -999, bad_int)
         self.assertAlmostEqual(env_float("F", 0.1, 0.0, 1.0, {"F": "0.75"}), 0.75)
+        self.assertAlmostEqual(env_float("F", 0.1, 0.0, 1.0, {"F": "+.5"}), 0.5)
         self.assertAlmostEqual(env_float("F", 0.1, 0.0, 1.0, {"F": "nan"}), 0.1)
+        for bad_f in ("1.5\x0b", "\x0b1.5", "inf", "-inf", "0x1p2", "1_0.5", "\u0661.\u0665"):
+            reset_env_warnings_for_testing()
+            self.assertAlmostEqual(env_float("BAD_F", -999.0, -100.0, 100.0, {"BAD_F": bad_f}), -999.0, msg=bad_f)
         self.assertEqual(env_enum("H", "listed", [("listed", "listed"), ("whole", "whole")], {"H": "WHOLE"}), "whole")
 
     def test_child_env_distinguishes_cli_vision_cpu_from_user_env(self) -> None:

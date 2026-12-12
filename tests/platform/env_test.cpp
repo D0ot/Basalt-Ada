@@ -78,9 +78,17 @@ int main() {
     // 5. Floating-point parsing.
     set_env(kVar, "0.45");
     check(std::fabs(env_f64(kVar, 0.1, 0.0, 1.0) - 0.45) < 1e-9, "env_f64 parses finite float");
+    set_env(kVar, "+0.5");
+    check(std::fabs(env_f64(kVar, 0.1, 0.0, 1.0) - 0.5) < 1e-9, "env_f64 accepts leading plus");
     set_env(kVar, "nan");
     env_bump_epoch_for_testing();
     check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.25) < 1e-9, "env_f64 rejects NaN");
+    set_env(kVar, "\x0b" "0.5");
+    env_bump_epoch_for_testing();
+    check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.25) < 1e-9, "env_f64 rejects leading vertical tab");
+    set_env(kVar, "0x1p-1");
+    env_bump_epoch_for_testing();
+    check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.25) < 1e-9, "env_f64 rejects hex float");
 
     // 6. Enum parsing.
     set_env(kVar, "WHOLE");
@@ -97,6 +105,12 @@ int main() {
     check(env_sub8_gy() == 16, "BASALT_SUB8_GY=16 -> 16");
     unset_env("BASALT_SUB8_GY");
 
+    set_env("BASALT_DTC_TILE", "auto");
+    check(env_dtc_tile(0) == 0 && env_dtc_tile(99 * 1024) == 99 * 1024,
+          "BASALT_DTC_TILE=auto preserves hardware default_bytes (0 on 4070, 99 KiB on sm_90+)");
+    set_env("BASALT_DTC_TILE", "default");
+    check(env_dtc_tile(0) == 0 && env_dtc_tile(48 * 1024) == 48 * 1024,
+          "BASALT_DTC_TILE=default preserves hardware default_bytes");
     set_env("BASALT_DTC_TILE", "a");
     check(env_dtc_tile(0) == 48 * 1024, "BASALT_DTC_TILE=a -> 48 KiB");
     set_env("BASALT_DTC_TILE", "1");
@@ -113,18 +127,20 @@ int main() {
     check(std::fabs(env_dual_mtp_th() - 0.55f) < 1e-6f, "BASALT_DUAL_MTP_TH=0.55 -> 0.55f");
     unset_env("BASALT_DUAL_MTP_TH");
 
+    unset_env("BASALT_QSA_PREFILL_FP32");
+    check(env_qsa_prefill_fp32() == 65536, "BASALT_QSA_PREFILL_FP32 unset defaults to 65536 blocks (256K)");
     set_env("BASALT_QSA_PREFILL_FP32", "OFF");
-    check(env_qsa_prefill_fp32(4096) == std::numeric_limits<int64_t>::max(),
+    check(env_qsa_prefill_fp32() == std::numeric_limits<int64_t>::max(),
           "BASALT_QSA_PREFILL_FP32=OFF (uppercase) -> INT64_MAX");
     set_env("BASALT_QSA_PREFILL_FP32", "  BF16 ");
-    check(env_qsa_prefill_fp32(4096) == std::numeric_limits<int64_t>::max(),
+    check(env_qsa_prefill_fp32() == std::numeric_limits<int64_t>::max(),
           "BASALT_QSA_PREFILL_FP32='  BF16 ' -> INT64_MAX");
     set_env("BASALT_QSA_PREFILL_FP32", "FP32");
-    check(env_qsa_prefill_fp32(4096) == 0, "BASALT_QSA_PREFILL_FP32=FP32 (uppercase) -> 0");
+    check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=FP32 (uppercase) -> 0");
     set_env("BASALT_QSA_PREFILL_FP32", "YES");
-    check(env_qsa_prefill_fp32(4096) == 0, "BASALT_QSA_PREFILL_FP32=YES -> 0");
+    check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=YES -> 0");
     set_env("BASALT_QSA_PREFILL_FP32", "2048");
-    check(env_qsa_prefill_fp32(4096) == 2048, "BASALT_QSA_PREFILL_FP32=2048 -> 2048");
+    check(env_qsa_prefill_fp32() == 2048, "BASALT_QSA_PREFILL_FP32=2048 -> 2048");
     unset_env("BASALT_QSA_PREFILL_FP32");
 
     // 8. Runtime latching invariance (EnvLatch & PerDeviceEnvLatch) + explicit test epoch refresh.
@@ -153,6 +169,12 @@ int main() {
     unset_env(kVar);
     unset_env("BASALT_DEC_MOE_GLUE");
     unset_env("BASALT_HC8_FFN_Q8");
+    unset_env("BASALT_BF16_MMA");
+    unset_env("BASALT_QSA_DEC_TC");
+    unset_env("BASALT_NVFP4_VBIAS");
+    unset_env("BASALT_VISION_CPU");
+    unset_env("_BASALT_INTERNAL_VISION_CPU");
+    unset_env("BASALT_API_KEY");
     env_bump_epoch_for_testing();
     const std::string clean = active_engine_env_overrides();
     set_env("BASALT_DEC_MOE_GLUE", "0");
