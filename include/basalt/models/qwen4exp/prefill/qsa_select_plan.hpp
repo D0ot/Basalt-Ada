@@ -69,7 +69,8 @@ struct QsaPrefillSelectPlan {
 
 inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t max_blocks, int64_t tp_nbid,
                                                     uint64_t tp_bytes, bool idx_fp8, bool bf16_ready,
-                                                    int64_t fp32_threshold_blocks) noexcept {
+                                                    int64_t fp32_threshold_blocks,
+                                                    int64_t l2_cache_bytes = 36ll << 20) noexcept {
     namespace tp = basalt::kernels::two_pass;
     QsaPrefillSelectPlan p;
     p.sel_win = std::max<int64_t>(1, sel_batch);
@@ -81,10 +82,11 @@ inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t m
     const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
     p.sel_stride = cols;
 
-    // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select,
-    // even when `layout.cpp` widens `sel_batch` (e.g. 2048 at T=2048) inside the shared MoE scratch region at 512K-1M.
-    constexpr int64_t kWindowScoreBytes = 24ll << 20;
-    const int64_t max_rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4));
+    // Size one sub-batch's FP32 scores to 2/3 of the card's actual L2 cache (clamped to [8 MiB, 48 MiB]; 24 MiB on
+    // RTX 4070's 36 MiB L2) so scores stay L2-resident between scoring and Top-K select without hardcoding one SKU.
+    const int64_t window_score_bytes =
+        (l2_cache_bytes > 0) ? std::clamp<int64_t>((l2_cache_bytes * 2) / 3, 8ll << 20, 48ll << 20) : (24ll << 20);
+    const int64_t max_rows = std::min((sel_batch * max_blocks) / cols, window_score_bytes / (cols * 4));
     const int64_t min_win = std::min<int64_t>(256, p.sel_win);
     int64_t target_win = std::clamp<int64_t>((max_rows / 256) * 256, min_win, 4096);
     const bool may_use_two_pass = !p.force_3x && (idx_fp8 || !bf16_ready) && (tp_nbid + 1 >= tp::kMinBlocks);

@@ -17,6 +17,7 @@
 #include "basalt/platform/env.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <exception>
 #include <string>
@@ -107,9 +108,23 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // Reach-sized rows across all scorers (BF16 MMA, 3xTF32, and FP8): the scores scratch (sel_batch rows of max_blocks)
     // holds proportionally more queries per call at shorter depths so scores stay in L2 between scoring and partitioned
     // radix Top-K, while deep 512K-1M `--qsa-idx fp32` chunks (>256K tokens by default) automatically upgrade to 3xTF32.
+    static std::atomic<int> l2_cache_by_dev[64] = {};
+    int dev_ord = 0;
+    if (cudaGetDevice(&dev_ord) != cudaSuccess || dev_ord < 0 || dev_ord >= 64) {
+        cudaGetLastError();
+        dev_ord = 0;
+    }
+    int dev_l2_bytes = l2_cache_by_dev[dev_ord].load(std::memory_order_relaxed);
+    if (dev_l2_bytes <= 0) {
+        if (cudaDeviceGetAttribute(&dev_l2_bytes, cudaDevAttrL2CacheSize, dev_ord) != cudaSuccess || dev_l2_bytes <= 0) {
+            cudaGetLastError();
+            dev_l2_bytes = 36 << 20;
+        }
+        l2_cache_by_dev[dev_ord].store(dev_l2_bytes, std::memory_order_relaxed);
+    }
     const QsaPrefillSelectPlan sel_plan = plan_qsa_prefill_select(
         m.sel_batch, m.max_blocks, tp_nbid, tp_bytes, st.idx_fp8,
-        basalt::kernels::qsa_block_scores_bf16_ready(s), fp32_thr_blocks);
+        basalt::kernels::qsa_block_scores_bf16_ready(s), fp32_thr_blocks, (int64_t) dev_l2_bytes);
     const int64_t sel_win = sel_plan.sel_win, sel_stride = sel_plan.sel_stride;
     const bool force_3x = sel_plan.force_3x;
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {

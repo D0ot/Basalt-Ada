@@ -101,6 +101,12 @@ void test_qsa_prefill_select_plan() {
         const auto p_fp32 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tp_bytes, /*idx_fp8=*/false,
                                                     /*bf16_ready=*/true, kAutoFp32Blocks);
         check(p_fp32.force_3x && p_fp32.sel_win == 256, "1M FP32 3xTF32 also shrinks widened sel_batch=2048 down to 256");
+
+        // Dynamic L2 cache derivation: 72 MiB L2 (48 MiB 2/3 window) doubles 1M sel_win from 256 to 512, while
+        // 36 MiB L2 (RTX 4070) preserves exact 24 MiB -> 256-row window.
+        const auto p_72m = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tp_bytes, /*idx_fp8=*/false,
+                                                   /*bf16_ready=*/true, kAutoFp32Blocks, 72ll << 20);
+        check(p_72m.sel_win == 512, "72 MiB L2 derives 48 MiB score budget and widens 1M sel_win to 512");
     }
 }
 
