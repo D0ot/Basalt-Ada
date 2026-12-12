@@ -1831,6 +1831,17 @@ class ProcessEngine:
             s = (self.__dict__.get("thread_slot") or {}).get(tid)
         return s if isinstance(s, int) and 0 <= s < self.batch else None
 
+    def clear_thread_slot(self, tid: int | None) -> None:
+        """Drop `tid` from `thread_slot` after a request finishes so finished threads cannot leak or poison recycled tids."""
+        if tid is None:
+            return
+        lock = self.__dict__.get("slot_cv")
+        if lock is not None:
+            with lock:
+                (self.__dict__.get("thread_slot") or {}).pop(tid, None)
+        else:
+            (self.__dict__.get("thread_slot") or {}).pop(tid, None)
+
     def slot_view(self) -> list[dict]:
         """Per batch slot: the thread whose request runs in it (None when idle) and the tokens it holds for the
         next turn."""

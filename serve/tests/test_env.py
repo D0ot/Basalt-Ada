@@ -72,6 +72,19 @@ class EnvParserTests(unittest.TestCase):
             self.assertEqual(e_usr.get("BASALT_VISION_CPU"), "1")
             self.assertNotIn("_BASALT_INTERNAL_VISION_CPU", e_usr)
 
+        with mock.patch.dict("os.environ", {"BASALT_VISION_CPU": "0"}, clear=True):
+            e_override = child_env(cfg)
+            self.assertEqual(e_override.get("BASALT_VISION_CPU"), "1")
+            self.assertEqual(e_override.get("_BASALT_INTERNAL_VISION_CPU"), "1")
+
+        reset_env_warnings_for_testing()
+        buf = io.StringIO()
+        with mock.patch("sys.stderr", buf), mock.patch.dict("os.environ", {"BASALT_VISION_CPU": "bogus"}, clear=True):
+            e_bad = child_env(cfg)
+            self.assertEqual(e_bad.get("BASALT_VISION_CPU"), "1")
+            self.assertEqual(e_bad.get("_BASALT_INTERNAL_VISION_CPU"), "1")
+        self.assertEqual(buf.getvalue().count("basalt env: warning:"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

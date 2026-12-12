@@ -612,6 +612,8 @@ class EveryOption(unittest.TestCase):
         self.assertEqual(known, set(flags))
         for flag, takes_value in flags.items():
             if flag in ("--help", "--version"):            # the server/CLI answers help and version directly
+                with self.assertRaisesRegex(ValueError, "cannot be forwarded to the engine child"):
+                    check_engine_flags([flag], known, "cli")
                 continue
             if flag[2:] in server:                         # the server's own: --model, --vision, ...
                 with self.assertRaises(ValueError, msg=flag):

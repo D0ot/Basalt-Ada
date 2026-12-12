@@ -343,6 +343,7 @@ Flow Request::restore() {
             in_live = true;
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
+            from_disk = false;
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming_lent = runtime_.conversations->shares_start_only(again);

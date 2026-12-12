@@ -2151,6 +2151,9 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                    clear_slot = getattr(self.engine, "clear_thread_slot", None)
+                    if callable(clear_slot):
+                        clear_slot(st.get("thread"))
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)

@@ -318,6 +318,34 @@ class ReplyThatEndsInItsCall(unittest.TestCase):
             svc.live_reqs.pop(id(st_b))
         self.assertEqual((sa, sb), (1, 0))
 
+    def test_clear_thread_slot_cleans_up_after_request_completion(self):
+        import threading
+        from serve.engine.process import ProcessEngine
+
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng.batch = 2
+        eng.slot_cv = threading.Condition()
+        eng.slot_thread = [None, None]
+        eng.slot_owner = {}
+        eng.thread_slot = {}
+        tid = threading.get_ident()
+        with eng.slot_cv:
+            eng.claim_slot(1, "sess")
+        self.assertEqual(eng.slot_of_thread(tid), 1)
+        eng.clear_thread_slot(tid)
+        self.assertIsNone(eng.slot_of_thread(tid))
+        self.assertNotIn(tid, eng.thread_slot)
+
+        tok = ByteTokenizer()
+        mock_eng = MockEngine(tok, "ok")
+        mock_eng.batch = 2
+        cleared = []
+        mock_eng.slot_of_thread = lambda t: 0
+        mock_eng.clear_thread_slot = lambda t: cleared.append(t)
+        svc = Service(mock_eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        list(svc.run(tok.encode("hi"), False, None, 4, {}, threading.Event()))
+        self.assertEqual(cleared, [threading.get_ident()])
+
 
 if __name__ == "__main__":
     unittest.main()

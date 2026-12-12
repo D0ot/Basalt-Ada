@@ -648,11 +648,12 @@ def child_env(cfg: dict) -> dict:
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
-    user_set_vis_cpu = bool((env.get("BASALT_VISION_CPU") or "").strip())
-    if (cfg.get("vision") or {}).get("in_engine") and (cfg["vision"].get("mode") == "cpu" or env_bool("BASALT_VISION_CPU", False, env)):
-        if not user_set_vis_cpu:
-            env["_BASALT_INTERNAL_VISION_CPU"] = "1"
-        env["BASALT_VISION_CPU"] = "1"
+    if (cfg.get("vision") or {}).get("in_engine"):
+        user_enabled = env_bool("BASALT_VISION_CPU", False, env)
+        if cfg["vision"].get("mode") == "cpu" or user_enabled:
+            if not user_enabled:
+                env["_BASALT_INTERNAL_VISION_CPU"] = "1"
+            env["BASALT_VISION_CPU"] = "1"
     return env
 
 

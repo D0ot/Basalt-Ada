@@ -163,6 +163,8 @@ if __name__ == "__main__":
     ap.add_argument("--role", default="assistant", choices=["assistant", "other", "all"]); ap.add_argument("--boot", type=int, default=2000)
     ap.add_argument("--smoke", action="store_true", help="only the fixed smoke slice of conversations (common.smoke_convs); test files must cover exactly those"); ap.add_argument("--json"); ap.add_argument("--basalt", nargs="+", help="Basalt --ppl-out files, one per conversation, instead of test.bin"); ap.add_argument("--basalt-vocab", type=int, default=0, help="n_vocab for binary (score_top=0) files"); a = ap.parse_args()
     from common import smoke_convs
+    if a.smoke:
+        _require_safetensors()
     sel = smoke_convs(load_file(a.ref)["conv_off"]) if a.smoke else None
     d = load_basalt(a.ref, a.basalt, a.basalt_vocab, sel) if a.basalt else load(a.ref, a.test, sel); pr = per_row(d)
     mask = {"assistant": d["role"] == 1, "other": d["role"] == 2, "all": d["role"] > 0}[a.role]

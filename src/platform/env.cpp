@@ -406,13 +406,18 @@ float env_dual_mtp_th() {
     bool b = true;
     if (match_bool_token(lo, b) && !b) return 0.0f;
     double v = 0.0;
-    if (parse_f64_strict(*raw, v) && v > 0.0 && v <= 0.99) return static_cast<float>(v);
-    if (parse_f64_strict(*raw, v) && v > 0.99 && v <= 1.0) {
-        if (warn_once_guard(kName)) {
-            basalt::log::warn("basalt env",
-                              "BASALT_DUAL_MTP_TH='%s' exceeds 0.99; clamping to 0.99", raw->c_str());
+    if (parse_f64_strict(*raw, v)) {
+        if (v == 0.0) return 0.0f;
+        if (v > 0.0 && v <= 0.99) {
+            const float fv = static_cast<float>(v);
+            if (fv > 0.0f) return fv;
+        } else if (v > 0.99 && v <= 1.0) {
+            if (warn_once_guard(kName)) {
+                basalt::log::warn("basalt env",
+                                  "BASALT_DUAL_MTP_TH='%s' exceeds 0.99; clamping to 0.99", raw->c_str());
+            }
+            return 0.99f;
         }
-        return 0.99f;
     }
     if (warn_once_guard(kName)) {
         basalt::log::warn("basalt env",

@@ -324,6 +324,8 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
     for word in words:
         if word in ("--gpu", "--gpu-mode", "--gpu-share"):
             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")
+        if word in ("--version", "--help"):
+            raise ValueError(f"{where}: {word} cannot be forwarded to the engine child")
         if known is not None and word.startswith("--") and word not in known:
             raise ValueError(f"{where}: {word} is not an engine flag")
 

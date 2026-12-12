@@ -95,6 +95,14 @@ int main() {
     const auto hm = env_enum<HeadMode>(kVar, HeadMode::Listed,
                                        {{"listed", HeadMode::Listed}, {"whole", HeadMode::Whole}});
     check(hm == HeadMode::Whole, "env_enum matches case-insensitively");
+    set_env(kVar, "item20");
+    const auto big_e = env_enum<int>(
+        kVar, 0,
+        {{"item01", 1}, {"item02", 2}, {"item03", 3}, {"item04", 4}, {"item05", 5}, {"item06", 6},
+         {"item07", 7}, {"item08", 8}, {"item09", 9}, {"item10", 10}, {"item11", 11}, {"item12", 12},
+         {"item13", 13}, {"item14", 14}, {"item15", 15}, {"item16", 16}, {"item17", 17}, {"item18", 18},
+         {"item19", 19}, {"item20", 20}});
+    check(big_e == 20, "env_enum does not truncate tables beyond 16 entries");
 
     // 7. Specialized polymorphic parsers (BASALT_SUB8_GY, BASALT_DTC_TILE, BASALT_DUAL_MTP_TH).
     set_env("BASALT_SUB8_GY", "auto");
@@ -123,8 +131,14 @@ int main() {
     check(env_dual_mtp_th() == -1.0f, "BASALT_DUAL_MTP_TH=auto -> -1.0f");
     set_env("BASALT_DUAL_MTP_TH", "off");
     check(env_dual_mtp_th() == 0.0f, "BASALT_DUAL_MTP_TH=off -> 0.0f");
+    set_env("BASALT_DUAL_MTP_TH", "0.0");
+    check(env_dual_mtp_th() == 0.0f, "BASALT_DUAL_MTP_TH=0.0 -> 0.0f");
+    set_env("BASALT_DUAL_MTP_TH", "1e-50");
+    check(env_dual_mtp_th() == -1.0f, "BASALT_DUAL_MTP_TH=1e-50 (underflows float) -> auto (-1.0f)");
     set_env("BASALT_DUAL_MTP_TH", "0.55");
     check(std::fabs(env_dual_mtp_th() - 0.55f) < 1e-6f, "BASALT_DUAL_MTP_TH=0.55 -> 0.55f");
+    set_env("BASALT_DUAL_MTP_TH", "1.0");
+    check(std::fabs(env_dual_mtp_th() - 0.99f) < 1e-6f, "BASALT_DUAL_MTP_TH=1.0 clamps to 0.99f");
     unset_env("BASALT_DUAL_MTP_TH");
 
     unset_env("BASALT_QSA_PREFILL_FP32");

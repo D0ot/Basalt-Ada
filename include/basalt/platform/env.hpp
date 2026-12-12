@@ -28,6 +28,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace basalt::platform {
 
@@ -76,12 +77,12 @@ int env_enum_index(std::string_view name, int def_idx, const std::pair<std::stri
 
 template <typename Enum>
 Enum env_enum(std::string_view name, Enum def, std::initializer_list<EnvEnumEntry<Enum>> entries) {
-    std::pair<std::string_view, int> buf[16];
-    size_t n = 0;
+    std::vector<std::pair<std::string_view, int>> buf;
+    buf.reserve(entries.size());
     for (const auto& e : entries) {
-        if (n < 16) buf[n++] = {e.token, static_cast<int>(e.value)};
+        buf.emplace_back(e.token, static_cast<int>(e.value));
     }
-    const int r = detail::env_enum_index(name, static_cast<int>(def), buf, n);
+    const int r = detail::env_enum_index(name, static_cast<int>(def), buf.data(), buf.size());
     return static_cast<Enum>(r);
 }
 
