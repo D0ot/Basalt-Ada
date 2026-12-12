@@ -59,18 +59,21 @@ struct Verifier::WindowRecorder {
     // w_norm is prefetched into L2 at its end. Built for Flash-Next (2560/320) and Qwen4-35B-A3B (2048/256).
     // Auto-enabled on sm_90+ (TMA) or >=96-SM sm_89 (4090/6000 Ada); <96-SM sm_89 (4070) uses high-occupancy hc8_gr
     // inline-q8 by default unless BASALT_HC_FUSED=1 is set explicitly.
-    const bool hc_shape_ok = kernels::hc_fused_supported() && g.hc == 4 &&
-                             ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
-    const bool dec_hc = kernels::hc_fused_auto_enabled() && hc_shape_ok;
+    const bool hc_geom_ok = g.hc == 4 &&
+                            ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
+    const bool dec_hc = hc_geom_ok && kernels::hc_fused_auto_enabled() && kernels::hc_fused_supported();
     // on sm_89 (no PDL), fusing the FFN read + router on 512-expert Flash-Next delays shared_expert fork; on
     // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
     // Explicit BASALT_HC_FFN=0/1 overrides Half-1 independently of BASALT_HC_FUSED (`dec_hc`) for orthogonal A/B runs.
-    const bool dec_hc_ffn = hc_shape_ok && [] (bool hc_on, int64_t ne) {
+    // Keep hc_fused_supported() short-circuited behind enabled/requested checks so CUDA graph capture never triggers
+    // lazy dev_info() allocations on GPUs where hc_fused_init() was intentionally skipped.
+    const bool dec_hc_ffn = hc_geom_ok && [] (bool hc_on, int64_t ne) {
         static basalt::platform::EnvLatch latch([] {
             return basalt::platform::env_tristate("BASALT_HC_FFN", basalt::platform::TriState::Auto);
         });
         const auto m = latch.get();
-        if (m != basalt::platform::TriState::Auto) return m == basalt::platform::TriState::On;
+        if (m != basalt::platform::TriState::Auto)
+            return m == basalt::platform::TriState::On && kernels::hc_fused_supported();
         return hc_on && ((BASALT_CUDA_CC >= 90) || (ne != 512));
     }(dec_hc, NE);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel

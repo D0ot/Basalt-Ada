@@ -175,11 +175,38 @@ constexpr EngineKnobSpec kEngineKnobs[] = {
 };
 
 void validate_knob(const char* name, const EngineKnobSpec& spec) {
+    const auto raw = get_env_trimmed(name);
+    if (!raw) return;
     switch (spec.kind) {
-        case KnobKind::Bool: (void) env_bool(name, false); break;
+        case KnobKind::Bool: {
+            bool b = false;
+            if (!match_bool_token(lower_ascii(*raw), b) && warn_once_guard(name)) {
+                basalt::log::warn("basalt env",
+                                  "invalid boolean %s='%s' (expected 0/1/true/false/on/off/yes/no); using default",
+                                  name, raw->c_str());
+            }
+            break;
+        }
         case KnobKind::Tri: (void) env_tristate(name, TriState::Auto); break;
-        case KnobKind::Int: (void) env_i64(name, 0, spec.lo_i, spec.hi_i); break;
-        case KnobKind::Float: (void) env_f64(name, 0.0, spec.lo_f, spec.hi_f); break;
+        case KnobKind::Int: {
+            int64_t v = 0;
+            if ((!parse_i64_strict(*raw, v) || v < spec.lo_i || v > spec.hi_i) && warn_once_guard(name)) {
+                basalt::log::warn("basalt env",
+                                  "invalid integer %s='%s' (expected integer in [%lld, %lld]); using default",
+                                  name, raw->c_str(),
+                                  static_cast<long long>(spec.lo_i), static_cast<long long>(spec.hi_i));
+            }
+            break;
+        }
+        case KnobKind::Float: {
+            double v = 0.0;
+            if ((!parse_f64_strict(*raw, v) || v < spec.lo_f || v > spec.hi_f) && warn_once_guard(name)) {
+                basalt::log::warn("basalt env",
+                                  "invalid float %s='%s' (expected finite number in [%.6g, %.6g]); using default",
+                                  name, raw->c_str(), spec.lo_f, spec.hi_f);
+            }
+            break;
+        }
         case KnobKind::String: break;
         case KnobKind::Dflash2Head: {
             enum class Hm { Listed = 0, Whole = 1 };
@@ -190,7 +217,19 @@ void validate_knob(const char* name, const EngineKnobSpec& spec) {
             break;
         }
         case KnobKind::Sub8Gy: (void) env_sub8_gy(); break;
-        case KnobKind::DtcTile: (void) env_dtc_tile(0); break;
+        case KnobKind::DtcTile: {
+            const std::string lo = lower_ascii(*raw);
+            bool b = false;
+            int64_t v = 0;
+            const bool ok = lo == "a" || lo == "auto" || lo == "48k" || lo == "max" || lo == "99k" ||
+                            match_bool_token(lo, b) || (parse_i64_strict(*raw, v) && v >= 1024 && v <= 262144);
+            if (!ok && warn_once_guard(name)) {
+                basalt::log::warn("basalt env",
+                                  "invalid BASALT_DTC_TILE='%s' (expected 0/off, 1/on/max, a/auto, or bytes in [1024, 262144]); using default",
+                                  raw->c_str());
+            }
+            break;
+        }
         case KnobKind::DualMtpTh: (void) env_dual_mtp_th(); break;
         case KnobKind::QsaPrefillFp32: (void) env_qsa_prefill_fp32(); break;
     }

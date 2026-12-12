@@ -70,7 +70,8 @@ struct Pools {
     ConversationKv image(const ModelGeometry& g, bool index) const {
         ConversationKv k;
         const bool fp8 = index && st.idx_fp8;
-        k.format = qsa_kv_format(st) + (fp8 ? 32 : 0); k.cells = 12; k.page_size = 4;
+        const int vbias = (st.kv_nvfp4 && basalt::kernels::kv_nvfp4_v_bias_enabled()) ? 64 : 0;
+        k.format = qsa_kv_format(st) + (fp8 ? 32 : 0) + vbias; k.cells = 12; k.page_size = 4;
         k.heads = g.n_head_kv; k.head_dim = g.head_dim; k.idx_dim = g.idx_key_dim;
         k.pooled_rows = index ? 3 : 0;
         k.k.resize(data[0].size() / 8, 13); k.v = k.k;
@@ -151,7 +152,10 @@ void fixture(int format, int experts, bool zero_qsa, bool ple, bool idx_fp8 = fa
     if (!zero_qsa) {
         reject([](auto& s){s.kv[1].pooled.pop_back();}, "late indexer spare row corruption rejected");
         reject([](auto& s){s.kv[0].format ^= 32;}, "mismatched idx_fp8 format bit rejected before writes");
-        if (format == 4) reject([](auto& s){s.kv[0].format ^= 16;}, "mismatched nvfp4 rotation bit rejected before writes");
+        if (format == 4) {
+            reject([](auto& s){s.kv[0].format ^= 16;}, "mismatched nvfp4 rotation bit rejected before writes");
+            reject([](auto& s){s.kv[0].format ^= 64;}, "mismatched nvfp4 vbias format bit rejected before writes");
+        }
         reject([](auto& s){s.live.state_d.pop_back();}, "missing indexer spare key rejected");
         reject([](auto& s){s.live.state_e.pop_back();}, "missing indexer metadata rejected");
         ss.qsa_states = nullptr;
