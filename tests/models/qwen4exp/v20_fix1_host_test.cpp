@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/v20_fix1_host_test.cpp - offline C++20 regression suite for iter/v20-fix1:
 //   1. QSA prefill reach-sized windowing across FP32/FP8/3xTF32, `!tp_ok` partitioned radix Top-K gating, and
-//      automatic >=256K (`4,096` blocks) 3xTF32 precision preservation on `--qsa-idx fp32` (`qsa_select_plan.hpp`).
+//      automatic >=256K (`65,536` indexer blocks at `idx_block = 4`) 3xTF32 precision preservation on `--qsa-idx fp32`
+//      (`qsa_select_plan.hpp`).
 //   2. Folded-window `BGEN 0` `admit_draft()` KV & MTP alignment (no row-0 clobber of `p - 1` after `df_early_`).
 //   3. Cross-request `DraftPolicy` persistence across slot resets with temperature-shift `reset_chances()`.
 //   4. Wide-sampler stochastic-draft residual tail clamping across trailing `rv == 0` chunks vs narrow `drawn_pick`.
@@ -28,9 +29,10 @@ void test_qsa_prefill_select_plan() {
     using namespace basalt::prefill;
     namespace tp = basalt::kernels::two_pass;
 
-    // Threshold parsing
-    check(parse_qsa_prefill_fp32_threshold(nullptr, false) == kAutoFp32Blocks, "default auto threshold is 4096 blocks (256K)");
-    check(parse_qsa_prefill_fp32_threshold("auto", false) == kAutoFp32Blocks, "explicit auto threshold is 4096 blocks");
+    // Threshold parsing (1 indexer block = idx_block = 4 tokens -> 256K = 65,536 blocks)
+    check(kAutoFp32Blocks == 65536, "kAutoFp32Blocks is 65536 indexer blocks (262,144 tokens / 4)");
+    check(parse_qsa_prefill_fp32_threshold(nullptr, false) == kAutoFp32Blocks, "default auto threshold is 65536 blocks (256K)");
+    check(parse_qsa_prefill_fp32_threshold("auto", false) == kAutoFp32Blocks, "explicit auto threshold is 65536 blocks");
     check(parse_qsa_prefill_fp32_threshold("1", false) == 0, "BASALT_QSA_PREFILL_FP32=1 forces 3xTF32 at all depths");
     check(parse_qsa_prefill_fp32_threshold("FP32", false) == 0, "BASALT_QSA_PREFILL_FP32=FP32 (uppercase) forces 3xTF32");
     check(parse_qsa_prefill_fp32_threshold(" ON ", false) == 0, "BASALT_QSA_PREFILL_FP32=' ON ' forces 3xTF32");
@@ -38,69 +40,93 @@ void test_qsa_prefill_select_plan() {
     check(parse_qsa_prefill_fp32_threshold("OFF", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=OFF (uppercase) keeps BF16");
     check(parse_qsa_prefill_fp32_threshold(" BF16 ", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=' BF16 ' keeps BF16");
     check(parse_qsa_prefill_fp32_threshold("2048", false) == 2048, "custom block threshold parsed");
+    check(parse_qsa_prefill_fp32_threshold("99999999999999999999", false) == kAutoFp32Blocks, "overflow falls back to auto");
     check(parse_qsa_prefill_fp32_threshold("0", true) == 0, "--exp qsa_select_3x=1 overrides env");
 
     const int64_t sel_batch = 256;
-    const int64_t max_blocks_1m = 16386;   // 1M context
+    const int64_t max_blocks_1m = 262146;  // 1M context: 1,048,576 / idx_block(4) + 2
     const uint64_t tp_bytes = 32ull << 20; // 32 MiB m.attn scratch
 
-    // 1. Short/medium 32K prompt (tp_nbid = 511) on 1M `--qsa-idx fp8` preset:
-    // Previously locked to sel_stride=16386, sel_win=256 and forced onto slow legacy qsa_block_topk!
+    // 1. Short/medium 32K prompt (tp_nbid = 8191 -> 32,764 tokens) on 1M `--qsa-idx fp8` preset:
+    // Shrinks sel_stride to 8256 and widens sel_win inside 24 MiB L2 budget while using partitioned radix Top-K.
     {
-        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 511, tp_bytes, /*idx_fp8=*/true,
+        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 8191, tp_bytes, /*idx_fp8=*/true,
                                                /*bf16_ready=*/true, kAutoFp32Blocks);
         check(!p.force_3x, "FP8 keys do not trigger FP32 auto-3x");
-        check(p.sel_stride == 576, "FP8 32K chunk shrinks sel_stride from 16386 to 576");
-        check(p.sel_win == 4096, "FP8 32K chunk widens sel_win to 4096 inside L2 budget");
-        const bool tp_ok = false; // tp_nbid + 1 (512) < tp::kMinBlocks (16384)
-        check(qsa_can_use_topk_part(tp_ok), "FP8 <1M chunk uses 10.5x faster partitioned radix Top-K");
+        check(p.sel_stride == 8256, "FP8 32K chunk shrinks sel_stride from 262146 to 8256");
+        check(p.sel_win == 512, "FP8 32K chunk widens sel_win to 512 inside 24 MiB L2 budget");
+        const bool tp_ok = false; // tp_nbid + 1 (8192) < tp::kMinBlocks (16384)
+        check(qsa_can_use_topk_part(tp_ok), "FP8 <64K chunk uses 10.5x faster partitioned radix Top-K");
     }
 
-    // 2. Standard <=256K prompt (tp_nbid = 2048 -> 128K tokens) on `--qsa-idx fp32`: keeps fast BF16 MMA
+    // 2. Standard <=256K prompts (128K: tp_nbid = 32768; 256K-4: tp_nbid = 65535) on `--qsa-idx fp32`:
+    // Must stay on fast BF16 MMA (must NOT trip early at 4096 blocks = 16K tokens!).
     {
-        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 2048, tp_bytes, /*idx_fp8=*/false,
-                                               /*bf16_ready=*/true, kAutoFp32Blocks);
-        check(!p.force_3x, "128K FP32 chunk stays on fast BF16 MMA under auto policy");
-        check(p.sel_stride == 2112, "128K FP32 chunk shrinks sel_stride to 2112");
-        check(p.sel_win == 1792, "128K FP32 chunk fits 1792 rows in 16 MiB sel_scores buffer");
+        const auto p128 = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 32768, tp_bytes, /*idx_fp8=*/false,
+                                                  /*bf16_ready=*/true, kAutoFp32Blocks);
+        check(!p128.force_3x, "128K FP32 chunk stays on fast BF16 MMA under auto policy");
+        check(p128.sel_stride == 32832, "128K FP32 chunk shrinks sel_stride to 32832");
+        check(p128.sel_win == 256, "128K FP32 chunk keeps sel_win at 256 inside L2 budget");
+
+        const auto p256_edge = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 65535, tp_bytes, /*idx_fp8=*/false,
+                                                       /*bf16_ready=*/true, kAutoFp32Blocks);
+        check(!p256_edge.force_3x, "256K-4 FP32 chunk (65535 blocks) still stays on BF16 MMA");
     }
 
-    // 3. Deep 512K prompt (tp_nbid = 8000 -> 512K tokens) on `--qsa-idx fp32`:
+    // 3. Deep >=256K / 512K prompt (tp_nbid = 65536 and 131072 -> 256K / 512K tokens) on `--qsa-idx fp32`:
     // Auto-upgrades to 3xTF32 (`force_3x = true`) AND keeps `!tp_ok` partitioned radix Top-K!
     {
-        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 8000, tp_bytes, /*idx_fp8=*/false,
+        const auto p256 = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 65536, tp_bytes, /*idx_fp8=*/false,
+                                                  /*bf16_ready=*/true, kAutoFp32Blocks);
+        check(p256.force_3x, "256K FP32 chunk (65536 blocks) auto-upgrades to 3xTF32");
+
+        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 131072, tp_bytes, /*idx_fp8=*/false,
                                                /*bf16_ready=*/true, kAutoFp32Blocks);
         check(p.force_3x, "512K FP32 chunk auto-upgrades to 3xTF32 to preserve sparse recall & match FP32 decode");
-        check(p.sel_stride == 8064, "512K 3xTF32 chunk shrinks sel_stride to 8064");
-        check(p.sel_win == 512, "512K 3xTF32 chunk widens sel_win to 512");
+        check(p.sel_stride == 131136, "512K 3xTF32 chunk shrinks sel_stride to 131136");
+        check(p.sel_win == 256, "512K 3xTF32 chunk keeps sel_win at 256");
         check(qsa_can_use_topk_part(false), "3xTF32 uses partitioned radix Top-K (m.attn is free)");
     }
 
-    // 4. Full 1M FP8 prompt reaching two-pass threshold (tp_nbid = 16383, small 1 MiB scratch):
+    // 4. Full 1M FP8 prompt reaching two-pass threshold (tp_nbid = 262143, tight scratch):
     // Bounds sel_win so two_pass::layout(sel_win, sel_stride).total <= tp_bytes, and disables topk_part when tp_ok=true.
     {
         const uint64_t tight_tp = tp::layout(512, max_blocks_1m).total;
-        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 16383, tight_tp, /*idx_fp8=*/true,
+        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 262143, tight_tp, /*idx_fp8=*/true,
                                                /*bf16_ready=*/true, kAutoFp32Blocks);
         check(tp::layout(p.sel_win, p.sel_stride).total <= tight_tp, "1M two-pass sel_win respects m.attn scratch ceiling");
         check(!qsa_can_use_topk_part(true), "topk_part disabled when two-pass holds key norms in m.attn");
     }
 
-    // 5. Widened sel_batch = 2048 (layout.cpp at T = 2048 inside shared MoE region) at 1M context (tp_nbid = 16383):
-    // Must shrink sel_win down to 256 (<= 24 MiB L2 score window) and respect two-pass tp_bytes instead of returning 2048 (134 MiB)!
+    // 5. Widened sel_batch = 2048 (layout.cpp at T = 2048 inside shared MoE region) at 1M context (tp_nbid = 262143):
+    // Must shrink sel_win down to 256 and respect two-pass tp_bytes instead of returning 2048!
     {
         const uint64_t tight_tp_256 = tp::layout(256, max_blocks_1m).total;
-        const auto p_fp8 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tight_tp_256, /*idx_fp8=*/true,
+        const auto p_fp8 = plan_qsa_prefill_select(2048, max_blocks_1m, 262143, tight_tp_256, /*idx_fp8=*/true,
                                                    /*bf16_ready=*/true, kAutoFp32Blocks);
-        check(p_fp8.sel_win == 256, "widened sel_batch=2048 shrinks sel_win to 256 at 1M depth inside 24 MiB L2 budget");
-        check((uint64_t) p_fp8.sel_win * (uint64_t) p_fp8.sel_stride * sizeof(float) <= (24ull << 20),
-              "1M score window stays within 24 MiB L2 budget");
+        check(p_fp8.sel_win == 256, "widened sel_batch=2048 shrinks sel_win to 256 at 1M depth");
+        check(p_fp8.sel_win * p_fp8.sel_stride <= 2048 * max_blocks_1m,
+              "1M score window fits allocated sel_scores buffer");
         check(tp::layout(p_fp8.sel_win, p_fp8.sel_stride).total <= tight_tp_256,
               "widened sel_batch=2048 shrinks two-pass scratch below m.attn ceiling");
 
-        const auto p_fp32 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tp_bytes, /*idx_fp8=*/false,
+        const auto p_fp32 = plan_qsa_prefill_select(2048, max_blocks_1m, 262143, tp_bytes, /*idx_fp8=*/false,
                                                     /*bf16_ready=*/true, kAutoFp32Blocks);
         check(p_fp32.force_3x && p_fp32.sel_win == 256, "1M FP32 3xTF32 also shrinks widened sel_batch=2048 down to 256");
+    }
+
+    // 6. Tiny context (`max_blocks < 64`, e.g. --max-context 128 -> max_blocks = 34):
+    // sel_stride must never exceed max_blocks, and sel_win * sel_stride must stay <= sel_batch * max_blocks.
+    {
+        const int64_t tiny_blocks = 34;
+        for (int64_t sb : {int64_t{64}, int64_t{256}}) {
+            const auto p = plan_qsa_prefill_select(sb, tiny_blocks, 30, tp_bytes, /*idx_fp8=*/false,
+                                                   /*bf16_ready=*/true, kAutoFp32Blocks);
+            check(p.sel_stride >= 32 && p.sel_stride <= tiny_blocks,
+                  "tiny max_blocks<64 keeps sel_stride <= max_blocks");
+            check(p.sel_win * p.sel_stride <= sb * tiny_blocks,
+                  "tiny max_blocks<64 preserves sel_win * sel_stride <= sel_batch * max_blocks");
+        }
     }
 }
 

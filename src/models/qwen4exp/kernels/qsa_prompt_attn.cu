@@ -242,10 +242,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 sc[3] = fmaf(tg[3], s1, sc[3]);
             }
             const int c = cb + 2 * tig;
-            S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
-            S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
-            S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
-            S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            const bool v0 = (c < nh) && (S.row[c] >= 0);
+            const bool v1 = (c + 1 < nh) && (S.row[c + 1] >= 0);
+            S.s[gid][c] = v0 ? sc[0] * qdown : -INFINITY;
+            S.s[gid][c + 1] = v1 ? sc[1] * qdown : -INFINITY;
+            S.s[gid + 8][c] = v0 ? sc[2] * qdown : -INFINITY;
+            S.s[gid + 8][c + 1] = v1 ? sc[3] * qdown : -INFINITY;
         }
         __syncthreads();
         // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
@@ -552,12 +554,13 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
         const int c = tile * TILE + (lane & 15);
         return c < n ? __ldg(ids + c) : -1;
     };
-    // Gathers a tile's K and V codes and scales into stage s; cells past the list are zero-filled.
-    auto issue = [&](int cell, int s) {
+    // Gathers a tile's K and V codes and scales into stage s; cells past the list or on masked pages (`page < 0`)
+    // are zero-filled and cleared in the returned 16-bit warp validity mask.
+    auto issue = [&](int cell, int s) -> uint32_t {
         long long r = -1;
         if (cell >= 0) {
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         unsigned char* k_s = stg + s * STAGE_BYTES;
         unsigned char* v_s = k_s + TILE * KROW;
@@ -577,14 +580,16 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
         else
             cp_async_zfill<8>(v_s + TILE * KROW + TILE * 8 + row * 8,
                               ok ? (const void*) (p.v_scale + r * 4) : (const void*) p.v_scale, ok);
+        return __ballot_sync(0xffffffffu, ok) & 0xffffu;
     };
 
-    // fp16 K or V rows of a tile (one 512-byte row per cell, a lane per 16-byte piece); cells past the list are zero-filled
-    auto issue_f16 = [&](int cell, const uint16_t* pool, unsigned char* dst) {
+    // fp16 K or V rows of a tile (one 512-byte row per cell, a lane per 16-byte piece); cells past the list or on
+    // masked pages (`page < 0`) are zero-filled and cleared in the returned 16-bit validity mask.
+    auto issue_f16 = [&](int cell, const uint16_t* pool, unsigned char* dst) -> uint32_t {
         long long r = -1;
         if (cell >= 0) {
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
 #pragma unroll
         for (int row = 0; row < TILE; ++row) {
@@ -592,10 +597,11 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
             const bool ok = rr >= 0;
             cp_async_zfill<16>(dst + swz16(row, F16_ROW, lane), pool + (ok ? (size_t) rr * HD + lane * 8 : 0), ok);
         }
+        return __ballot_sync(0xffffffffu, r >= 0) & 0xffffu;
     };
 
     // native NVFP4 K and V rows of a tile (144 B/row = 8x16 B codes + 16 B E4M3 scales) via cp.async double buffering
-    auto issue_nvfp4 = [&](int cell, int s) {
+    auto issue_nvfp4 = [&](int cell, int s) -> uint32_t {
         long long r = -1;
         if (cell >= 0) {
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
@@ -623,6 +629,7 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
             cp_async_zfill<16>(k_sc + row * 16, k_rows[r_safe].d, ok);
         else
             cp_async_zfill<16>(v_sc + row * 16, v_rows[r_safe].d, ok);
+        return __ballot_sync(0xffffffffu, ok) & 0xffffu;
     };
 
     float o[16][2][4];
@@ -635,19 +642,20 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
     int cell_a = my_tiles > 0 ? cell_of(warp) : -1;
     int cell_b = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
+    uint32_t vm_cur = 0u;
     if constexpr (NVFP4) {
-        if (my_tiles > 0) issue_nvfp4(cell_a, 0);
+        if (my_tiles > 0) vm_cur = issue_nvfp4(cell_a, 0);
         cp_async_commit();
         cell_a = cell_b;
         cell_b = my_tiles > 2 ? cell_of(warp + 2 * NWARP) : -1;
     } else if constexpr (F16) {   // K and V of the first tile, one group each; the next tile's cells wait in cell_b
-        if (my_tiles > 0) issue_f16(cell_a, p.k_pool, stg);
+        if (my_tiles > 0) vm_cur = issue_f16(cell_a, p.k_pool, stg);
         cp_async_commit();
-        if (my_tiles > 0) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
+        if (my_tiles > 0) (void) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
         cp_async_commit();
         cell_a = cell_b;
     } else {
-        if (my_tiles > 0) issue(cell_a, 0);
+        if (my_tiles > 0) vm_cur = issue(cell_a, 0);
         cp_async_commit();
         cell_a = cell_b;
         cell_b = my_tiles > 2 ? cell_of(warp + 2 * NWARP) : -1;
@@ -655,7 +663,8 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
     for (int j = 0; j < my_tiles; ++j) {
-        const int st = j & 1, tile = warp + j * NWARP;
+        const int st = j & 1;
+        uint32_t vm_next = 0u;
         const unsigned char* k_s;
         const unsigned char* v_s;
         const unsigned char* ksc_b = nullptr;
@@ -663,7 +672,7 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
         const __half* ksc = nullptr;
         const __half* vsc = nullptr;
         if constexpr (NVFP4) {
-            if (j + 1 < my_tiles) issue_nvfp4(cell_a, st ^ 1);
+            if (j + 1 < my_tiles) vm_next = issue_nvfp4(cell_a, st ^ 1);
             cp_async_commit();
             cell_a = cell_b;
             cell_b = j + 3 < my_tiles ? cell_of(warp + (j + 3) * NWARP) : -1;
@@ -679,7 +688,7 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
             k_s = stg;
             v_s = stg + F16_TILE_BYTES;
         } else {
-            if (j + 1 < my_tiles) issue(cell_a, st ^ 1);
+            if (j + 1 < my_tiles) vm_next = issue(cell_a, st ^ 1);
             cp_async_commit();
             cell_a = cell_b;
             cell_b = j + 3 < my_tiles ? cell_of(warp + (j + 3) * NWARP) : -1;
@@ -776,22 +785,25 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
         }
         if constexpr (F16) {   // K is consumed: the next tile's K streams in while the softmax and p.v run
             __syncwarp();
-            if (j + 1 < my_tiles) issue_f16(cell_a, p.k_pool, stg);
+            if (j + 1 < my_tiles) vm_next = issue_f16(cell_a, p.k_pool, stg);
             cp_async_commit();
         }
 
-        // online softmax over the tile (log2 domain); cells past the list are masked
+        // online softmax over the tile (log2 domain); cells past the list or on masked pages (`page < 0`) are masked
         float bm0 = -INFINITY, bm1 = -INFINITY;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-            const int c = tile * TILE + nt * 8 + 2 * lid;
-            score[nt][0] = c < n ? score[nt][0] * qdown : -INFINITY;
-            score[nt][1] = c + 1 < n ? score[nt][1] * qdown : -INFINITY;
-            score[nt][2] = c < n ? score[nt][2] * qdown : -INFINITY;
-            score[nt][3] = c + 1 < n ? score[nt][3] * qdown : -INFINITY;
+            const int row0 = nt * 8 + 2 * lid;
+            const bool v0 = ((vm_cur >> row0) & 1u) != 0u;
+            const bool v1 = ((vm_cur >> (row0 + 1)) & 1u) != 0u;
+            score[nt][0] = v0 ? score[nt][0] * qdown : -INFINITY;
+            score[nt][1] = v1 ? score[nt][1] * qdown : -INFINITY;
+            score[nt][2] = v0 ? score[nt][2] * qdown : -INFINITY;
+            score[nt][3] = v1 ? score[nt][3] * qdown : -INFINITY;
             bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
             bm1 = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
         }
+        vm_cur = vm_next;
 #pragma unroll
         for (int x = 1; x < 4; x <<= 1) {
             bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, x));
@@ -804,10 +816,10 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
         float pr[2][4], bl0 = 0.0f, bl1 = 0.0f;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-            pr[nt][0] = ex2(score[nt][0] - nm0);
-            pr[nt][1] = ex2(score[nt][1] - nm0);
-            pr[nt][2] = ex2(score[nt][2] - nm1);
-            pr[nt][3] = ex2(score[nt][3] - nm1);
+            pr[nt][0] = score[nt][0] == -INFINITY ? 0.0f : ex2(score[nt][0] - nm0);
+            pr[nt][1] = score[nt][1] == -INFINITY ? 0.0f : ex2(score[nt][1] - nm0);
+            pr[nt][2] = score[nt][2] == -INFINITY ? 0.0f : ex2(score[nt][2] - nm1);
+            pr[nt][3] = score[nt][3] == -INFINITY ? 0.0f : ex2(score[nt][3] - nm1);
             bl0 += pr[nt][0] + pr[nt][1];
             bl1 += pr[nt][2] + pr[nt][3];
         }

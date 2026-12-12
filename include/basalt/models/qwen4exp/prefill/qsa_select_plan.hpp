@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -14,13 +15,13 @@ namespace basalt::prefill {
 
 /// Deep-context FP32 prefill precision policy for `--qsa-idx fp32` (`!idx_fp8`):
 ///   - `BASALT_QSA_PREFILL_FP32` unset / `"auto"` -> switch `!idx_fp8` from 7-bit BF16 MMA to 3xTF32 (~20-bit) once
-///     `tp_nbid >= kAutoFp32Blocks` (4,096 blocks = 262,144 tokens, preserving full 2,535 tok/s BF16 throughput across
-///     standard <=256K contexts while protecting long-tail Top-K recall on 512K-1M `--qsa-idx fp32` presets and matching
-///     decode's exact FP32 indexer scoring).
+///     `tp_nbid >= kAutoFp32Blocks` (65,536 indexer blocks = 262,144 tokens at `idx_block = 4`, preserving full BF16
+///     Tensor Core throughput across standard <=256K contexts while protecting long-tail Top-K recall on 512K-1M
+///     `--qsa-idx fp32` presets and matching decode's exact FP32 indexer scoring).
 ///   - `"1"` / `"on"` / `"fp32"` / `"tf32x3"` -> always use 3xTF32 (`threshold = 0`).
 ///   - `"0"` / `"off"` / `"bf16"` -> keep single-pass BF16 MMA at all depths (`threshold = INT64_MAX`).
-///   - positive integer `<blocks>` -> custom block threshold (1 block = 64 tokens).
-inline constexpr int64_t kAutoFp32Blocks = 4096;
+///   - positive integer `<blocks>` -> custom indexer-block threshold (1 block = `idx_block = 4` tokens).
+inline constexpr int64_t kAutoFp32Blocks = 65536;
 
 inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_select_3x = false) noexcept {
     if (exp_select_3x) return 0;
@@ -56,8 +57,9 @@ inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_se
     if (n >= sizeof(num_buf)) return kAutoFp32Blocks;
     std::memcpy(num_buf, b, n);
     char* end = nullptr;
+    errno = 0;
     const long long blocks = std::strtoll(num_buf, &end, 10);
-    if (end == num_buf + n && blocks > 0) return static_cast<int64_t>(blocks);
+    if (errno == 0 && end == num_buf + n && blocks > 0) return static_cast<int64_t>(blocks);
     return kAutoFp32Blocks;
 }
 
@@ -73,20 +75,25 @@ inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t m
     namespace tp = basalt::kernels::two_pass;
     QsaPrefillSelectPlan p;
     p.sel_win = std::max<int64_t>(1, sel_batch);
-    p.sel_stride = std::max<int64_t>(64, max_blocks);
+    p.sel_stride = std::max<int64_t>(1, max_blocks);
     p.force_3x = (fp32_threshold_blocks <= 0) || (!idx_fp8 && tp_nbid >= fp32_threshold_blocks);
 
     if (max_blocks <= 0 || sel_batch <= 0) return p;
 
-    const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
+    const int64_t reach = std::max<int64_t>(0, tp_nbid) + 2;
+    const int64_t rounded = ((reach + 63) / 64) * 64;
+    const int64_t cols = std::max<int64_t>(1, std::min<int64_t>(max_blocks, std::max<int64_t>(64, rounded)));
     p.sel_stride = cols;
 
     // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select,
     // even when `layout.cpp` widens `sel_batch` (e.g. 2048 at T=2048) inside the shared MoE scratch region at 512K-1M.
     constexpr int64_t kWindowScoreBytes = 24ll << 20;
-    const int64_t max_rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4));
-    const int64_t min_win = std::min<int64_t>(256, p.sel_win);
-    int64_t target_win = std::clamp<int64_t>((max_rows / 256) * 256, min_win, 4096);
+    const int64_t fit_rows = std::max<int64_t>(1, (sel_batch * max_blocks) / cols);
+    const int64_t l2_rows = std::max<int64_t>(1, kWindowScoreBytes / (cols * 4));
+    const int64_t max_rows = std::min(fit_rows, l2_rows);
+    const int64_t min_win = std::min<int64_t>(fit_rows, std::min<int64_t>(256, p.sel_win));
+    const int64_t max_win = std::max<int64_t>(min_win, std::min<int64_t>(fit_rows, 4096));
+    int64_t target_win = std::clamp<int64_t>((max_rows / 256) * 256, min_win, max_win);
     const bool may_use_two_pass = !p.force_3x && (idx_fp8 || !bf16_ready) && (tp_nbid + 1 >= tp::kMinBlocks);
     if (may_use_two_pass) {
         while (target_win > min_win && tp::layout(target_win, cols).total > tp_bytes) {

@@ -1014,37 +1014,43 @@ bool gdn_commit_lazy_none(CommitCtl* ctl) {
 
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
-    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kBatchVerifyMaxT) {
         basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
         std::exit(1);
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
-    if (n_embd == 32 * 8 * 10) {   // rows of 2560 take the unrolled kernel (the same bits)
-        if (n_tok <= 4)
-            launch_pdl(gdn_ab_multi_unrolled_kernel<4, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-        else if (n_tok <= 6)
-            launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-        else
-            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-    } else if (n_embd == 32 * 8 * 8) {   // rows of 2048 (Qwen4-35B-A3B) take the NJ=8 unrolled kernel (the same bits)
-        if (n_tok <= 4)
-            launch_pdl(gdn_ab_multi_unrolled_kernel<4, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-        else if (n_tok <= 6)
-            launch_pdl(gdn_ab_multi_unrolled_kernel<6, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-        else
-            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-    } else if (n_tok <= 4) {
-        launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
-    } else {
-        launch_pdl(gdn_ab_multi_kernel<kVerifyMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    for (int t0 = 0; t0 < n_tok; t0 += kVerifyMaxT) {
+        const int nt = (n_tok - t0) < kVerifyMaxT ? (n_tok - t0) : kVerifyMaxT;
+        const float* xt = x + (size_t) t0 * (size_t) n_embd;
+        float* gt = gate + (size_t) t0 * (size_t) h_v;
+        float* bt = beta + (size_t) t0 * (size_t) h_v;
+        if (n_embd == 32 * 8 * 10) {   // rows of 2560 take the unrolled kernel (the same bits)
+            if (nt <= 4)
+                launch_pdl(gdn_ab_multi_unrolled_kernel<4, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
+            else if (nt <= 6)
+                launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
+            else
+                launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
+        } else if (n_embd == 32 * 8 * 8) {   // rows of 2048 (Qwen4-35B-A3B) take the NJ=8 unrolled kernel (the same bits)
+            if (nt <= 4)
+                launch_pdl(gdn_ab_multi_unrolled_kernel<4, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
+            else if (nt <= 6)
+                launch_pdl(gdn_ab_multi_unrolled_kernel<6, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
+            else
+                launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
+        } else if (nt <= 4) {
+            launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
+        } else {
+            launch_pdl(gdn_ab_multi_kernel<kVerifyMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+                       xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
+        }
     }
     check("gdn_ab_multi");
 }

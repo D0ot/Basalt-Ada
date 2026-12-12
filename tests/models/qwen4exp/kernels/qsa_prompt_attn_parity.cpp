@@ -209,7 +209,9 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
         }
     }
     double diff = 0, scale = 0;
+    bool all_finite = true;
     for (size_t i = 0; i < o.size(); ++i) {
+        all_finite &= std::isfinite(o[i]) && std::isfinite(nw[i]);
         diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
         scale = std::max(scale, (double) std::fabs(o[i]));
     }
@@ -245,8 +247,8 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
         cudaFree(d_sub);
     }
     const bool fp16_tc = fmt != 2;
-    const bool ok1 = fp16_tc ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
-    const bool ok2 = (fp16_tc ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
+    const bool ok1 = all_finite && (fp16_tc ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale));
+    const bool ok2 = all_finite && (fp16_tc ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
     bool guards_ok = true;
     {
         k::QsaAttnPools bad_pl = pl;
@@ -257,21 +259,113 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
             std::printf("  FAIL: unaligned pool pointer was accepted\n");
             guards_ok = false;
         }
+        // Mask ~half of query 0's selected pages (including full 16-cell tiles) and verify exact softmax masking
+        // against both FP64 CPU reference and qsa_decode_attn_batch (masked pages must NOT dilute denominator).
         std::vector<int32_t> masked_tab = table;
-        if (!masked_tab.empty()) masked_tab[0] = -1;
+        const int64_t w0 = steps[k::kStepWidth];
+        for (int64_t c = 0; c < w0; ++c) {
+            if ((c & 31) < 16) masked_tab[ids[c] / PS] = -1;
+        }
+        // Ensure at least one page remains unmasked so softmax output is non-trivial.
+        if (w0 > 0) {
+            const int64_t last_pg = ids[w0 - 1] / PS;
+            masked_tab[last_pg] = table[last_pg];
+        }
         int32_t* d_mtab = up(masked_tab);
         k::QsaAttnPools mpl = pl;
         mpl.page_table = d_mtab;
-        float* d_mout = nullptr;
+        float *d_mout = nullptr, *d_mref = nullptr;
         ck(cudaMalloc(&d_mout, NH * HD * 4), "malloc");
+        ck(cudaMalloc(&d_mref, NH * HD * 4), "malloc");
         if (!k::qsa_prompt_attn_batch(d_q, mpl, d_ids, d_steps, cap, s, d_mout, 1, nullptr)) {
             std::printf("  FAIL: valid pool with masked page=-1 was refused\n");
             guards_ok = false;
         } else {
-            std::vector<float> hm((size_t) (NH * HD));
+            k::qsa_decode_attn_batch(d_q, mpl, d_ids, d_steps, cap, s, scratch, d_mref, 1, nullptr);
+            ck(cudaDeviceSynchronize(), "masked run");
+            std::vector<float> hm((size_t) (NH * HD)), href((size_t) (NH * HD));
             ck(cudaMemcpy(hm.data(), d_mout, hm.size() * 4, cudaMemcpyDeviceToHost), "down");
-            for (float v : hm) if (!std::isfinite(v)) { guards_ok = false; break; }
+            ck(cudaMemcpy(href.data(), d_mref, href.size() * 4, cudaMemcpyDeviceToHost), "down");
+            double mdiff = 0.0, mscale = 0.0, mcpu_err = 0.0, mcpu_scale = 0.0;
+            bool mfin = true;
+            for (size_t idx = 0; idx < hm.size(); ++idx) {
+                mfin &= std::isfinite(hm[idx]) && std::isfinite(href[idx]);
+                mdiff = std::max(mdiff, (double) std::fabs(hm[idx] - href[idx]));
+                mscale = std::max(mscale, (double) std::fabs(href[idx]));
+            }
+            for (int64_t h = 0; h < NH; ++h) {
+                const int64_t kvh = h / (NH / NKV);
+                std::vector<double> sco((size_t) w0, -1e300);
+                double mx = -1e300;
+                for (int64_t c = 0; c < w0; ++c) {
+                    const int64_t cell = ids[c];
+                    const int32_t pg = masked_tab[cell / PS];
+                    if (pg < 0) continue;
+                    const int64_t row = ((int64_t) pg * NKV + kvh) * PS + cell % PS;
+                    double a = 0.0;
+                    for (int64_t d = 0; d < HD; ++d) {
+                        const double kv = fmt == 3 ? nv4v(k4, row, d)
+                                        : fmt == 2 ? q4v(k4, row, d)
+                                        : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64])
+                                                   : h2f(kh[row * HD + d]);
+                        a += (double) q[h * HD + d] * kv;
+                    }
+                    sco[c] = a / 16.0;
+                    mx = std::max(mx, sco[c]);
+                }
+                double l = 0.0;
+                for (int64_t c = 0; c < w0; ++c) {
+                    if (masked_tab[ids[c] / PS] < 0) { sco[c] = 0.0; continue; }
+                    sco[c] = std::exp(sco[c] - mx);
+                    l += sco[c];
+                }
+                for (int64_t d = 0; d < HD; ++d) {
+                    double a = 0.0;
+                    for (int64_t c = 0; c < w0; ++c) {
+                        const int64_t cell = ids[c];
+                        const int32_t pg = masked_tab[cell / PS];
+                        if (pg < 0) continue;
+                        const int64_t row = ((int64_t) pg * NKV + kvh) * PS + cell % PS;
+                        const double vv = fmt == 3 ? nv4v(v4, row, d) * (double) k::kv_nvfp4_v_dec_mul()
+                                        : fmt == 2 ? q4v(v4, row, d)
+                                        : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64])
+                                                   : h2f(vh[row * HD + d]);
+                        a += sco[c] * vv;
+                    }
+                    const double r = l > 0.0 ? a / l : 0.0;
+                    mcpu_scale = std::max(mcpu_scale, std::fabs(r));
+                    mcpu_err = std::max(mcpu_err, std::fabs((double) hm[h * HD + d] - r));
+                }
+            }
+            const double m_tol = fp16_tc ? 2e-3 : 1e-4;
+            if (!mfin || mdiff > m_tol * std::max(mscale, 1e-6) || mcpu_err > m_tol * std::max(mcpu_scale, 1e-6)) {
+                std::printf("  FAIL: masked-page parity mismatch (fin=%d vs_dec=%.3g/%.3g vs_cpu=%.3g/%.3g)\n",
+                            (int) mfin, mdiff, mscale, mcpu_err, mcpu_scale);
+                guards_ok = false;
+            }
         }
+        // All-masked query: every page is -1 -> output must be finite zeros (no -INF - (-INF) NaN).
+        std::vector<int32_t> all_masked(pages, -1);
+        int32_t* d_amtab = up(all_masked);
+        k::QsaAttnPools ampl = pl;
+        ampl.page_table = d_amtab;
+        if (!k::qsa_prompt_attn_batch(d_q, ampl, d_ids, d_steps, cap, s, d_mout, 1, nullptr)) {
+            std::printf("  FAIL: valid pool with all pages=-1 was refused\n");
+            guards_ok = false;
+        } else {
+            ck(cudaDeviceSynchronize(), "all-masked run");
+            std::vector<float> hz((size_t) (NH * HD));
+            ck(cudaMemcpy(hz.data(), d_mout, hz.size() * 4, cudaMemcpyDeviceToHost), "down");
+            for (float v : hz) {
+                if (!std::isfinite(v) || v != 0.0f) {
+                    std::printf("  FAIL: all-masked page output was non-zero/non-finite (%g)\n", v);
+                    guards_ok = false;
+                    break;
+                }
+            }
+        }
+        cudaFree(d_amtab);
+        cudaFree(d_mref);
         cudaFree(d_mout);
         cudaFree(d_mtab);
     }

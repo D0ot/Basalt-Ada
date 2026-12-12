@@ -115,7 +115,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     {
     const bool seg_split_ok = v_.batch_rec_ && v_.seg_gates_ != nullptr && n <= kDecMaxT;
     const int gdnf = ((!v_.batch_rec_ || seg_split_ok || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
-                      dec_gdn_rec_supported((int) N) && ab_aligned && n <= kVerifyMaxT)
+                      dec_gdn_rec_supported((int) N) && ab_aligned &&
+                      (seg_split_ok ? n <= kDecMaxT : n <= kVerifyMaxT))
                          ? dec_gdnf_mode()
                          : 0;
 #if BASALT_CUDA_CC >= 90

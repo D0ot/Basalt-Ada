@@ -222,18 +222,17 @@ struct GdnSuite {
         CK(cudaMemsetAsync(b.yq, 0xff, native_q8_1_bytes(ZV, kMaxWinT), s));
     }
 
-    // Single-window verify reference kernels (gdn_conv_l2_multi, gdn_ab_multi, gdn_step_norm_multi) accept up to
-    // kVerifyMaxT (8) rows per launch; for T in 9..16 (kBatchVerifyMaxT), chain two <=8 slices via st_tmp so L.state
-    // stays untouched and CUDA Graph capture remains allocation-free.
+    // Single-window verify reference kernels (gdn_conv_l2_multi, gdn_step_norm_multi) accept up to kVerifyMaxT (8)
+    // rows per launch while gdn_ab_multi natively slices T in 1..kBatchVerifyMaxT (16) internally; chain two <=8
+    // slices via st_tmp for conv/step so L.state stays untouched and CUDA Graph capture remains allocation-free.
     static void run_ref_conv_ab(const float* conv, const float* qkv, const float* conv_w, const float* x,
                                 const uint16_t* wa, const uint16_t* wb, const float* dt, const float* ssm_a,
                                 float* h, float* gate, float* beta, int T, cudaStream_t s) {
         for (int t0 = 0; t0 < T; t0 += kVerifyMaxT) {
             const int nt = std::min(kVerifyMaxT, T - t0);
             gdn_conv_l2_multi(conv, qkv, conv_w, h, C, 2 * HK, EPS, nt, s, t0);
-            gdn_ab_multi(x + (size_t) t0 * N, wa, wb, dt, ssm_a,
-                         gate + (size_t) t0 * HV, beta + (size_t) t0 * HV, N, HV, nt, s);
         }
+        gdn_ab_multi(x, wa, wb, dt, ssm_a, gate, beta, N, HV, T, s);
     }
     static void run_ref_step_norm(float* state, float* st_tmp, const int32_t* d_eight, const float* h,
                                   const float* gate, const float* beta, const float* z, const float* gamma,
