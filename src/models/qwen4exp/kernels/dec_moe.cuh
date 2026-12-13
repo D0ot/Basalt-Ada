@@ -1435,6 +1435,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
                                                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                              float* gate, float* up, float* out, unsigned int* sync) {
     __shared__ DmShared sm;
+    static_assert(kDmCap <= kDmThreads, "one thread per group validates sm.start/gptr in O(1)");
     const int tid = threadIdx.x;
     const int raw_ng = plan->counts[0];
     const int ng = raw_ng <= kDmCap ? raw_ng : kDmCap;
@@ -1448,9 +1449,10 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
     }
     if (tid == 0) sm.ng = ng;
     __syncthreads();
-    bool bad = raw_ng < 0 || raw_ng > kDmCap;
-    for (int g = 0; g < ng; ++g)
-        bad |= (sm.start[g + 1] - sm.start[g] > kDmMaxEnt) || (sm.start[g + 1] < sm.start[g]) || (sm.start[g + 1] > kDmCap);
+    const bool my_bad = (tid == 0 && (raw_ng < 0 || raw_ng > kDmCap)) ||
+                        (tid < ng && (sm.gptr[tid] == 0ull || sm.start[tid] < 0 || sm.start[tid + 1] < sm.start[tid] ||
+                                      sm.start[tid + 1] > kDmCap || (sm.start[tid + 1] - sm.start[tid] > kDmMaxEnt)));
+    const bool bad = __syncthreads_or(my_bad) != 0;
     if (!bad)
         dm_experts<TG, TD>(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x);
     if (dm_arrive(sync, gridDim.x, sync + 1, ng)) sync[0] = 0u;

@@ -1571,6 +1571,32 @@ int main(int argc, char** argv) {
                     const auto b3 = down(d_p3, (size_t) n * H);
                     std::snprintf(what, sizeof what, "fused VRAM T=%d (%d groups)", T, P.counts[0]);
                     report(what, l, ndiff_rows(a3, b3, rows), rows.size() * H);
+                    if (T == 1) {   // malformed device plans must be skipped safely without writing out or sticking sync
+                        K::DmPlan* d_bad = dmal<K::DmPlan>(1);
+                        size_t bad_guard = 0;
+                        const std::vector<float> sentinel((size_t) n * H, 1.25f);
+                        for (int tc = 0; tc < 5; ++tc) {
+                            K::DmPlan bp = P;
+                            const unsigned long long nonnull_ptr = (P.counts[0] > 0 && P.ptr[0] != 0ull)
+                                                                       ? P.ptr[0]
+                                                                       : (unsigned long long) (uintptr_t) d_xq2;
+                            if (tc == 0) bp.counts[0] = -1;
+                            else if (tc == 1) bp.counts[0] = K::kDmCap + 1;
+                            else if (tc == 2) { bp.counts[0] = 1; bp.start[0] = -1; bp.start[1] = 0; bp.ptr[0] = nonnull_ptr; }
+                            else if (tc == 3) { bp.counts[0] = 1; bp.start[0] = 0; bp.start[1] = K::kVerifyMaxT + 1; bp.ptr[0] = nonnull_ptr; }
+                            else { bp.counts[0] = 1; bp.start[0] = 0; bp.start[1] = 1; bp.ptr[0] = 0ull; }
+                            ck(cudaMemcpyAsync(d_bad, &bp, sizeof bp, cudaMemcpyHostToDevice, s0), "bad plan");
+                            ck(cudaMemcpyAsync(d_p3, sentinel.data(), sentinel.size() * 4, cudaMemcpyHostToDevice, s0), "sentinel");
+                            K::dec_moe_vram(L, d_bad, d_xq2, d_vscr, d_p3, d_vsync, s0);
+                            ck(cudaStreamSynchronize(s0), "bad vram");
+                            const auto got_p = down(d_p3, sentinel.size());
+                            unsigned int sync0 = 1u;
+                            ck(cudaMemcpy(&sync0, d_vsync, 4, cudaMemcpyDeviceToHost), "sync0");
+                            bad_guard += (std::memcmp(got_p.data(), sentinel.data(), sentinel.size() * 4) != 0) + (sync0 != 0u);
+                        }
+                        cudaFree(d_bad);
+                        report("fused VRAM malformed-plan guard", l, bad_guard, (size_t) 5);
+                    }
                 }
                 int cc_major = 0;
                 ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc_major");
