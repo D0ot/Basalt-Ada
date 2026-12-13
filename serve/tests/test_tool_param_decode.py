@@ -57,6 +57,22 @@ class ParseToolCall(unittest.TestCase):
                 "<parameter=one>\n42\n</parameter>\n</function>")
         self.assertEqual(parse_tool_call(body, TOOL).arguments, {"path": "notes/x.txt", "one": "42"})
 
+    def test_stops_at_function_end_without_merging_trailing_function(self):
+        body = ("<function=write_note>\n<parameter=path>\nnotes/x.txt\n</parameter>\n</function>\n"
+                "<function=other>\n<parameter=one>\n99\n</parameter>\n<parameter=path>\nclobber\n</parameter>\n</function>")
+        call = parse_tool_call(body, TOOL)
+        self.assertEqual(call.name, "write_note")
+        self.assertEqual(call.arguments, {"path": "notes/x.txt"})
+        # Streaming _scan() and final parse_tool_call() agree on a malformed multi-<function> <tool_call>.
+        p = OutputParser(thinking=False, tools=[TOOL], stream_tools=True)
+        evs = p.feed(f"<tool_call>\n{body}\n</tool_call>") + p.finish()
+        streamed_args = "".join(e.text for e in evs if e.kind == "tool_args")
+        final_calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(final_calls), 1)
+        self.assertEqual(final_calls[0].name, "write_note")
+        self.assertEqual(final_calls[0].arguments, {"path": "notes/x.txt"})
+        self.assertEqual(json.loads(streamed_args), final_calls[0].arguments)
+
 
 class StreamedCall(unittest.TestCase):
     def run_parser(self, text, step):

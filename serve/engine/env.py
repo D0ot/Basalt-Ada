@@ -128,7 +128,10 @@ def env_float(
     if ok:
         try:
             val = float(raw)
-            ok = math.isfinite(val)
+            mantissa = raw.split("e", 1)[0].split("E", 1)[0]
+            has_nonzero_digit = any("1" <= ch <= "9" for ch in mantissa)
+            # Match C++ std::from_chars ERANGE rejection on nonzero-mantissa underflow to 0.0 (e.g. '1e-400').
+            ok = math.isfinite(val) and not (val == 0.0 and has_nonzero_digit)
         except ValueError:
             ok = False
     if ok and min_val <= val <= max_val:

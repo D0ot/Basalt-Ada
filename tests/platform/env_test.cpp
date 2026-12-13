@@ -89,6 +89,12 @@ int main() {
     set_env(kVar, "0x1p-1");
     env_bump_epoch_for_testing();
     check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.25) < 1e-9, "env_f64 rejects hex float");
+    set_env(kVar, "1e-400");
+    env_bump_epoch_for_testing();
+    check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.25) < 1e-9, "env_f64 rejects nonzero underflow 1e-400");
+    set_env(kVar, "0e-400");
+    env_bump_epoch_for_testing();
+    check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.0) < 1e-9, "env_f64 accepts exact zero 0e-400");
 
     // 6. Enum parsing.
     set_env(kVar, "WHOLE");
