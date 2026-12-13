@@ -978,13 +978,13 @@ void launch_hc8_down_up(const Hc8Gr& p, cudaStream_t st) {
 
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream, float* xn_scratch) {
     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
-    Hc8View vd, vu, vi;
+    Hc8View vd{}, vu{}, vi{};
     if (!hc8_view(a[0].w_down, vd)) return false;
     const bool inj = a[0].w_inject != nullptr;
     const int64_t D = n_embd * hc;
     const bool have = hc8_view(a[0].w_up, vu) && (!inj || hc8_view(a[0].w_inject, vi));
     if (!have) {
-        if (vd.owned || vu.owned) {
+        if (vd.owned || vu.owned || (inj && vi.owned)) {
             basalt::log::error("basalt", "hc8_gr_read: a read's matrices are not all 8-bit copies");
             std::exit(1);
         }
@@ -997,10 +997,13 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         std::exit(1);
     }
     Hc8Gr p{};
+    bool any_xq = false;
+    bool uniform_xq = true;
     for (int t = 0; t < n_tok; ++t) {
         const FusedGrArgs& x = a[t];
+        any_xq = any_xq || (x.xq != nullptr);
         if (((x.xq != nullptr) != (a[0].xq != nullptr)) || (x.xq != nullptr && x.xq_ieee != a[0].xq_ieee)) {
-            return false;
+            uniform_xq = false;
         }
         if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed || (inj && !x.inject_out) || x.apply != a[0].apply ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
@@ -1018,7 +1021,10 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.qu = vu.q; p.su = vu.s; p.su_row = vu.srow;
     if (inj) { p.qi = vi.q; p.si = vi.s; p.si_row = vi.srow; }
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
-    p.apply = a[0].apply; p.write_q8 = (a[0].xq != nullptr); p.write_q8_ieee = (a[0].xq != nullptr && a[0].xq_ieee); p.eps = a[0].eps;
+    p.apply = a[0].apply;
+    p.write_q8 = uniform_xq && (a[0].xq != nullptr);
+    p.write_q8_ieee = p.write_q8 && a[0].xq_ieee;
+    p.eps = a[0].eps;
     cudaStream_t st = (cudaStream_t) stream;
     hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), NORM_THREADS, 0, st>>>(p);
     switch (n_tok) {
@@ -1039,6 +1045,16 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         case 15: launch_hc8_down_up<15>(p, st); break;
         case 16: launch_hc8_down_up<16>(p, st); break;
         default: break;
+    }
+    if (any_xq && !uniform_xq) {
+        // Heterogeneous per-token q8_1 requests stay on the 8-bit path (never fall back to BF16 kernels on owned
+        // 8-bit copies) by disabling inline quantization and quantizing each requested token afterwards.
+        for (int t = 0; t < n_tok; ++t) {
+            if (a[t].xq != nullptr) {
+                if (a[t].xq_ieee) quantize_q8_1_rows(a[t].mixed, 1, p.n, a[t].xq, st);
+                else native_quantize_q8_1(a[t].mixed, a[t].xq, p.n, 1, st);
+            }
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
