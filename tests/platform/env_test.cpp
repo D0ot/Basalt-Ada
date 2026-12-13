@@ -143,18 +143,34 @@ int main() {
 
     unset_env("BASALT_QSA_PREFILL_FP32");
     check(env_qsa_prefill_fp32() == 65536, "BASALT_QSA_PREFILL_FP32 unset defaults to 65536 blocks (256K)");
+    set_env("BASALT_QSA_PREFILL_FP32", "auto");
+    check(env_qsa_prefill_fp32() == 65536, "BASALT_QSA_PREFILL_FP32=auto -> 65536");
+    set_env("BASALT_QSA_PREFILL_FP32", "default");
+    check(env_qsa_prefill_fp32() == 65536, "BASALT_QSA_PREFILL_FP32=default -> 65536");
+    set_env("BASALT_QSA_PREFILL_FP32", "0");
+    check(env_qsa_prefill_fp32() == std::numeric_limits<int64_t>::max(), "BASALT_QSA_PREFILL_FP32=0 -> INT64_MAX");
     set_env("BASALT_QSA_PREFILL_FP32", "OFF");
     check(env_qsa_prefill_fp32() == std::numeric_limits<int64_t>::max(),
           "BASALT_QSA_PREFILL_FP32=OFF (uppercase) -> INT64_MAX");
     set_env("BASALT_QSA_PREFILL_FP32", "  BF16 ");
     check(env_qsa_prefill_fp32() == std::numeric_limits<int64_t>::max(),
           "BASALT_QSA_PREFILL_FP32='  BF16 ' -> INT64_MAX");
+    set_env("BASALT_QSA_PREFILL_FP32", "1");
+    check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=1 -> 0");
+    set_env("BASALT_QSA_PREFILL_FP32", " ON ");
+    check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=' ON ' -> 0");
     set_env("BASALT_QSA_PREFILL_FP32", "FP32");
     check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=FP32 (uppercase) -> 0");
+    set_env("BASALT_QSA_PREFILL_FP32", "tf32x3");
+    check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=tf32x3 -> 0");
     set_env("BASALT_QSA_PREFILL_FP32", "YES");
     check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=YES -> 0");
     set_env("BASALT_QSA_PREFILL_FP32", "2048");
     check(env_qsa_prefill_fp32() == 2048, "BASALT_QSA_PREFILL_FP32=2048 -> 2048");
+    set_env("BASALT_QSA_PREFILL_FP32", "99999999999999999999");
+    check(env_qsa_prefill_fp32() == 65536, "BASALT_QSA_PREFILL_FP32 overflow falls back to 65536");
+    set_env("BASALT_QSA_PREFILL_FP32", "-5");
+    check(env_qsa_prefill_fp32() == 65536, "BASALT_QSA_PREFILL_FP32 negative falls back to 65536");
     unset_env("BASALT_QSA_PREFILL_FP32");
 
     // 8. Runtime latching invariance (EnvLatch & PerDeviceEnvLatch) + explicit test epoch refresh.
