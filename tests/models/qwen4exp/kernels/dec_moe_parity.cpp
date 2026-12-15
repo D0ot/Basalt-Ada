@@ -614,7 +614,8 @@ int main(int argc, char** argv) {
         auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
         if (FF % 256 == 0) {
             fmt[14] = {23, 12}; fmt[15] = {23, 13}; fmt[16] = {23, 14};
-            auto_layers.insert(auto_layers.end(), {14, 15, 16});
+            fmt[17] = {12, 12}; fmt[18] = {12, 13}; fmt[19] = {13, 12}; fmt[20] = {13, 13};
+            auto_layers.insert(auto_layers.end(), {14, 15, 16, 17, 18, 19, 20});
         }
         stress_n = 0;
     }

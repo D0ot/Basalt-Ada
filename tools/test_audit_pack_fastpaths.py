@@ -40,10 +40,13 @@ class AuditPackFastpathsTests(unittest.TestCase):
     def test_live_source_macro_extraction_across_all_5_tiers(self) -> None:
         self.assertIn((23, 20), self.tables.dm_pairs)  # IQ4_XS + IQ4_NL
         self.assertIn((23, 13), self.tables.dm_pairs)  # IQ4_XS + Q5_K (patch 0022)
+        self.assertIn((13, 12), self.tables.dm_pairs)  # Q5_K + Q4_K (#66)
         self.assertIn((13, 13), self.tables.dm_pairs)  # Q5_K + Q5_K
         self.assertIn((18, 21), self.tables.dm_pairs)  # IQ3_XXS + IQ3_S (GSQ-RCO)
         self.assertIn((29, 21), self.tables.dm_pairs)  # IQ1_M + IQ3_S (GSQ-RCO)
         self.assertIn((22, 16, 42), self.tables.dm_mix)
+        for triple in ((13, 12, 12), (12, 13, 12), (13, 12, 13), (12, 13, 13)):
+            self.assertIn(triple, self.tables.dm_mix)
         self.assertEqual(len(self.tables.dense_tc_types), 9)
         self.assertEqual(len(self.tables.native_mmvq_types), 17)
         # dense_tc_types (including IQ3_S = 21) is a strict subset of native_mmvq_types

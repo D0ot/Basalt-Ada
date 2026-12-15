@@ -19,12 +19,17 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
 bool dec_moe_glue_ok(const NativeExpertLayout& L) {
     bool tg = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 21 ||
               L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42;
+    bool t1 = L.up_type == L.gu_type &&
+              (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14);   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
     if (L.up_type != L.gu_type) {
         tg = false;
         switch (L.gu_type * 100 + L.up_type) {
-#define MIX_OK(TG, TU) case TG * 100 + TU: tg = true; break;
-            GU_MIX(MIX_OK)
-#undef MIX_OK
+#define MIX2_OK(TG, TU) case TG * 100 + TU: tg = true; break;
+            GU2_MIX(MIX2_OK)
+#undef MIX2_OK
+#define MIX1_OK(TG, TU) case TG * 100 + TU: t1 = true; break;
+            GU_KMIX(MIX1_OK)
+#undef MIX1_OK
             default: break;
         }
     }
@@ -35,7 +40,6 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
 #undef DM_OK
         default: break;
     }
-    const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
     return (tg || t1) && td && (t1 || gu2_usable(L) || gu2_usable(L, 64)) && (L.n_ff == 640 || L.n_ff == 512) && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
            native_expert_phase() == 0;
 }
@@ -54,7 +58,8 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     float* up = (float*) ((uint8_t*) scratch + fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const int gy = g_dec_gy > 0 ? std::min(cap, g_dec_gy) : cap;
-    const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
+    const bool is_gu1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14;
+    const int ir = is_gu1 ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
     const int items = (int) ((2 * L.n_ff + ir - 1) / ir) * cap;
     auto go = [&](auto kernel, int resident) {
         const int nb = std::max(1, std::min(items, resident)) + (a.ring_on ? 1 : 0);
@@ -62,9 +67,12 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     };
     if (L.up_type != L.gu_type) {
         switch (L.gu_type * 100 + L.up_type) {
-#define GLUE_MIX(TG, TU) case TG * 100 + TU: go(dm_glue_gu_kernel<TG, TU>, dm_glue_blocks<TG, TU>()); break;
-            GU_MIX(GLUE_MIX)
-#undef GLUE_MIX
+#define GLUE2_MIX(TG, TU) case TG * 100 + TU: go(dm_glue_gu_kernel<TG, TU>, dm_glue_blocks<TG, TU>()); break;
+            GU2_MIX(GLUE2_MIX)
+#undef GLUE2_MIX
+#define GLUE1_MIX(TG, TU) case TG * 100 + TU: go(dm_glue_gu1_kernel<TG, TU>, dm_glue1_blocks<TG, TU>()); break;
+            GU_KMIX(GLUE1_MIX)
+#undef GLUE1_MIX
             default: basalt::log::error("basalt", "dec_moe_glue: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
     } else
@@ -252,7 +260,8 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_MIX_OK
             default: break;
         }
-        return mix && n_ff == 640 && n_embd == 2560 && !iq_old_kernels() && !native_grouped_v1();
+        return mix && ((n_ff == 640 && n_embd == 2560) || (n_ff == 512 && n_embd == 2048)) &&
+               !iq_old_kernels() && !native_grouped_v1();
     }
     bool gu = false, d = false;
     switch (gu_type) {

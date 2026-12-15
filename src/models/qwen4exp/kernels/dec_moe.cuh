@@ -511,7 +511,7 @@ template<int TG, int TU = TG> [[maybe_unused]] int dm_glue_blocks() {
 // dm_glue_gu1_kernel's item counter and finished-block count (one gate/up launch at a time on a device)
 __device__ unsigned int g_dm_glue1_work[2];
 
-template<int TG>
+template<int TG, int TU = TG>
 __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, NativeExpertLayout L,
                                                              float* __restrict__ gate, float* __restrict__ up,
                                                              block_q8_1* __restrict__ hq);
@@ -578,7 +578,7 @@ __device__ __forceinline__ void dm_gu_item(const uint8_t* blob, int e0, int e1, 
                               (unsigned long long) blob);
 }
 
-template<int TG>
+template<int TG, int TU>
 __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, NativeExpertLayout L,
                                                              float* __restrict__ gate, float* __restrict__ up,
                                                              block_q8_1* __restrict__ hq) {
@@ -715,22 +715,22 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     for (int i = 0; it < items; ++i) {
         if (tid == 0) s_next[i & 1] = nwork + (int) atomicAdd(&g_dm_glue1_work[0], 1u);
         const int bx = it % nx, g = it / nx;
-        dm_gu_item<TG, false>((const uint8_t*) s_ptr[g], s_start[g], s_start[g + 1], s_tok, xq, L, bx, gate, up, nullptr,
-                              warp, lane);
+        dm_gu_item<TG, false, TU>((const uint8_t*) s_ptr[g], s_start[g], s_start[g + 1], s_tok, xq, L, bx, gate, up, nullptr,
+                                  warp, lane);
         __syncthreads();
         it = s_next[i & 1];
     }
     finish();
 }
 
-template<int TG> [[maybe_unused]] int dm_glue1_blocks() {
+template<int TG, int TU = TG> [[maybe_unused]] int dm_glue1_blocks() {
     static int b[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
     if (b[dev] == 0) {
         int sms = 0, per = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_glue_gu1_kernel<TG>, 256, 0) != cudaSuccess) {
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_glue_gu1_kernel<TG, TU>, 256, 0) != cudaSuccess) {
             cudaGetLastError();
             return 0;
         }
@@ -1092,7 +1092,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
-    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8) X(23, 12) X(23, 13) X(23, 14) X(12, 12) \
+    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 12) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8) X(23, 12) X(23, 13) X(23, 14) X(12, 12) \
     X(16, 16) X(16, 17) X(16, 18) X(16, 19) X(16, 21) X(16, 22) \
     X(17, 17) X(17, 18) X(17, 21) X(17, 22) \
     X(18, 17) X(18, 18) X(18, 21) \
@@ -1100,8 +1100,9 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(21, 16) X(21, 17) X(21, 18) X(21, 21) X(21, 22) \
     X(22, 18) X(22, 21) X(22, 22) \
     X(29, 16) X(29, 17) X(29, 21) X(29, 22)
-// the mixed gate/up layers (GU_MIX) as (gate, up, down)
-#define DM_MIX(X) X(22, 16, 42)
+// the mixed gate/up layers (GU_MIX) as (gate, up) for gate/up dispatch and (gate, up, down) for supported triples
+#define DM_MIX_GU_FMTS(X) X(22, 16) X(22, 18) X(13, 12) X(12, 13)
+#define DM_MIX(X) X(22, 16, 42) X(13, 12, 12) X(12, 13, 12) X(13, 12, 13) X(12, 13, 13)
 
 // Whether the layer's formats are a combination the kernels are built for (DM_PAIRS, DM_MIX).
 __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
@@ -1133,9 +1134,9 @@ template<bool Q2 = false>
     DmGuItems gu{};
     if (L.up_type != L.gu_type) {
         switch (L.gu_type * 100 + L.up_type) {
-#define DM_MIX_GU(TG, TU, TD) \
+#define DM_MIX_GU(TG, TU) \
             case TG * 100 + TU: gu = dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
-            DM_MIX(DM_MIX_GU)
+            DM_MIX_GU_FMTS(DM_MIX_GU)
 #undef DM_MIX_GU
             default: break;
         }
