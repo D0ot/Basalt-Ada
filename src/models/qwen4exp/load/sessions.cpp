@@ -234,8 +234,8 @@ int sessions(Context& context) {
         const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
         int64_t n_vocab_s = wo_s != nullptr ? wo_s->ne1 : 0;
         if (n_vocab_s <= 0) {
-            if (const basalt::Json* rec = model_file.meta().get("head_i8")) {
-                if (const basalt::Json* out = rec->get("out"); out != nullptr && out->u64() > 0 && out->u64() <= (uint64_t) INT_MAX)
+            if (const basalt::core::Json* rec = model_file.meta().get("head_i8")) {
+                if (const basalt::core::Json* out = rec->get("out"); out != nullptr && out->u64() > 0 && out->u64() <= (uint64_t) INT_MAX)
                     n_vocab_s = (int64_t) out->u64();
             }
         }
@@ -401,8 +401,8 @@ int sessions(Context& context) {
     const basalt::core::WeightRef* wo = wt.find("output.weight");
     int64_t n_vocab = wo != nullptr ? wo->ne1 : 0;
     if (n_vocab <= 0) {
-        if (const basalt::Json* rec = model_file.meta().get("head_i8")) {
-            if (const basalt::Json* out = rec->get("out"); out != nullptr && out->u64() > 0 && out->u64() <= (uint64_t) INT_MAX)
+        if (const basalt::core::Json* rec = model_file.meta().get("head_i8")) {
+            if (const basalt::core::Json* out = rec->get("out"); out != nullptr && out->u64() > 0 && out->u64() <= (uint64_t) INT_MAX)
                 n_vocab = (int64_t) out->u64();
         }
     }
