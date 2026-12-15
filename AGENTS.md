@@ -13,3 +13,9 @@ Basalt-Ada is a local inference engine targeting NVIDIA Ada Lovelace (`sm_89`) a
 - **No amends, no force-pushes.** Always make new commits.
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
+## Ada Lovelace (`sm_89`) 2xTC & `Qwen4-35B-A3B` Workspace Gates
+
+- **Isolated versioned builds only.** When working inside the dual-repo workspace, build via outer `../build-basalt.sh v<N> --testing` into isolated `build-v<N>/` directories (`-DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS="qwen4exp;inkling2"`) rather than running unisolated `cmake -B build` in the repository root.
+- **`gpu_unlock` 2x FP32-accumulate Tensor Core verification.** Primary target hardware is unlocked NVIDIA Ada `sm_89` (`RTX 4070 12 GB`, 46 SMs, 36 MiB L2, ~89.82 TFLOPS `BF16/FP16/TF32 -> FP32` @ 200 W). Run `./build-v<N>/basalt-device --selftest` (or `--require-2x-tc` before benchmarks) to verify `>= 1.40 TFLOPS/SM` unlocked 2x MMA throughput after driver reloads.
+- **Zero-violation static architecture checks.** Before committing C++/CUDA changes, run `tools/check_cu_includes.sh`, `tools/check_platform_boundary.sh`, `tools/check_stderr_logging.sh`, and `tools/check_model_layering.sh` (all four must pass with 0 violations).
+- **Module-scoped `qwen4exp` kernel invariants & quantization fastpaths.** Read [src/models/qwen4exp/AGENTS.md](src/models/qwen4exp/AGENTS.md) before modifying `src/models/qwen4exp/` or `src/kernels/cuda/` (0 B hot-kernel stack frame, 128 KiB L1/smem ceiling, `T=1..16` column/width bitwise invariance, `+0 B` solo `kVerifyMaxT=8` VRAM isolation, latched `basalt::platform::env`, and 5-tier fastpath verification via `python3 tools/audit_pack_fastpaths.py <pack> --strict`).
