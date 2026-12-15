@@ -277,19 +277,18 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     __threadfence();
     const unsigned want = (unsigned) min(max(keep, 1), kI8pKeepMax);
     for (int c = warp; c < NC; c += WPB) {
-        unsigned v[VHIST / 32], tot[VHIST / 32];   // lane l of row i: bin 32 i + l
-#pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
-#pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
         unsigned run = 0, row_v = 0;
         int rw = -1;
-#pragma unroll
-        for (int i = VHIST / 32 - 1; i >= 0; --i)
-            if (rw < 0) {
-                if (run + tot[i] >= want) { rw = i; row_v = v[i]; }
-                else run += tot[i];
+        for (int i = VHIST / 32 - 1; i >= 0; --i) {
+            const unsigned vi = __ldcg(&vs->hist[c][i * 32 + lane]);
+            const unsigned ti = __reduce_add_sync(0xffffffffu, vi);
+            if (run + ti >= want) {
+                rw = i;
+                row_v = vi;
+                break;
             }
+            run += ti;
+        }
         int bin = -1;
         if (rw >= 0) {
             unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
