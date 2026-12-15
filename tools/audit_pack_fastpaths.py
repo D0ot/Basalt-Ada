@@ -435,14 +435,29 @@ def inspect_tensors(
     }
 
 
+def _tensors_from_basalt_meta(meta_json: dict[str, Any]) -> dict[str, tuple[int, list[int]]]:
+    """Extract {tensor_name: (ggml_type_id, shape)} from a .basalt v2 `meta` JSON section."""
+    tensors: dict[str, tuple[int, list[int]]] = {}
+    for name, info in (meta_json.get("tensors") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        tid = info.get("type_id")
+        if tid is None and isinstance(info.get("type"), str):
+            tid = NAME_TO_TYPE.get(info["type"])
+        if tid is None:
+            continue
+        shape = [int(d) for d in (info.get("shape") or [])]
+        tensors[name] = (int(tid), shape)
+    return tensors
+
+
 def _extract_ple_type(ple_path: pathlib.Path) -> int | None:
     with open(ple_path, "rb") as pf:
         if pf.read(8) == b"BASALTMF":
             pm = ModelFile(str(ple_path))
-            if "gguf" in pm.sections:
-                off, _ = pm.section("gguf")
-                pf.seek(0)
-                _, pt = _read_gguf_stream(pf, off)
+            if "meta" in pm.sections:
+                meta_json = json.loads(pm.read("meta"))
+                pt = _tensors_from_basalt_meta(meta_json)
                 if "per_layer_token_embd.weight" in pt:
                     return pt["per_layer_token_embd.weight"][0]
             return None
@@ -474,8 +489,8 @@ def audit_file(
                         parts = [int(x) for x in line.split()]
                         ut = parts[5] if len(parts) >= 6 else parts[1]
                         exp_layers[parts[0]] = (parts[1], ut, parts[2])
-            off, _sz = mf.section("gguf")
-            g_meta, tensors = _read_gguf_stream(f, off)
+            tensors = _tensors_from_basalt_meta(meta_json)
+            g_meta = meta_json.get("gguf_kv") or {}
             n_ff = int(g_meta.get("qwen4exp.expert_feed_forward_length", 512))
             ple_emb = bool((meta_json.get("ple") or {}).get("embedded", "per_layer_token_embd.weight" in tensors))
             res = inspect_tensors(

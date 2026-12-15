@@ -1,6 +1,7 @@
 """Unit tests for tools/audit_pack_fastpaths.py."""
 from __future__ import annotations
 
+import json
 import pathlib
 import struct
 import sys
@@ -14,6 +15,7 @@ if str(HERE) not in sys.path:
 import audit_pack_fastpaths as apf  # noqa: E402
 from audit_pack_fastpaths import NAME_TO_TYPE  # noqa: E402
 from gguf_reader import GGUF_MAGIC  # noqa: E402
+from model_file import ModelWriter  # noqa: E402
 
 
 def _write_minimal_gguf(path: pathlib.Path, meta_u32: dict[str, int], tensors: list[tuple[str, list[int], int]]) -> None:
@@ -167,6 +169,54 @@ class AuditPackFastpathsTests(unittest.TestCase):
             self.assertTrue(res["all_fastpaths_hit"], res["warnings"])
             self.assertEqual(res["output_head_type"], "Q5_K")
             self.assertEqual(res["output_head_tier"], "2beat_2x8_specialized_head")
+
+    def test_basalt_v2_pack_and_basalt_ple_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pack_p = pathlib.Path(td) / "model.basalt"
+            ple_p = pathlib.Path(td) / "ple.basalt"
+
+            w = ModelWriter(str(pack_p))
+            meta = {
+                "ple": {"embedded": False},
+                "gguf_kv": {"qwen4exp.expert_feed_forward_length": 512},
+                "tensors": {
+                    "output.weight": {"type": "Q6_K", "type_id": NAME_TO_TYPE["Q6_K"], "shape": [2048, 248320]},
+                    "blk.0.attn_qkv.weight": {"type": "Q4_K", "type_id": NAME_TO_TYPE["Q4_K"], "shape": [2048, 8192]},
+                    "blk.0.ffn_gate_shexp.weight": {"type": "Q8_0", "type_id": NAME_TO_TYPE["Q8_0"], "shape": [2048, 512]},
+                    "blk.3.indexer.q_proj.weight": {"type": "BF16", "type_id": NAME_TO_TYPE["BF16"], "shape": [2048, 512]},
+                },
+            }
+            w.add_bytes("meta", json.dumps(meta).encode("utf-8"))
+            w.add_bytes("experts.layout", b"# experts v5\n0 23 12 0 1703936\n1 22 42 1703936 800000 16\n")
+            # Raw tensor payload bytes (not a GGUF file header) in the `gguf` section, matching real .basalt v2 packs.
+            w.add_bytes("gguf", b"\x11\x63\xc0\x75" * 16)
+            w.close()
+
+            wp = ModelWriter(str(ple_p))
+            ple_meta = {
+                "tensors": {
+                    "per_layer_token_embd.weight": {
+                        "type": "Q8_0",
+                        "type_id": NAME_TO_TYPE["Q8_0"],
+                        "shape": [128, 16000000],
+                    }
+                }
+            }
+            wp.add_bytes("meta", json.dumps(ple_meta).encode("utf-8"))
+            wp.add_bytes("gguf", b"\x00" * 64)
+            wp.close()
+
+            res_no_ple = apf.audit_file(pack_p, tables=self.tables)
+            self.assertEqual(res_no_ple["format"], "basalt_v2")
+            self.assertFalse(res_no_ple["all_fastpaths_hit"])
+            self.assertEqual(res_no_ple["ple_type"], "EXTERNAL_REQUIRED")
+
+            res = apf.audit_file(pack_p, ple_path=ple_p, tables=self.tables)
+            self.assertTrue(res["all_fastpaths_hit"], res["warnings"])
+            self.assertEqual(res["n_moe_layers"], 2)
+            self.assertEqual(res["moe_decode_glue_hits"], 2)
+            self.assertEqual(res["output_head_tier"], "1beat_16col_vhead")
+            self.assertEqual(res["ple_type"], "Q8_0")
 
     def test_emit_matrix_markdown(self) -> None:
         md = apf.emit_matrix_markdown(self.tables)
