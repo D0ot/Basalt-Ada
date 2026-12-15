@@ -33,6 +33,7 @@ from serve.api.responses import ResponsesError
 from serve.prompt import primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
+from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import Router
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
@@ -408,7 +409,7 @@ def make_handler(target: Service | Router):
             if path.startswith("/web/"):
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                         ".svg": "image/svg+xml", ".png": "image/png"}
+                         ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp"}
                 f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
                 if "/" in name or "\\" in name or ext not in types or not f.is_file():
@@ -422,8 +423,8 @@ def make_handler(target: Service | Router):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if path == "/api-monitor":                      # the page is inert without the data, so it needs no key
-                body = (ROOT / "serve" / "web" / "monitor.html").read_bytes()
+            if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -432,7 +433,7 @@ def make_handler(target: Service | Router):
                 return
             if path == "/api/monitor":
                 if not self._authorized():
-                    return self._json(401, {"error": {"message": "unauthorized"}})
+                    return
                 q = parse_qs(urlsplit(self.path).query)
                 rid = (q.get("id") or [None])[0]
                 data = gather(router.services, rid)
@@ -453,7 +454,7 @@ def make_handler(target: Service | Router):
                                 return
                         else:
                             svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
-                        entries = [(router.metrics(s), s.prom_snapshot()) for s in svcs]
+                        entries = [(router.metrics(s, model_queue=True), s.prom_snapshot()) for s in svcs]
                         body = render_prometheus(entries).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
@@ -476,13 +477,9 @@ def make_handler(target: Service | Router):
             elif path == "/api/state/stream":
                 if self._authorized():
                     stream_state(self, self.server.ui_state)
-            elif path == "":
-                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+            elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
+                if self._authorized():
+                    self._salty(path)
             elif path in ("/health", "/api/health"):
                 shown = router.shown()
                 load = shown.load_progress()
@@ -812,6 +809,23 @@ def make_handler(target: Service | Router):
                     self._json(403, {"error": {"message": f"{what} only from the server's own page"}})
                     return False
             return True
+
+        def _salty(self, path: str) -> None:
+            """The read-only routes of the console chat's tools: the docs (search, read) and what the server was started with
+            (the --config file and the command line, secrets dropped)."""
+            q = parse_qs(urlsplit(self.path).query)
+            one = lambda k: (q.get(k) or [None])[0]
+            try:
+                if path == "/api/docs/search":
+                    return self._json(200, {"results": DOCS_INDEX.search(one("q") or "")})
+                if path == "/api/docs/read":
+                    return self._json(200, DOCS_INDEX.read(one("path") or "", one("section")))
+            except DocsError as e:
+                return self._json(e.status, {"error": {"message": e.message}})
+            view = getattr(svc, "settings_view", None)
+            if not view:
+                return self._json(409, {"error": {"message": "this server's settings are not known"}})
+            self._json(200, view)
 
         def _logs(self):
             """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""

@@ -6,7 +6,7 @@
 //   XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,...
 //       the counts of the engine run of a request in that slot (the current one, or the last), from its start; the
 //       last field has one entry per draft position (1, 2, ...) up to the last one offered, or "-" before any draft
-//   XMAP <total> <homes> <routed>,...
+//   XMAP <kind> <total> <homes> <routed>,...
 //       the map's sample: `homes` one digit per sampled expert (core::ExpertHome), `routed` its lookups since the last
 //       XMAP line
 //
@@ -112,12 +112,15 @@ public:
     }
     const SlotTally* slot(int b) const { return b >= 0 && (size_t) b < tally_.size() ? &tally_[(size_t) b] : nullptr; }
 
-    static std::string map_line(int64_t total, const std::vector<uint8_t>& homes, const std::vector<uint32_t>& routed) {
-        std::string s = "XMAP " + std::to_string(total) + " ";
+    static std::string map_line(const char* kind, int64_t total, const std::vector<uint8_t>& homes, const std::vector<uint32_t>& routed) {
+        std::string s = std::string("XMAP ") + kind + " " + std::to_string(total) + " ";
         for (const uint8_t h : homes) s += (char) ('0' + (h > 9 ? 9 : h));
         s += " ";
         for (size_t i = 0; i < routed.size(); ++i) s += (i ? "," : "") + std::to_string(routed[i]);
         return s + "\n";
+    }
+    static std::string map_line(int64_t total, const std::vector<uint8_t>& homes, const std::vector<uint32_t>& routed) {
+        return map_line("experts", total, homes, routed);
     }
 
 private:

@@ -1096,7 +1096,8 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     }
     const uint64_t bytes = image.bytes();
     std::lock_guard<std::mutex> lk(mu_);
-    if (queue_bytes_ + bytes > queue_cap) return false;
+    if (budget_ > 0 && bytes > budget_) { refused_budget_.fetch_add(1, std::memory_order_relaxed); return false; }
+    if (queue_bytes_ + bytes > queue_cap) { refused_queue_.fetch_add(1, std::memory_order_relaxed); return false; }
     auto job = std::make_shared<Job>();
     job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
     job->name = conversation_name(identity_, job->key);
@@ -1450,9 +1451,19 @@ ConversationStore::Stats ConversationStore::stats() const {
     Stats s = stats_;
     s.files = 0;
     s.bytes = 0;
-    for (const auto& e : entries_)
+    s.counted = 0;
+    s.budget = budget_;
+    for (const auto& e : entries_) {
+        s.counted += e->bytes;
         if (e->mine) { ++s.files; s.bytes += e->bytes; }
-    for (const auto& [n, p] : parts_) s.bytes += p.bytes;
+    }
+    for (const auto& [n, p] : parts_) {
+        s.bytes += p.bytes;
+        s.counted += p.bytes;
+    }
+    s.refused_budget = (size_t) refused_budget_.load(std::memory_order_relaxed);
+    s.refused_volume = (size_t) refused_volume_.load(std::memory_order_relaxed);
+    s.refused_queue = (size_t) refused_queue_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -1465,6 +1476,7 @@ bool ConversationStore::fits(uint64_t bytes) const {
     if (!open_) return false;
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
     const bool room = free_bytes >= queued + bytes + kSpaceFloor;
+    if (!room) refused_volume_.fetch_add(1, std::memory_order_relaxed);
     if (!room && !full_said_.exchange(true))
         basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "
                           "to disk until it has room (%.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,

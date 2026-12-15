@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
-from serve.config import (build_parser, check_engine_flags,  # noqa: E402
+from serve.config import (settings_view, build_parser, check_engine_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, sampling_defaults_from_config,
                           sampling_items, shared_line, slots_text, start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -408,6 +408,7 @@ def main() -> int:
     router = Router(services, *model_cache_plan(a, services))
     svc = router.front
     svc.image_sources = image_sources
+    svc.settings_view = settings_view(a.config, sys.argv[1:])
     if image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "

@@ -1068,6 +1068,7 @@ class Service:
         return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
+                "gaps": console.gaps() if console is not None and hasattr(console, "gaps") else None,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
@@ -1075,7 +1076,14 @@ class Service:
     def prom_snapshot(self) -> dict:
         """Thread-safe snapshot of Prometheus counters and latency histograms."""
         with self.status_lock:
-            return self.prom.snapshot()
+            snap = self.prom.snapshot()
+        console = getattr(self.engine, "console", None)
+        if console is not None and hasattr(console, "prom_totals"):
+            snap.update(console.prom_totals())
+        ct = getattr(self.engine, "conversation_totals", None)
+        if isinstance(ct, dict):
+            snap["conversation_totals"] = dict(ct)
+        return snap
 
     def _drop_stale_best(self) -> None:
         """A best is a fact about the engine that produced it: a restarted engine (another model, other flags, a

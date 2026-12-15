@@ -67,9 +67,32 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
 
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
+    basalt::protocol::DiskFigures df;
+    const basalt::protocol::DiskFigures* disk_figures = nullptr;
+    if (disk.enabled()) {
+        const auto st = disk.stats();
+        df.files = st.files;
+        df.bytes = st.bytes;
+        df.counted = st.counted;
+        df.budget = st.budget;
+        df.written = st.written;
+        df.written_bytes = st.written_bytes;
+        df.whole_bytes = st.whole_bytes;
+        df.read_bytes = st.read_bytes;
+        df.restored = st.restored;
+        df.evicted = st.evicted;
+        df.dropped = st.dropped;
+        df.streamed = st.streamed;
+        df.streamed_bytes = st.streamed_bytes;
+        df.kv_in_files = st.kv_in_files;
+        df.refused_budget = st.refused_budget;
+        df.refused_volume = st.refused_volume;
+        df.refused_queue = st.refused_queue;
+        disk_figures = &df;
+    }
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
-                                                                    restored, restored_ms));
+                                                                    restored, restored_ms, disk_figures));
 }
 
 bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {

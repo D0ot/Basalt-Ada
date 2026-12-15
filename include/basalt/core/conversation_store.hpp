@@ -49,8 +49,14 @@ public:
     };
     struct Stats {
         size_t files = 0, written = 0, restored = 0, evicted = 0, dropped = 0;
+        size_t streamed = 0;      ///< of `written`: those written a piece at a time with no image in RAM
+        size_t kv_in_files = 0;   ///< of `restored`: those whose K/V stayed in its files until read
+        size_t refused_budget = 0, refused_volume = 0, refused_queue = 0;   ///< writes refused before begun
         uint64_t bytes = 0, written_bytes = 0, read_bytes = 0;
         uint64_t whole_bytes = 0;   ///< what the written conversations hold, their shared files counted in full
+        uint64_t streamed_bytes = 0;
+        uint64_t counted = 0;   ///< every file the budget holds, other settings' files included
+        uint64_t budget = 0;    ///< the byte budget open() was given
     };
 
     ConversationStore();
@@ -108,7 +114,8 @@ private:
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
 
     std::string dir_;
-    mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
+    mutable std::atomic<bool> full_said_{false};
+    mutable std::atomic<uint64_t> refused_budget_{0}, refused_volume_{0}, refused_queue_{0};   ///< fits() said the volume is full, once until it has room again
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;
     mutable std::mutex mu_;

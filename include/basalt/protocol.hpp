@@ -51,10 +51,39 @@ inline std::string context_no_room_line(long long prompt, long long context) {
 /// `CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X]`: the conversation cache's RAM tier and the
 /// parkings RAM admission refused since startup, after a park, a refusal or (with `restored` >= 0, the tokens a request
 /// got back and the ms it took) a restore.
+struct DiskFigures {
+    uint64_t files = 0, bytes = 0, counted = 0, budget = 0;
+    uint64_t written = 0, written_bytes = 0, whole_bytes = 0, read_bytes = 0, restored = 0;
+    uint64_t evicted = 0, dropped = 0;
+    uint64_t streamed = 0, streamed_bytes = 0, kv_in_files = 0;
+    uint64_t refused_budget = 0, refused_volume = 0, refused_queue = 0;
+};
+
 inline std::string conversation_line(size_t parked, size_t bytes, size_t evictions, uint64_t refused,
-                                     long long restored = -1, double restored_ms = 0) {
+                                     long long restored = -1, double restored_ms = 0,
+                                     const DiskFigures* disk = nullptr) {
     std::string l = "CONV parked=" + std::to_string(parked) + " bytes=" + std::to_string(bytes) +
                     " evictions=" + std::to_string(evictions) + " refused=" + std::to_string(refused);
+    if (disk) {
+        const auto word = [&l](const char* name, uint64_t v) { l += " disk_"; l += name; l += "=" + std::to_string(v); };
+        word("files", disk->files);
+        word("bytes", disk->bytes);
+        word("counted", disk->counted);
+        word("budget", disk->budget);
+        word("written", disk->written);
+        word("written_bytes", disk->written_bytes);
+        word("whole_bytes", disk->whole_bytes);
+        word("read_bytes", disk->read_bytes);
+        word("restored", disk->restored);
+        word("evicted", disk->evicted);
+        word("dropped", disk->dropped);
+        word("streamed", disk->streamed);
+        word("streamed_bytes", disk->streamed_bytes);
+        word("kv_in_files", disk->kv_in_files);
+        word("refused_budget", disk->refused_budget);
+        word("refused_volume", disk->refused_volume);
+        word("refused_queue", disk->refused_queue);
+    }
     if (restored >= 0) {
         char ms[32];
         std::snprintf(ms, sizeof ms, "%.1f", restored_ms);
