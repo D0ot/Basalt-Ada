@@ -229,6 +229,13 @@ int main() {
           active.find("BASALT_CONV_CACHE_LOCK=1") != std::string::npos,
           "active_engine_env_overrides lists user-set engine variables");
     unset_env("BASALT_CONV_CACHE_LOCK");
+    unset_env("BASALT_QSA_UNION_CAP");
+    check(env_int("BASALT_QSA_UNION_CAP", 2048, 1, 2048) == 2048, "BASALT_QSA_UNION_CAP defaults to 2048");
+    set_env("BASALT_QSA_UNION_CAP", "1024");
+    check(env_int("BASALT_QSA_UNION_CAP", 2048, 1, 2048) == 1024, "BASALT_QSA_UNION_CAP=1024 parses");
+    set_env("BASALT_QSA_UNION_CAP", "0");
+    check(env_int("BASALT_QSA_UNION_CAP", 2048, 1, 2048) == 2048, "BASALT_QSA_UNION_CAP=0 out-of-range -> 2048");
+    unset_env("BASALT_QSA_UNION_CAP");
     unset_env("BASALT_DEC_MOE_GLUE");
     unset_env("BASALT_HC8_FFN_Q8");
     unset_env("BASALT_BF16_MMA");

@@ -368,6 +368,41 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
         cudaFree(d_mref);
         cudaFree(d_mout);
         cudaFree(d_mtab);
+        if (fmt == 1 && NH == 16) {
+            const int32_t cell = ids[0];
+            const int64_t row = ((int64_t) table[cell / PS] * NKV + 0) * PS + cell % PS;
+            uint16_t orig_ks = 0, orig_vs = 0;
+            const uint16_t inf_scale = 0x7C00;
+            ck(cudaMemcpy(&orig_ks, (const char*) pl.k_scale + row * 4 * 2, 2, cudaMemcpyDeviceToHost), "save ks");
+            ck(cudaMemcpy(&orig_vs, (const char*) pl.v_scale + row * 4 * 2, 2, cudaMemcpyDeviceToHost), "save vs");
+            ck(cudaMemcpy((char*) pl.k_scale + row * 4 * 2, &inf_scale, 2, cudaMemcpyHostToDevice), "poison ks");
+            ck(cudaMemcpy((char*) pl.v_scale + row * 4 * 2, &inf_scale, 2, cudaMemcpyHostToDevice), "poison vs");
+            float* d_union = nullptr;
+            ck(cudaMalloc(&d_union, (size_t) nq * NH * HD * 4), "malloc");
+            void* d_uscratch = nullptr;
+            const uint64_t uscratch = k::qsa_prompt_union_scratch_bytes(nq);
+            ck(cudaMalloc(&d_uscratch, uscratch), "malloc");
+            if (!k::qsa_prompt_attn_union(d_q, pl, d_ids, d_steps, cap, s, d_union, nullptr, nullptr, nq, d_uscratch,
+                                          uscratch, nullptr)) {
+                std::printf("  FAIL: qsa_prompt_attn_union refused G=8 int8 pools\n");
+                guards_ok = false;
+            } else {
+                ck(cudaDeviceSynchronize(), "union");
+                std::vector<float> un((size_t) nq * NH * HD);
+                ck(cudaMemcpy(un.data(), d_union, un.size() * 4, cudaMemcpyDeviceToHost), "down");
+                for (float f : un) {
+                    if (!std::isfinite(f)) {
+                        std::printf("  FAIL: qsa_prompt_attn_union produced non-finite output on poisoned inf scale\n");
+                        guards_ok = false;
+                        break;
+                    }
+                }
+            }
+            ck(cudaMemcpy((char*) pl.k_scale + row * 4 * 2, &orig_ks, 2, cudaMemcpyHostToDevice), "restore ks");
+            ck(cudaMemcpy((char*) pl.v_scale + row * 4 * 2, &orig_vs, 2, cudaMemcpyHostToDevice), "restore vs");
+            cudaFree(d_union);
+            cudaFree(d_uscratch);
+        }
     }
     const char* fname = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s [G=%lld] %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "

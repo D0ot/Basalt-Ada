@@ -141,7 +141,8 @@ __device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE, G>& sm, int c, 
             out[j] = (float) (nibble - 8) * sc;
         }
     } else {
-        const float sc = __half2float(__ushort_as_half(sm.ks[c][d0 / KV_Q8_GROUP]));
+        const float scr = __half2float(__ushort_as_half(sm.ks[c][d0 / KV_Q8_GROUP]));
+        const float sc = isfinite(scr) ? scr : 0.0f;
         const uint2 raw = *reinterpret_cast<const uint2*>(&sm.k[c][d0]);
 #pragma unroll
         for (int j = 0; j < 8; ++j) out[j] = (float) packed_s8(j < 4 ? raw.x : raw.y, j & 3) * sc;
@@ -301,7 +302,8 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
             v0 = (float) ((int) (bits & 15) - 8) * sc;
             v1 = (float) ((int) (bits >> 4) - 8) * sc;
         } else {
-            const float sc = __half2float(__ushort_as_half(sm.vs[c][t / (KV_Q8_GROUP / 2)]));
+            const float scr = __half2float(__ushort_as_half(sm.vs[c][t / (KV_Q8_GROUP / 2)]));
+            const float sc = isfinite(scr) ? scr : 0.0f;
             const ushort raw = *reinterpret_cast<const ushort*>(&sm.v[c][t * 2]);
             v0 = (float) (int8_t) (raw & 0xff) * sc;
             v1 = (float) (int8_t) (raw >> 8) * sc;
@@ -553,7 +555,8 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
                     b0 = *reinterpret_cast<const uint32_t*>(&h0);
                     b1 = *reinterpret_cast<const uint32_t*>(&h1);
                 } else {
-                    const float scl = __half2float(__ushort_as_half(sm.ks[buf][cell][s / 4]));
+                    const float sclr = __half2float(__ushort_as_half(sm.ks[buf][cell][s / 4]));
+                    const float scl = isfinite(sclr) ? sclr : 0.0f;
                     const ushort w0 = *reinterpret_cast<const ushort*>(kr + 16 * s + 2 * c4);
                     const ushort w1 = *reinterpret_cast<const ushort*>(kr + 16 * s + 2 * c4 + 8);
                     b0 = pack_h2((float) (int8_t) (w0 & 0xff) * scl, (float) (int8_t) (w0 >> 8) * scl);
@@ -616,10 +619,14 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
                     mma_16816(o[nt], pa, pack_h2(v0, v1), pack_h2(v2, v3));
                 }
             } else {
-                const float vs0 = __half2float(__ushort_as_half(sm.vs[buf][ca][warp >> 1])),
-                            vs1 = __half2float(__ushort_as_half(sm.vs[buf][ca + 1][warp >> 1])),
-                            vs2 = __half2float(__ushort_as_half(sm.vs[buf][ca + 8][warp >> 1])),
-                            vs3 = __half2float(__ushort_as_half(sm.vs[buf][ca + 9][warp >> 1]));
+                auto fin_sc = [](uint16_t b) {
+                    const float v = __half2float(__ushort_as_half(b));
+                    return isfinite(v) ? v : 0.0f;
+                };
+                const float vs0 = fin_sc(sm.vs[buf][ca][warp >> 1]),
+                            vs1 = fin_sc(sm.vs[buf][ca + 1][warp >> 1]),
+                            vs2 = fin_sc(sm.vs[buf][ca + 8][warp >> 1]),
+                            vs3 = fin_sc(sm.vs[buf][ca + 9][warp >> 1]);
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int dim = 32 * warp + 8 * nt + g8;

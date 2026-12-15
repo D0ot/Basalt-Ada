@@ -202,15 +202,24 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // K8V4/Q4_0 run prompt_attn_kernel modes 3/4.  When streamed (`kv_mode == 1`), resolve Top-K selected blocks
     // directly into `st.map` in overflow-safe sub-batches so only missed selected pages cross PCIe and `st.map`
     // enters decode already warm.
+    const bool can_union = !st.kv_rot && !st.kv_hybrid && !st.kv_nvfp4 && !st.kv_q4;
+    bool gated_done = false;
     if (streamed) {
         const int fmt = core::qsa_kv_format(st);
         const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
         const int64_t q_step = basalt::kernels::kv_stream_prefill_batch(st.n_slots, total_blocks, T);
+        bool all_union = can_union && T > 0;
         for (int64_t q0 = 0; q0 < T; q0 += q_step) {
             const int64_t nb = std::min(q_step, T - q0);
             const int32_t* ids0 = m.sel_ids + q0 * m.cap;
             const int32_t* steps0 = m.steps_dev + q0 * basalt::kernels::kStepCount;
             basalt::kernels::kv_stream_resolve(st.map, pools, st.host, fmt, ids0, steps0, nb, m.cap, s, m.cs);
+            if (all_union && basalt::kernels::qsa_prompt_attn_union(
+                                 m.q + q0 * QDIM, pools, ids0, steps0, m.cap, s, nullptr,
+                                 m.Qf + q0 * (2 * QDIM), m.attn_h + q0 * QDIM, nb, m.attn, m.attn_bytes, m.cs)) {
+                continue;
+            }
+            all_union = false;
             if (!basalt::kernels::qsa_prompt_attn_batch(m.q + q0 * QDIM, pools, ids0, steps0, m.cap, s,
                                                         m.attn + q0 * QDIM, nb, m.cs)) {
                 for (int64_t a0 = 0; a0 < nb; a0 += m.attn_batch) {
@@ -222,6 +231,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                 }
             }
         }
+        gated_done = all_union;
+    } else if (can_union && basalt::kernels::qsa_prompt_attn_union(
+                                m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr, m.Qf, m.attn_h, T,
+                                m.attn, m.attn_bytes, m.cs)) {
+        gated_done = true;
     } else if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                        m.attn, T, m.cs)) {
         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
@@ -231,8 +245,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                    s, m.attn_scratch, m.attn + t0 * QDIM, nb, m.cs);
         }
     }
-    if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
-    gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+    if (!gated_done) {
+        if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
+        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+    }
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
     ++qsa_index;
     return true;

@@ -67,7 +67,11 @@ struct Smem {
     VElem v[CH][VROW];
     float ks[CH][NG];
     float vs[CH][NG];
-    float s[16][CH + 1];
+    // scores [cell][head row], row stride 20 floats: the scores stores and the PV p loads' (gid, 2 tig) thread map
+    // decodes to banks 8 tig + gid - all 32 distinct, eliminating the 2-4-way bank conflicts of [16][CH + 1].
+    float s[CH][16 + 4];
+    static_assert(sizeof(s[0]) == (16 + 4) * sizeof(float),
+                  "the transposed scores' row stride: the stores' and PV loads' bank math assumes 20 floats");
     float qmax[THREADS / 32];
     float alpha[16];
     float lsum[16];
@@ -199,7 +203,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {   // K as int8, V dequantized to fp16 (scale 1)
-                    a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                    const float s = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                    a = isfinite(s) ? s : 0.0f;
                     b = 1.0f;
                 }
                 S.ks[c][g] = a;
@@ -244,10 +249,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             const int c = cb + 2 * tig;
             const bool v0 = (c < nh) && (S.row[c] >= 0);
             const bool v1 = (c + 1 < nh) && (S.row[c + 1] >= 0);
-            S.s[gid][c] = v0 ? sc[0] * qdown : -INFINITY;
-            S.s[gid][c + 1] = v1 ? sc[1] * qdown : -INFINITY;
-            S.s[gid + 8][c] = v0 ? sc[2] * qdown : -INFINITY;
-            S.s[gid + 8][c + 1] = v1 ? sc[3] * qdown : -INFINITY;
+            S.s[c][gid] = v0 ? sc[0] * qdown : -INFINITY;
+            S.s[c + 1][gid] = v1 ? sc[1] * qdown : -INFINITY;
+            S.s[c][gid + 8] = v0 ? sc[2] * qdown : -INFINITY;
+            S.s[c + 1][gid + 8] = v1 ? sc[3] * qdown : -INFINITY;
         }
         __syncthreads();
         // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
@@ -256,7 +261,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             const int r = t >> 3, sub = t & 7;
             float x[PER], mx = -INFINITY;
 #pragma unroll
-            for (int j = 0; j < PER; ++j) { x[j] = S.s[r][sub * PER + j]; mx = fmaxf(mx, x[j]); }
+            for (int j = 0; j < PER; ++j) { x[j] = S.s[sub * PER + j][r]; mx = fmaxf(mx, x[j]); }
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             const float m_old = S.mrow[r];
@@ -265,7 +270,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
                 const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.s[r][sub * PER + j] = e;
+                S.s[sub * PER + j][r] = e;
                 sum += e;
             }
 #pragma unroll
@@ -304,10 +309,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const int cA = ks * 16 + 2 * tig, cB = cA + 8;
                 const float w0 = S.vs[cA][vg] * vup, w1 = S.vs[cA + 1][vg] * vup, w2 = S.vs[cB][vg] * vup,
                             w3 = S.vs[cB + 1][vg] * vup;
-                const float p00 = S.s[gid][cA] * w0, p01 = S.s[gid][cA + 1] * w1;
-                const float p10 = S.s[gid + 8][cA] * w0, p11 = S.s[gid + 8][cA + 1] * w1;
-                const float p02 = S.s[gid][cB] * w2, p03 = S.s[gid][cB + 1] * w3;
-                const float p12 = S.s[gid + 8][cB] * w2, p13 = S.s[gid + 8][cB + 1] * w3;
+                const float p00 = S.s[cA][gid] * w0, p01 = S.s[cA + 1][gid] * w1;
+                const float p10 = S.s[cA][gid + 8] * w0, p11 = S.s[cA + 1][gid + 8] * w1;
+                const float p02 = S.s[cB][gid] * w2, p03 = S.s[cB + 1][gid] * w3;
+                const float p12 = S.s[cB][gid + 8] * w2, p13 = S.s[cB + 1][gid + 8] * w3;
                 uint32_t ah[4], al[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
@@ -775,7 +780,8 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int key = nt * 8 + 2 * lid;
-                const float ks0 = __half2float(ksc[key * 4 + g]), ks1 = __half2float(ksc[(key + 1) * 4 + g]);
+                const float ks0r = __half2float(ksc[key * 4 + g]), ks1r = __half2float(ksc[(key + 1) * 4 + g]);
+                const float ks0 = isfinite(ks0r) ? ks0r : 0.0f, ks1 = isfinite(ks1r) ? ks1r : 0.0f;
                 score[nt][0] = fmaf(ks0, acc[nt][0], score[nt][0]);
                 score[nt][1] = fmaf(ks1, acc[nt][1], score[nt][1]);
                 score[nt][2] = fmaf(ks0, acc[nt][2], score[nt][2]);
@@ -895,8 +901,11 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
         // p.v: B = code * V scale in FP16. A tile whose largest scale exceeds 256 decodes with scales divided by
         // 2^shift and p multiplied by 2^shift (exact), keeping every product finite.
         {
-            const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
-            float vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+            auto fin_h = [](const __half hv) {
+                return (__hisinf(hv) || __hisnan(hv)) ? __ushort_as_half(0) : hv;
+            };
+            const __half vp0 = fin_h(vsc[2 * lane]), vp1 = fin_h(vsc[2 * lane + 1]);
+            float vmax = fmaxf(fabsf(__half2float(vp0)), fabsf(__half2float(vp1)));
 #pragma unroll
             for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, x));
             int shift = 0;
@@ -917,8 +926,8 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ? 
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int g = (db + h) >> 2;
-                    const __half2 s01 = __hmul2(__halves2half2(vsc[key * 4 + g], vsc[(key + 1) * 4 + g]), down);
-                    const __half2 s89 = __hmul2(__halves2half2(vsc[(key + 8) * 4 + g], vsc[(key + 9) * 4 + g]), down);
+                    const __half2 s01 = __hmul2(__halves2half2(fin_h(vsc[key * 4 + g]), fin_h(vsc[(key + 1) * 4 + g])), down);
+                    const __half2 s89 = __hmul2(__halves2half2(fin_h(vsc[(key + 8) * 4 + g]), fin_h(vsc[(key + 9) * 4 + g])), down);
                     uint32_t e0, o0, e1, o1;
                     decode_v_pair(r[2 * h], s01, e0, o0);
                     decode_v_pair(r[2 * h + 1], s89, e1, o1);

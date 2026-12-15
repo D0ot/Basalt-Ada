@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
@@ -80,28 +81,29 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
                                               const int32_t* table, int8_t* codes, uint16_t* scales, int8_t* host_codes,
                                               uint16_t* host_scales, float* wmax) {
     const int groups = HD / KV_Q8_GROUP, g = d / KV_Q8_GROUP, t = d % KV_Q8_GROUP;
-    float a = abs_ieee(x);
+    const float xq = basalt::kernels::q8_1_finite(x);
+    float a = abs_ieee(xq);
     for (int o = 16; o > 0; o >>= 1) a = max_ieee(a, __shfl_xor_sync(0xffffffffu, a, o));
     if ((d & 31) == 0) wmax[d >> 5] = a;
     __syncthreads();
     const float amax = max_ieee(wmax[2 * g], wmax[2 * g + 1]);
-    const uint16_t sbits = f16_from_f32(div_ieee(amax, 127.0f));
-    const float sf = f32_from_f16(sbits);
+    const basalt::kernels::q8_group gs = basalt::kernels::q8_group_quant(amax);
     int q = 0;
-    if (sf > 0.0f) {
-        q = __float2int_rn(div_ieee(x, sf));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    if (gs.sf > 0.0f) {
+        const float dv = div_ieee(xq, gs.sf);
+        if (isfinite(dv)) q = __float2int_rn(dv);
+        q = q < -gs.qcap ? -gs.qcap : (q > gs.qcap ? gs.qcap : q);
     }
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * n_kv_heads + h) * page_size + (pos % page_size);
         codes[row * HD + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) scales[row * groups + g] = sbits;
+        if (t == 0) scales[row * groups + g] = gs.sbits;
     }
     if (host_codes != nullptr) {
         const long long row = ((pos / page_size) * n_kv_heads + h) * page_size + (pos % page_size);
         host_codes[row * HD + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) host_scales[row * groups + g] = sbits;
+        if (t == 0) host_scales[row * groups + g] = gs.sbits;
     }
     __syncthreads();
 }

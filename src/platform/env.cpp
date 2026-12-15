@@ -178,6 +178,7 @@ constexpr EngineKnobSpec kEngineKnobs[] = {
     {"BASALT_QSA_DEC_TC", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},
     {"BASALT_QSA_IDX_FP8", nullptr, KnobKind::Tri, 0, 0, 0.0, 0.0},
     {"BASALT_QSA_PREFILL_FP32", nullptr, KnobKind::QsaPrefillFp32, 0, 0, 0.0, 0.0},
+    {"BASALT_QSA_UNION_CAP", nullptr, KnobKind::Int, 1, 2048, 0.0, 0.0},
     {"BASALT_SH_DEFER_GATE", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},
     {"BASALT_SH_DTC", nullptr, KnobKind::Tri, 0, 0, 0.0, 0.0},
     {"BASALT_SUB8_GY", nullptr, KnobKind::Sub8Gy, 0, 0, 0.0, 0.0},

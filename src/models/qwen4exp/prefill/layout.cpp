@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
@@ -103,7 +104,8 @@ uint64_t hc_set_bytes(size_t T) {
 // queries at a time.
 constexpr int64_t kSelectSlice = 64;
 uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks) {
-    const uint64_t rows = (uint64_t) T * (uint64_t) QDIM * sizeof(float);
+    const uint64_t rows = std::max<uint64_t>((uint64_t) T * (uint64_t) QDIM * sizeof(float),
+                                             basalt::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 256);
     return std::max(rows, basalt::kernels::qsa_block_topk_part_scratch_bytes(std::min<int64_t>((int64_t) T, kSelectSlice),
                                                                               max_blocks));
 }
