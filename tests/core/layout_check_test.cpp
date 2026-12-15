@@ -76,6 +76,16 @@ int main() {
     };
     std::string err;
 
+    // Explicit active_geometry() initialization tracking guard
+    check(!has_active_geometry(), "active_geometry() should start unset before set_active_geometry");
+    ModelGeometry g35 = g;
+    g35.n_embd = 2048;
+    g35.n_ff = 512;
+    set_active_geometry(g35);
+    check(has_active_geometry(), "has_active_geometry() must become true after set_active_geometry");
+    check(active_geometry().n_embd == 2048 && active_geometry().n_ff == 512, "active_geometry() reflects 35B widths");
+    set_active_geometry(g);
+
     WeightTable t;
     build(t, g);
     check(check_all(t, g, err), "the canonical table was refused");

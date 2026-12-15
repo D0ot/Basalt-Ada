@@ -50,6 +50,7 @@ struct ModelGeometry {
 
 /// Active model geometry for the loaded qwen4exp model (defaults to Flash-Next 2560/48/640/10).
 const ModelGeometry& active_geometry();
+bool has_active_geometry() noexcept;
 void set_active_geometry(const ModelGeometry& g);
 
 /// True for the full-attention layers (`full_attention_interval = 4`).
