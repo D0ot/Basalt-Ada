@@ -810,6 +810,31 @@ int main() {
         (void) locked_cache.clear();
         check(locked_cache.locked_bytes() == 0 && mock_held == 0,
               "clear() releases all remaining locked K/V ranges");
+
+        // Destructor and lock replacement must also release held ranges without an explicit clear().
+        {
+            ConversationCache scoped(16 * one, 2, false);
+            scoped.set_lock(&mock_rl, 4 * one);
+            SavedConversation s3;
+            s3.live.ids = {30, 31};
+            ConversationKv kv3;
+            kv3.k.resize(2 * one, 4);
+            s3.kv.push_back(std::move(kv3));
+            check(scoped.put(std::move(s3)) && scoped.locked_bytes() == 2 * one && mock_held == 2 * one,
+                  "scoped cache locks parked K/V before destruction");
+            scoped.set_lock(nullptr, 0);
+            check(scoped.locked_bytes() == 0 && mock_held == 0,
+                  "set_lock(nullptr) unlocks previously locked ranges");
+            scoped.set_lock(&mock_rl, 4 * one);
+            SavedConversation s4;
+            s4.live.ids = {40, 41};
+            ConversationKv kv4;
+            kv4.k.resize(2 * one, 5);
+            s4.kv.push_back(std::move(kv4));
+            check(scoped.put(std::move(s4)) && scoped.locked_bytes() == 2 * one && mock_held == 2 * one,
+                  "re-enabled lock holds parked K/V until scope exit");
+        }
+        check(mock_held == 0, "~ConversationCache unlocks all held K/V ranges on destruction");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

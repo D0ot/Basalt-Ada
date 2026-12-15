@@ -463,6 +463,11 @@ public:
 
     ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
         : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
+    ~ConversationCache() { unlock_all(); }
+    ConversationCache(const ConversationCache&) = delete;
+    ConversationCache& operator=(const ConversationCache&) = delete;
+    ConversationCache(ConversationCache&&) = delete;
+    ConversationCache& operator=(ConversationCache&&) = delete;
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     size_t size() const { return entries_.size(); }
@@ -481,11 +486,13 @@ public:
     /// Opt-in host page lock for parked K/V buffers while an image stays in the RAM cache. Without a hook nothing is
     /// locked (default off); ranges refused by the OS or past `cap` stay pageable without failing the park.
     void set_lock(const HostRangeLock* rl, size_t cap) {
+        unlock_all();
         cap_of_ = [cap] { return cap; };
         range_lock_ = rl;
     }
     template <class CapOf, class = std::enable_if_t<std::is_invocable_r_v<size_t, CapOf>>>
     void set_lock(const HostRangeLock* rl, CapOf&& cap_of) {
+        unlock_all();
         cap_of_ = std::forward<CapOf>(cap_of);
         range_lock_ = rl;
     }
@@ -763,6 +770,14 @@ private:
             locked_ = locked_ > it->second ? locked_ - it->second : 0;
             locked_ranges_.erase(it);
         });
+    }
+
+    void unlock_all() noexcept {
+        if (range_lock_ != nullptr) {
+            for (const auto& [p, n] : locked_ranges_) range_lock_->unlock(p, n);
+        }
+        locked_ranges_.clear();
+        locked_ = 0;
     }
 
     // the bookkeeping of an entry that has left `entries_`

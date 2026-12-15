@@ -107,16 +107,20 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
         int rc = mlock((uint8_t*) p + off, (size_t) n);
-        if (rc != 0 && (errno == ENOMEM || errno == EPERM) && !raised) {
+        int mlock_err = rc != 0 ? errno : 0;
+        if (rc != 0 && (mlock_err == ENOMEM || mlock_err == EPERM) && !raised) {
             raised = true;
             struct rlimit rl {};
             if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < rl.rlim_max) {
                 rl.rlim_cur = rl.rlim_max;
-                if (setrlimit(RLIMIT_MEMLOCK, &rl) == 0) rc = mlock((uint8_t*) p + off, (size_t) n);
+                if (setrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+                    rc = mlock((uint8_t*) p + off, (size_t) n);
+                    mlock_err = rc != 0 ? errno : 0;
+                }
             }
         }
         if (rc != 0) {
-            const int err = errno;
+            const int err = mlock_err;
             r.ok = off > 0;
             std::ostringstream o;
             o << "mlock locked " << (r.locked_bytes >> 20) << " of " << (bytes >> 20) << " MiB: ";
