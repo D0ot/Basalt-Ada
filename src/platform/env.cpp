@@ -170,6 +170,7 @@ constexpr EngineKnobSpec kEngineKnobs[] = {
     {"BASALT_HY4_MMA_GROUPS", "HY4_MMA_GROUPS", KnobKind::Int, 0, 2, 0.0, 0.0},
     {"BASALT_INK_ZHA", "STRATA_INK_ZHA", KnobKind::String, 0, 0, 0.0, 0.0},
     {"BASALT_INK_ZHA_BUDGET", "STRATA_INK_ZHA_BUDGET", KnobKind::Float, 0, 0, -1e9, 1e9},
+    {"BASALT_I8_RASTER", nullptr, KnobKind::Int, 0, 1024, 0.0, 0.0},
     {"BASALT_INK_ZHA_MAX", "STRATA_INK_ZHA_MAX", KnobKind::Int, INT_MIN, INT_MAX, 0.0, 0.0},
     {"BASALT_INK_ZHA_POOL", "STRATA_INK_ZHA_POOL", KnobKind::Int, INT_MIN, INT_MAX, 0.0, 0.0},
     {"BASALT_MMAP_PREFETCH", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},

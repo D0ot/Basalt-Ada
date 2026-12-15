@@ -12,6 +12,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -169,8 +170,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes((int) T));
         head_from_d_ = b.take<int32_t>(4);
     }
-    if (head_ != nullptr && head_->planes_planned()) {
-        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q80p_vhead_scratch_bytes());
+    if (head_ != nullptr && head_->screened()) {
+        vhead_scratch_ = b.take<uint8_t>(head_->i8p() != nullptr ? basalt::kernels::i8p_vhead_scratch_bytes()
+                                                                 : basalt::kernels::q80p_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     }
     hist_snap_ = b.take<float>(T * HS);
@@ -195,10 +197,11 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
 uint64_t Verifier::arena_bytes(const WeightTable& wt, const ModelGeometry& g, const SessionState& ss, const NativeHead* head,
                                int max_t) {
     const WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) return 0;
+    const int64_t nv = wo != nullptr ? wo->ne1 : (head != nullptr && head->loaded() ? head->n_out() : 0);
+    if (nv <= 0) return 0;
     Verifier v;
     v.head_ = head;
-    v.size_window(wo->ne1, g, ss, max_t);
+    v.size_window(nv, g, ss, max_t);
     return v.carve(nullptr, g, ss, max_t);
 }
 
@@ -257,8 +260,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     const WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
-    size_window(wo->ne1, g, ss, max_t);
+    const int64_t nv = wo != nullptr ? wo->ne1 : (head != nullptr && head->loaded() ? head->n_out() : 0);
+    if (nv <= 0) { err = "verify: output.weight is missing"; return false; }
+    size_window(nv, g, ss, max_t);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, IQ = (uint64_t) g.idx_q_heads;

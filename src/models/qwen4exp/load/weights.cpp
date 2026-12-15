@@ -42,7 +42,7 @@ int weights(Context& context) {
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
     const bool planned =
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
-        basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
+        basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err) &&
         (o.dflash2
              ? basalt::core::QfnDflash2::plan_bytes(*context.model_file, g,
                                                     verify_window_max_t(o, (int) g.n_expert_used), mtp_bytes, err, o.batch)

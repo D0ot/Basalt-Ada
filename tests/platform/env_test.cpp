@@ -236,6 +236,10 @@ int main() {
     set_env("BASALT_QSA_UNION_CAP", "0");
     check(env_int("BASALT_QSA_UNION_CAP", 2048, 1, 2048) == 2048, "BASALT_QSA_UNION_CAP=0 out-of-range -> 2048");
     unset_env("BASALT_QSA_UNION_CAP");
+    unset_env("BASALT_I8_RASTER");
+    set_env("BASALT_I8_RASTER", "4");
+    check(env_int("BASALT_I8_RASTER", 0, 0, 1024) == 4, "BASALT_I8_RASTER=4 parses");
+    unset_env("BASALT_I8_RASTER");
     unset_env("BASALT_DEC_MOE_GLUE");
     unset_env("BASALT_HC8_FFN_Q8");
     unset_env("BASALT_BF16_MMA");

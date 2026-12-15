@@ -47,6 +47,7 @@ class KernelFastpathTables:
     prefill_fused_mix: frozenset[tuple[int, int]]
     vhead_1beat_types: frozenset[int]
     vhead_2beat_spec_types: frozenset[int]
+    vhead_i8p_supported: bool
     ple_supported_types: frozenset[int]
 
 
@@ -119,6 +120,7 @@ def load_kernel_tables(repo_root: pathlib.Path = REPO_ROOT) -> KernelFastpathTab
         vhead_2beat.add(int(m.group(1)))
     if "q80p_vhead(" in rec_head:
         vhead_2beat.add(NAME_TO_TYPE["Q8_0"])
+    vhead_i8p = ("load_i8(" in native_head) and ("i8p_vhead(" in rec_head)
     if not vhead_1beat:
         raise RuntimeError("Could not parse 1-beat verify head type from native_head.cpp / record_head.cpp")
 
@@ -146,6 +148,7 @@ def load_kernel_tables(repo_root: pathlib.Path = REPO_ROOT) -> KernelFastpathTab
         prefill_fused_mix=frozenset(fused_mix),
         vhead_1beat_types=frozenset(vhead_1beat),
         vhead_2beat_spec_types=frozenset(vhead_2beat),
+        vhead_i8p_supported=vhead_i8p,
         ple_supported_types=frozenset(ple_types),
     )
 
@@ -227,6 +230,7 @@ def inspect_tensors(
     n_ff: int = 512,
     ple_override_type: int | None = None,
     ple_embedded: bool = True,
+    head_i8_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate fastpath coverage across MoE decode, MoE prefill, dense_tc/shexp/indexer, LM head, and PLE."""
     moe_missing_tensors: list[str] = []
@@ -336,19 +340,35 @@ def inspect_tensors(
                 indexer_invalid.append(f"{name} ({type_name(tid)})")
 
     head_tid = tensors["output.weight"][0] if "output.weight" in tensors else None
-    if head_tid is None:
+    head_type_label: str
+    if head_i8_meta is not None:
+        h_in = int(head_i8_meta.get("in") or 0)
+        h_out = int(head_i8_meta.get("out") or 0)
+        head_type_label = "HEAD_I8"
+        if tables.vhead_i8p_supported and h_in == 2048 and h_out > 0 and h_out % 128 == 0:
+            head_tier = "i8p_bitplane_vhead"
+            head_ok = True
+        else:
+            head_tier = "UNSUPPORTED"
+            head_ok = False
+    elif head_tid is None:
+        head_type_label = "MISSING"
         head_tier = "MISSING"
         head_ok = False
     elif head_tid in tables.vhead_1beat_types:
+        head_type_label = type_name(head_tid)
         head_tier = "1beat_16col_vhead"
         head_ok = True
     elif head_tid in tables.vhead_2beat_spec_types:
+        head_type_label = type_name(head_tid)
         head_tier = "2beat_2x8_specialized_head"
         head_ok = True
     elif head_tid in tables.native_mmvq_types:
+        head_type_label = type_name(head_tid)
         head_tier = "2beat_native_mmvq_fallback"
         head_ok = False
     else:
+        head_type_label = type_name(head_tid)
         head_tier = "UNSUPPORTED"
         head_ok = False
 
@@ -393,7 +413,10 @@ def inspect_tensors(
             f"QSA indexer.{{q,k}}_proj.weight must remain unquantized BF16 (rejected by layer.cpp): "
             f"{', '.join(indexer_invalid[:5])}"
         )
-    if head_tid is None:
+    if head_i8_meta is not None:
+        if not head_ok:
+            warnings.append("meta.head_i8 does not match i8p_head contract (requires n_in == 2048 and n_out % 128 == 0)")
+    elif head_tid is None:
         warnings.append("output.weight is MISSING from inspected GGUF/pack header(s)")
     elif head_tier == "UNSUPPORTED":
         warnings.append(
@@ -401,7 +424,7 @@ def inspect_tensors(
         )
     elif not head_ok:
         warnings.append(
-            f"output.weight ({type_name(head_tid)}) misses specialized q6k_vhead (1-beat 1..16) / q80_vhead / q5k_head (2-beat 2x8) fastpaths"
+            f"output.weight ({type_name(head_tid)}) misses specialized q6k_vhead (1-beat 1..16) / q80_vhead / q5k_head / i8p_vhead fastpaths"
         )
     if ple_tid is not None and not ple_ok:
         warnings.append(
@@ -425,7 +448,7 @@ def inspect_tensors(
         "shexp_dtc_capable": shexp_dtc_capable,
         "shexp_invalid": shexp_invalid,
         "indexer_invalid": indexer_invalid,
-        "output_head_type": type_name(head_tid) if head_tid is not None else "MISSING",
+        "output_head_type": head_type_label,
         "output_head_tier": head_tier,
         "output_head_fastpath": head_ok,
         "ple_type": ple_label,
@@ -493,8 +516,9 @@ def audit_file(
             g_meta = meta_json.get("gguf_kv") or {}
             n_ff = int(g_meta.get("qwen4exp.expert_feed_forward_length", 512))
             ple_emb = bool((meta_json.get("ple") or {}).get("embedded", "per_layer_token_embd.weight" in tensors))
+            hi8 = meta_json.get("head_i8") if isinstance(meta_json.get("head_i8"), dict) and "head_i8" in mf.sections else None
             res = inspect_tensors(
-                tensors, exp_layers, tables, n_ff=n_ff, ple_override_type=ple_tid, ple_embedded=ple_emb
+                tensors, exp_layers, tables, n_ff=n_ff, ple_override_type=ple_tid, ple_embedded=ple_emb, head_i8_meta=hi8
             )
             res["format"] = "basalt_v2"
             res["ple_embedded"] = ple_emb
@@ -563,7 +587,7 @@ def emit_matrix_markdown(tables: KernelFastpathTables | None = None) -> str:
         f"| **1. 稠密投影、共享专家与 Indexer (`dense_tc` / `sh_hi_`)** | `qwen4exp/kernels/dense_tc.cu` · `shared_expert.cu` · `decode/layer.cpp` | `attn_*`/`ssm_out`: {dtc_names}（**{len(tables.dense_tc_types)}** 种）+ 常驻 `BF16`；`ffn_*_shexp`: `sm_89` 默认全走侧流 `sh_hi_` `native_mmvq`（支持全部 **{len(tables.native_mmvq_types)}** 种量化格式：上述 {len(tables.dense_tc_types)} 种 + {mmvq_only}；显式 `BASALT_SH_DTC=1` 时前 {len(tables.dense_tc_types)} 种可切 `dense_tc`）；`indexer.{{q,k}}_proj`: **仅限 `BF16`** | `ffn_*_shexp.weight` **严禁 `BF16` / `Q2_K`**（`sform_of`/`native_of` 拒绝非 `native_mmvq_supported` 格式）；`indexer.{{q,k}}_proj.weight` **严禁量化**；`dense_tc` 须 4B 对齐 |",
         f"| **2. MoE Decode 融合胶水 (`dec_moe_glue`)** | `qwen4exp/kernels/dec_moe.cuh` (`DM_PAIRS` / `DM_MIX`) | **{len(tables.dm_pairs)}** 组同构 `(Gate=Up, Down)` 二元组（见下表）+ **{len(tables.dm_mix)}** 组异构 `Gate!=Up` 三元组 {mix_str} | `dm_formats_built()` 返回 `false`，静默退回非融合分步路由（每窗多出 80 次启动与跨流事件同步） |",
         f"| **3. MoE Prefill 融合核 (`moe_fused_iq`)** | `qwen4exp/prefill/moe_fused_iq.cu` | `v2_kernel` (`cp.async`, Gate/Up 与 Down 独立按 `OR` 准入): Gate/Up {v2_names}，Down 同集合（需 `n_ff % 256 == 0`）+ {extra_d}；`native_kernel`: 同构增加 {v1_names} 及异构 `FUSED_MIX` {fmix_names}；其余 `K-quants` 走 `MMQ point_group` | 非 `v2`/`native` 组合自动回退至原位 48 项指针表 `MMQ point_group`（功能无损，但 `IQ2/IQ3` 漏配会损失 `v2` 吞吐） |",
-        f"| **4. 词表验证头 (`vhead` 1..16 列)** | `decode/native_head.cpp` · `verify/record_head.cpp` | **单拍 `1..16` 列**: {vh1_names}（`q6k_vhead` INT8 TC 粗筛 + 精确重打分 / `q6k_head_mmvq`）；**双拍 `2×8` 列专用核**: {vh2_names}（`q80p_vhead` 位平面 / `q5k_head_mmvq`） | `NativeHead` 仅接受 `native_mmvq_supported` 的 **{len(tables.native_mmvq_types)} 种量化格式**（**`output.weight` 不支持 `BF16`**）；其余量化格式退回通用双拍 `native_mmvq` |",
+        f"| **4. 词表验证头 (`vhead` 1..16 列)** | `decode/native_head.cpp` · `verify/record_head.cpp` | **单拍 `1..16` 列**: {vh1_names}（`q6k_vhead` INT8 TC 粗筛 + 精确重打分 / `q6k_head_mmvq`）；**双拍 `2×8` 列专用核**: {vh2_names}（`q80p_vhead` 位平面 / `q5k_head_mmvq`）+ `head_i8`（`i8p_vhead` W8A8 位平面 + `>8` 列 `i8_gemm_ada`） | `NativeHead` 仅接受 `native_mmvq_supported` 的 **{len(tables.native_mmvq_types)} 种量化格式**（**`output.weight` 不支持 `BF16`**）；其余量化格式退回通用双拍 `native_mmvq` |",
         f"| **5. 外部共享 Engram 表 (`PleTable`)** | `qwen4exp/kernels/ngram.cpp` (`PleTable::open`) | 支持 {ple_names}（共 **{len(tables.ple_supported_types)}** 种）；生产主力为共享 `Q8_0`（`136 B/row`，`--ple-io direct` `4M` 行缓存 ≈ `544 MiB`） | `--no-ple` 主干包（`ple.embedded=false`）须挂载同源 `--ple-model`（审计时亦须显式传入 `--ple-model`） |",
         "",
         "## 2. `DM_PAIRS` 40 层 `dec_moe_glue` 已编译 `(Gate/Up -> Down)` 二元组明细",

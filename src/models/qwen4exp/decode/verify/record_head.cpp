@@ -8,6 +8,8 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -28,9 +30,9 @@ bool Verifier::WindowRecorder::head() {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         const bool head_gr_q8 = fuse_head_gr && !dec_hc && (N % 32 == 0) && v_.xq_ != nullptr &&
-                                v_.head_ != nullptr && v_.head_->loaded() && hc8_inline_q8_enabled();
+                                v_.head_ != nullptr && v_.head_->loaded() && v_.head_->i8p() == nullptr && hc8_inline_q8_enabled();
         const bool head_hcf_q8 = fuse_head_gr && dec_hc && hc_fused_q8_rows_ok() && (N % 32 == 0) &&
-                                 v_.xq_ != nullptr && v_.head_ != nullptr && v_.head_->loaded();
+                                 v_.xq_ != nullptr && v_.head_ != nullptr && v_.head_->loaded() && v_.head_->i8p() == nullptr;
         const size_t xq_row_bytes = (size_t) (N / 32) * 36;
         if (fuse_head_gr) {
             FusedGrArgs fa[kBatchVerifyMaxT];
@@ -74,7 +76,8 @@ bool Verifier::WindowRecorder::head() {
         }
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
-                if (!head_gr_q8 && !head_hcf_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (v_.head_->i8p() == nullptr && !head_gr_q8 && !head_hcf_q8)
+                    native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;
@@ -87,7 +90,14 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
+                if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                    w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                    if (v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
+                        i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
+                                  v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    else
+                        i8p_head(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
+                } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
                     // entries; CUDA0 posts the input beside its own screen, then writes the list into its columns
                     const int r0 = v_.hs_rows_, r1 = (int) v_.n_vocab_ - r0;

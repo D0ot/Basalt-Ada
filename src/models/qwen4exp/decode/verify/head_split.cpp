@@ -56,7 +56,7 @@ bool Verifier::hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t
 static size_t hs_two_input_bytes(int N, int T) { return basalt::kernels::q80p_vhead_input_bytes(N, T); }
 
 int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
-    if (dev1 < 0 || dev1 == dev0) return 0;
+    if (dev1 < 0 || dev1 == dev0 || type < 0) return 0;
     if (hs_two_stage(type, n_vocab, n_embd, max_t, dev0, dev1)) {
         const int64_t r1 = n_vocab - hs_plan_two((int) n_vocab, dev0, dev1);
         return r1 * (int64_t) row_bytes + (int64_t) hs_two_input_bytes((int) n_embd, max_t) + (int64_t) max_t * r1 * 4 +
@@ -70,7 +70,7 @@ int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int
 }
 
 void Verifier::hs_init() {
-    if (head_ == nullptr || !head_->loaded() || head_->vproxy() != nullptr || dm_ == nullptr || dm_->pdev < 0) return;
+    if (head_ == nullptr || head_->weights() == nullptr || head_->vproxy() != nullptr || dm_ == nullptr || dm_->pdev < 0) return;
     const int N = (int) g_->n_embd, V = (int) n_vocab_, T = max_t_;
     const size_t rb = head_->row_bytes();
     if (head_->planes() && head_keep_d_ != nullptr && le_ >= g_->n_layers &&

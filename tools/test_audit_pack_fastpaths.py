@@ -61,6 +61,7 @@ class AuditPackFastpathsTests(unittest.TestCase):
             self.tables.vhead_2beat_spec_types,
             frozenset({NAME_TO_TYPE["Q8_0"], NAME_TO_TYPE["Q5_K"]}),
         )
+        self.assertTrue(self.tables.vhead_i8p_supported)
         self.assertNotIn(NAME_TO_TYPE["BF16"], self.tables.native_mmvq_types)
         # PleTable::open supports all 5 formats
         self.assertEqual(
@@ -220,6 +221,22 @@ class AuditPackFastpathsTests(unittest.TestCase):
             self.assertEqual(res["moe_decode_glue_hits"], 2)
             self.assertEqual(res["output_head_tier"], "1beat_16col_vhead")
             self.assertEqual(res["ple_type"], "Q8_0")
+
+            # A head_i8-only .basalt v2 pack (no output.weight in gguf) hits i8p_bitplane_vhead
+            pack_i8 = pathlib.Path(td) / "model_head_i8.basalt"
+            wi8 = ModelWriter(str(pack_i8))
+            meta_i8 = dict(meta)
+            meta_i8["tensors"] = {k: v for k, v in meta["tensors"].items() if k != "output.weight"}
+            meta_i8["head_i8"] = {"section": "head_i8", "in": 2048, "out": 248320, "scales_offset": 2048 * 248320}
+            wi8.add_bytes("meta", json.dumps(meta_i8).encode("utf-8"))
+            wi8.add_bytes("head_i8", b"\x00" * 256)
+            wi8.add_bytes("experts.layout", b"# experts v5\n0 23 12 0 1703936\n")
+            wi8.add_bytes("gguf", b"\x00" * 64)
+            wi8.close()
+            res_i8 = apf.audit_file(pack_i8, ple_path=ple_p, tables=self.tables)
+            self.assertTrue(res_i8["all_fastpaths_hit"], res_i8["warnings"])
+            self.assertEqual(res_i8["output_head_type"], "HEAD_I8")
+            self.assertEqual(res_i8["output_head_tier"], "i8p_bitplane_vhead")
 
     def test_emit_matrix_markdown(self) -> None:
         md = apf.emit_matrix_markdown(self.tables)

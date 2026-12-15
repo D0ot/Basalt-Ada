@@ -5,6 +5,9 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/log.hpp"
@@ -672,11 +675,13 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     n_scored_ = n_vocab_;
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+    const bool i8p_rows_ok = cc_major >= 8 && head_->i8p() != nullptr &&
+                             basalt::kernels::i8p_supported(hidden_size_);
     const bool q80_rows_ok = cc_major >= 8 && head_->type() == 8 &&
                              (!head_->planes() || basalt::kernels::q80p_supported(hidden_size_, 1)) &&
                              hidden_size_ >= 1024 && (hidden_size_ % 32) == 0;
     const bool q6k_rows_ok = head_->type() == 14 && basalt::kernels::q6k_head_supported(hidden_size_, 1);
-    if (!env_head_whole() && (q80_rows_ok || q6k_rows_ok)) {
+    if (!env_head_whole() && (i8p_rows_ok || q80_rows_ok || q6k_rows_ok)) {
         std::vector<int32_t> base_ids;
         if (mf.find("mtp/draft_vocab") != nullptr) {
             if (!dflash2_read_list(mf.range("mtp/draft_vocab"), n_vocab_, selector_top_k_, base_ids, err)) {
@@ -1430,16 +1435,27 @@ void QfnDflash2::draft_head(int store, int n_draft, cudaStream_t stream, bool& h
     basalt::kernels::PdlScope pdl(true, true);
     wg::norm_pack(d_x_ + H, norm_, eps_, H, n_draft, d_act_, d_xn_, stream);
     if (head_mode_ == Dflash2Head::Listed) {
-        basalt::kernels::native_quantize_q8_1(d_xn_, d_head_xq_, H, n_draft, stream);
-        if (head_->type() == 14) {
-            head_ok = basalt::kernels::q6k_head_mmvq_rows_multi(head_->weights(), st.d_row_ids, d_head_xq_,
-                                                                d_logits_, H, n_scored_, n_draft, stream);
+        if (head_->i8p() != nullptr) {
+            basalt::kernels::w8a8_quantize(d_xn_, d_head_xq_, H, n_draft, stream);
+            basalt::kernels::i8p_head_rows(head_->i8p(), H, n_vocab_, st.d_row_ids, n_scored_, d_head_xq_, n_draft,
+                                           d_logits_, stream);
+            for (int t = 0; t < n_draft; ++t)
+                basalt::kernels::q5k_head_mask_unmapped(
+                    d_logits_ + (size_t) t * (size_t) n_scored_ + (size_t) n_base_, st.d_row_ids + n_base_,
+                    (int) Dflash2CtxRows::kRows, stream);
+            head_ok = true;
         } else {
-            head_ok = head_->planes()
-                ? basalt::kernels::q80p_mmvq_rows_multi(head_->weights(), st.d_row_ids, d_head_xq_,
-                                                        d_logits_, H, n_scored_, n_draft, stream)
-                : basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), st.d_row_ids, d_head_xq_,
-                                                         d_logits_, H, n_scored_, n_draft, stream);
+            basalt::kernels::native_quantize_q8_1(d_xn_, d_head_xq_, H, n_draft, stream);
+            if (head_->type() == 14) {
+                head_ok = basalt::kernels::q6k_head_mmvq_rows_multi(head_->weights(), st.d_row_ids, d_head_xq_,
+                                                                    d_logits_, H, n_scored_, n_draft, stream);
+            } else {
+                head_ok = head_->planes()
+                    ? basalt::kernels::q80p_mmvq_rows_multi(head_->weights(), st.d_row_ids, d_head_xq_,
+                                                            d_logits_, H, n_scored_, n_draft, stream)
+                    : basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), st.d_row_ids, d_head_xq_,
+                                                             d_logits_, H, n_scored_, n_draft, stream);
+            }
         }
     } else {
         std::string ignored;
@@ -1861,20 +1877,36 @@ void QfnDflash2::draft_batch2_body(int s0, int s1, const NativeEmbed* emb, int n
                           d_xn_ + (size_t) c * (size_t) n_draft * (size_t) H, stream);
         }
         if (head_mode_ == Dflash2Head::Listed) {
-            basalt::kernels::native_quantize_q8_1(d_xn_, d_head_xq_, H, D_tot, stream);
-            for (int c = 0; c < 2 && head_ok; ++c) {
-                const StoreState& st = stores_[(size_t) stores[c]];
-                const void* xq_c = static_cast<const uint8_t*>(d_head_xq_) + (size_t) c * (size_t) n_draft * xq_row_bytes;
-                float* log_c = d_logits_ + (size_t) c * (size_t) n_draft * (size_t) n_scored_;
-                if (head_->type() == 14) {
-                    head_ok = basalt::kernels::q6k_head_mmvq_rows_multi(head_->weights(), st.d_row_ids, xq_c,
-                                                                        log_c, H, n_scored_, n_draft, stream);
-                } else {
-                    head_ok = head_->planes()
-                        ? basalt::kernels::q80p_mmvq_rows_multi(head_->weights(), st.d_row_ids, xq_c,
-                                                                log_c, H, n_scored_, n_draft, stream)
-                        : basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), st.d_row_ids, xq_c,
-                                                                 log_c, H, n_scored_, n_draft, stream);
+            if (head_->i8p() != nullptr) {
+                for (int c = 0; c < 2 && head_ok; ++c) {
+                    const StoreState& st = stores_[(size_t) stores[c]];
+                    const void* xq_c = static_cast<const uint8_t*>(d_head_xq_) + (size_t) c * (size_t) n_draft * xq_row_bytes;
+                    float* log_c = d_logits_ + (size_t) c * (size_t) n_draft * (size_t) n_scored_;
+                    basalt::kernels::w8a8_quantize(d_xn_ + (size_t) c * (size_t) n_draft * (size_t) H, xq_c, H, n_draft,
+                                                   stream);
+                    basalt::kernels::i8p_head_rows(head_->i8p(), H, n_vocab_, st.d_row_ids, n_scored_, xq_c, n_draft,
+                                                   log_c, stream);
+                    for (int t = 0; t < n_draft; ++t)
+                        basalt::kernels::q5k_head_mask_unmapped(
+                            log_c + (size_t) t * (size_t) n_scored_ + (size_t) n_base_, st.d_row_ids + n_base_,
+                            (int) Dflash2CtxRows::kRows, stream);
+                }
+            } else {
+                basalt::kernels::native_quantize_q8_1(d_xn_, d_head_xq_, H, D_tot, stream);
+                for (int c = 0; c < 2 && head_ok; ++c) {
+                    const StoreState& st = stores_[(size_t) stores[c]];
+                    const void* xq_c = static_cast<const uint8_t*>(d_head_xq_) + (size_t) c * (size_t) n_draft * xq_row_bytes;
+                    float* log_c = d_logits_ + (size_t) c * (size_t) n_draft * (size_t) n_scored_;
+                    if (head_->type() == 14) {
+                        head_ok = basalt::kernels::q6k_head_mmvq_rows_multi(head_->weights(), st.d_row_ids, xq_c,
+                                                                            log_c, H, n_scored_, n_draft, stream);
+                    } else {
+                        head_ok = head_->planes()
+                            ? basalt::kernels::q80p_mmvq_rows_multi(head_->weights(), st.d_row_ids, xq_c,
+                                                                    log_c, H, n_scored_, n_draft, stream)
+                            : basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), st.d_row_ids, xq_c,
+                                                                     log_c, H, n_scored_, n_draft, stream);
+                    }
                 }
             }
         } else {

@@ -7,7 +7,7 @@
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
         [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
-    python3 tools/convert/convert.py (--dspark FILE | --dfly FILE | --mtp-gguf GGUF | --mmproj FILE | --dflash2 DIR | --roll-back) --into PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py (--dspark FILE | --dfly FILE | --mtp-gguf GGUF | --mmproj FILE | --dflash2 DIR | --head-i8 DIR | --roll-back) --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
@@ -94,7 +94,7 @@ Dense requantization
   BF16 shards (each tensor is checked against the Q8_0 copy in PACK); without it the Q8_0 values are requantized.
 
 Grafting a drafter or vision projector onto an existing pack (--into)
-  (--dspark FILE | --dfly FILE | --mtp-gguf GGUF | --mmproj FILE | --dflash2 DIR) --into PACK.basalt --undo-dir DIR
+  (--dspark FILE | --dfly FILE | --mtp-gguf GGUF | --mmproj FILE | --dflash2 DIR | --head-i8 DIR) --into PACK.basalt --undo-dir DIR
                      appends the new section(s) and an updated meta past the file's end and replaces the header in one
                      write: no existing section moves or changes. DIR (new) keeps the old header and meta;
   --roll-back --into PACK.basalt --undo-dir DIR
@@ -631,7 +631,7 @@ def convert(a) -> None:
             if base is not None:
                 prefixes = ("vision/", "dspark/", "dflash2/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/", "dflash2/")
                 for name in base.names():
-                    if name != "vision/text_vocab" and (name == "dfly" or name.startswith(prefixes)):
+                    if name != "vision/text_vocab" and (name in ("dfly", "head_i8") or name.startswith(prefixes)):
                         off, size = base.section(name)
                         job.file(name, a.sections_from, off, size)
                         if not dry and w.entries[-1][3] != base.sections[name][2]:
@@ -711,6 +711,7 @@ def convert(a) -> None:
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
+                **({"head_i8": base_meta["head_i8"]} if base is not None and "head_i8" in base_meta else {}),
                 **({"ple": {"embedded": False}} if no_ple else {}),
             }
             if mtp_gguf is not None:
@@ -1027,7 +1028,8 @@ def main():
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
-    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --mtp-gguf, --mmproj, --dflash2 or --roll-back: graft onto or restore this pack in place")
+    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --mtp-gguf, --mmproj, --dflash2, --head-i8 or --roll-back: graft onto or restore this pack in place")
+    ap.add_argument("--head-i8", metavar="DIR", help="with --into and --undo-dir: attach row-scaled int8 output head rounded once from DIR's BF16 lm_head.weight")
     ap.add_argument("--mtp-gguf", metavar="GGUF", help="with --into and --undo-dir: attach quantized MTP dense tensors from source GGUF as mtp/gguf")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
@@ -1070,8 +1072,8 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.mtp_gguf) + bool(a.mmproj) + bool(a.dflash2) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --mtp-gguf, --mmproj, --dflash2 or --roll-back, and nothing else")
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.mtp_gguf) + bool(a.mmproj) + bool(a.dflash2) + bool(a.head_i8) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --mtp-gguf, --mmproj, --dflash2, --head-i8 or --roll-back, and nothing else")
         if a.dfly:
             from dfly_attach import add_dfly
             add_dfly(a, source_record)
@@ -1082,9 +1084,14 @@ def main():
         elif a.dflash2:
             from dflash2_qwen4 import add_dflash2_qwen4
             add_dflash2_qwen4(a, die)
+        elif a.head_i8:
+            from head_i8_attach import add_head_i8
+            add_head_i8(a, die)
         else:
             add_dspark(a)
         return
+    if a.head_i8:
+        ap.error("--head-i8 takes --into and --undo-dir")
     if a.dfly and not a.nvfp4:
         ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
     if a.dense_q6k and not a.nvfp4:

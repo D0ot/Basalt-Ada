@@ -28,6 +28,7 @@
 //   mtp/dense, mtp/dense.index, mtp/experts, mtp/draft_vocab
 //                            the drafter (the files of an mtp runtime directory)
 //   hc8                      the 8-bit copies of the hyper-connection matrices (model_file.hpp), required
+//   head_i8                  optional row-scaled int8 output head [vocab][n_embd] + FP32 row scales; meta.head_i8 records it
 //   dspark/gguf              a DSpark drafter GGUF, whole; optional, meta.dspark records it
 //   vision/mmproj            the vision projector GGUF, whole
 //   vision/<name>            anything else the vision sidecar reads

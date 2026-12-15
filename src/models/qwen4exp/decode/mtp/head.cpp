@@ -9,8 +9,9 @@ using namespace mtp_detail;
 namespace {
 // a Q5_K or Q8_0 draft head keeps context rows after its base rows; a Q6_K or Q8_0 head reads the main head's rows
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy
-bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0; }
-bool draft_rows_mapped(int head_type) { return head_type == 14 || head_type == GGML_Q8_0; }
+constexpr int kI8Head = -1;   // NativeHead::type() of an int8 head (head_i8)
+bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0 || head_type == kI8Head; }
+bool draft_rows_mapped(int head_type) { return head_type == 14 || head_type == GGML_Q8_0 || head_type == kI8Head; }
 bool draft_proxy(int head_type) { return head_type == 13 || head_type == 14 || head_type == GGML_Q8_0; }
 }  // namespace
 
@@ -80,10 +81,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         }
         (void) cudaGetLastError();
     }
-    const WeightRef* wo = wt.find("output.weight");
-    if (!wo) { err = "mtp: output.weight is missing"; return false; }
-    n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head"; return false; }
+    const WeightRef* wo = wt.find("output.weight");
+    n_vocab_ = wo != nullptr ? wo->ne1 : head->n_out();
+    if (n_vocab_ <= 0) { err = "mtp: output.weight is missing"; return false; }
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";

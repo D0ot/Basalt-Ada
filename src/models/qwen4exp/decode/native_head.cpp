@@ -2,9 +2,12 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/platform/memory.hpp"
@@ -19,9 +22,24 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
+    if (i8p_) cudaFree(i8p_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
     if (weights_) cudaFree(weights_);
+}
+
+bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelFile& mf, uint64_t& out,
+                            std::string& err) {
+    if (const Json* rec = mf.meta().get("head_i8")) {
+        const Json *in = rec->get("in"), *n = rec->get("out");
+        if (in == nullptr || n == nullptr) {
+            err = "native head: meta.head_i8 has no shape";
+            return false;
+        }
+        out = basalt::kernels::w8a8_plane_bytes((long long) n->u64(), (int) in->u64());
+        return true;
+    }
+    return plan_bytes(shards, out, err);
 }
 
 bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& out, std::string& err) {
@@ -41,6 +59,17 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
         err = std::string("native head: ") + error.what();
         return false;
     }
+}
+
+bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& mf, int64_t n_in, int64_t n_out,
+                      LoadPlan& reads, std::string& err) {
+    if (loaded()) { err = "native head is already loaded"; return false; }
+    if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
+        err = "native head requires positive int32 dimensions and whole 256-value rows";
+        return false;
+    }
+    if (mf.meta().get("head_i8") != nullptr) return load_i8(mf, n_in, n_out, reads, err);
+    return load(shards, n_in, n_out, reads, err);
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err) {
@@ -107,10 +136,61 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
     }
 }
 
-bool NativeHead::planes_planned() const { return loaded() && type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1); }
+bool NativeHead::planes_planned() const { return weights_ != nullptr && type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1); }
+
+bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err) {
+    const Json* rec = mf.meta().get("head_i8");
+    const Json *in = rec ? rec->get("in") : nullptr, *out = rec ? rec->get("out") : nullptr,
+               *so = rec ? rec->get("scales_offset") : nullptr;
+    const FileRange r = mf.range("head_i8");
+    const uint64_t codes = (uint64_t) n_in * (uint64_t) n_out;
+    const uint64_t sc_bytes = (uint64_t) n_out * 4;
+    if (in == nullptr || out == nullptr || so == nullptr || r.empty() || (int64_t) in->u64() != n_in ||
+        (int64_t) out->u64() != n_out || !basalt::kernels::i8p_supported((int) n_in) || n_out % 128 != 0 ||
+        so->u64() < codes || so->u64() > r.bytes || r.bytes - so->u64() < sc_bytes) {
+        err = "native head: meta.head_i8 does not describe a valid int8 head of the canonical dimensions";
+        return false;
+    }
+    n_in_ = (int) n_in;
+    n_out_ = (int) n_out;
+    type_ = -1;
+    bytes_ = basalt::kernels::w8a8_plane_bytes(n_out_, n_in_);
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes_) != cudaSuccess ||
+        cudaMalloc(&scratch_, basalt::kernels::native_q8_1_bytes((int) n_in, 1)) != cudaSuccess) {
+        if (p != nullptr) cudaFree(p);
+        cudaGetLastError();
+        err = "native head: no room for the int8 head";
+        return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    const int file = reads.file(r.path);
+    LoadItem c;
+    c.file = file;
+    c.off = r.offset;
+    c.bytes = codes;
+    c.dev = p;
+    c.device = dev;
+    reads.add(c);
+    LoadItem sc = c;
+    sc.off = r.offset + so->u64();
+    sc.bytes = sc_bytes;
+    sc.dev = static_cast<uint8_t*>(p) + ((codes + 15) & ~15ull);
+    reads.add(sc);
+    i8p_ = p;
+    return true;
+}
 
 bool NativeHead::finish(std::string& err) {
     if (!loaded()) return true;
+    if (i8p_ != nullptr) {   // the int8 rows as bit planes, in place: every kernel of this head reads them
+        basalt::kernels::i8p_pack(i8p_, n_in_, n_out_, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = "native head: the int8 head's bit planes failed";
+            return false;
+        }
+    }
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
     if (planes_planned()) {
         basalt::kernels::q80p_pack(weights_, n_out_, nullptr, n_in_);
@@ -136,12 +216,16 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
 }
 
 bool NativeHead::run_rows(const float* mixed, int n_rows, void* xq_scratch, float* logits, void* stream, std::string& err) const {
-    if (!loaded() || !mixed || !logits || !stream || !xq_scratch || n_rows < 1 || n_rows > 8) {
-        err = "native head requires loaded weights, device buffers, scratch, n_rows in 1..8 and an explicit stream";
+    const int max_rows = i8p_ != nullptr ? 16 : 8;
+    if (!loaded() || !mixed || !logits || !stream || !xq_scratch || n_rows < 1 || n_rows > max_rows) {
+        err = "native head requires loaded weights, device buffers, scratch, supported n_rows and an explicit stream";
         return false;
     }
     try {
-        if (type_ == 13) {
+        if (i8p_ != nullptr) {
+            basalt::kernels::w8a8_quantize(mixed, xq_scratch, n_in_, n_rows, stream);
+            basalt::kernels::i8p_head(i8p_, n_in_, n_out_, xq_scratch, n_rows, logits, stream);
+        } else if (type_ == 13) {
             basalt::kernels::native_q5_k_f32(weights_, mixed, xq_scratch, logits, n_in_, n_out_, n_rows, stream);
         } else if (planes_) {
             basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
@@ -167,8 +251,9 @@ bool NativeHead::run_rows(const float* mixed, int n_rows, void* xq_scratch, floa
 
 bool NativeHead::run_rows_approx(const float* mixed, int n_rows, void* xq_scratch, void* vhead_scratch,
                                  float* logits, void* stream, std::string& err) const {
-    if (!loaded() || !mixed || !logits || !stream || !xq_scratch || n_rows < 1 || n_rows > 8) {
-        err = "native head requires loaded weights, device buffers, scratch, n_rows in 1..8 and an explicit stream";
+    const int max_rows = i8p_ != nullptr ? 16 : 8;
+    if (!loaded() || !mixed || !logits || !stream || !xq_scratch || n_rows < 1 || n_rows > max_rows) {
+        err = "native head requires loaded weights, device buffers, scratch, supported n_rows and an explicit stream";
         return false;
     }
     if (type_ == 14 && vproxy_ != nullptr && vhead_scratch != nullptr &&
