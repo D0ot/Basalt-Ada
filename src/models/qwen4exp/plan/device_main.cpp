@@ -126,6 +126,10 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+            } else if (require_2x_tc && d.cc_major == 8 && d.cc_minor == 9) {
+                basalt::log::error("basalt-device",
+                                   "--require-2x-tc failed: BF16->FP32 MMA throughput probe unavailable on sm_89");
+                return 1;
             }
             std::printf("basalt-device selftest OK\n");
         }

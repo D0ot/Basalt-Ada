@@ -68,8 +68,8 @@ bf16_fp32_mma_probe_kernel(float* __restrict__ sink, int iters, uint32_t seed_a,
 
     const float acc = (d00 + d01 + d02 + d03) + (d10 + d11 + d12 + d13) +
                       (d20 + d21 + d22 + d23) + (d30 + d31 + d32 + d33);
-    if (sink != nullptr && iters < 0) {
-        sink[blockIdx.x * blockDim.x + threadIdx.x] = acc;
+    if (sink != nullptr && iters < 0 && blockIdx.x == 0) {
+        sink[threadIdx.x] = acc;
     }
 #else
     (void) sink; (void) iters; (void) seed_a; (void) seed_b;
@@ -327,16 +327,21 @@ Bf16MmaProbe probe_bf16_fp32_mma(int ordinal) {
 
 #if BASALT_CUDA_CC >= 80
     check(cudaSetDevice(ordinal), "cudaSetDevice");
-    float* sink = nullptr;
-    if (cudaMalloc(&sink, 256 * sizeof(float)) != cudaSuccess) {
+    struct ProbeGuard {
+        float* sink = nullptr;
+        cudaEvent_t ev0 = nullptr;
+        cudaEvent_t ev1 = nullptr;
+        ~ProbeGuard() {
+            if (ev0) cudaEventDestroy(ev0);
+            if (ev1) cudaEventDestroy(ev1);
+            if (sink) cudaFree(sink);
+        }
+    } guard;
+    if (cudaMalloc(&guard.sink, 256 * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
         return out;
     }
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    if (cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess) {
-        if (ev0) cudaEventDestroy(ev0);
-        if (ev1) cudaEventDestroy(ev1);
-        cudaFree(sink);
+    if (cudaEventCreate(&guard.ev0) != cudaSuccess || cudaEventCreate(&guard.ev1) != cudaSuccess) {
         cudaGetLastError();
         return out;
     }
@@ -350,14 +355,16 @@ Bf16MmaProbe probe_bf16_fp32_mma(int ordinal) {
 
     auto measure_once = [&](int w_iters) -> float {
         if (w_iters > 0) {
-            bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(sink, w_iters, 0x3f803f80u, 0x3f803f80u);
+            bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(guard.sink, w_iters, 0x3f803f80u, 0x3f803f80u);
+            check(cudaGetLastError(), "probe warmup launch");
         }
-        check(cudaEventRecord(ev0), "probe event start");
-        bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(sink, timed_iters, 0x3f803f80u, 0x3f803f80u);
-        check(cudaEventRecord(ev1), "probe event stop");
-        check(cudaEventSynchronize(ev1), "probe event sync");
+        check(cudaEventRecord(guard.ev0), "probe event start");
+        bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(guard.sink, timed_iters, 0x3f803f80u, 0x3f803f80u);
+        check(cudaGetLastError(), "probe timed launch");
+        check(cudaEventRecord(guard.ev1), "probe event stop");
+        check(cudaEventSynchronize(guard.ev1), "probe event sync");
         float ms = 0.0f;
-        check(cudaEventElapsedTime(&ms, ev0, ev1), "probe elapsed");
+        check(cudaEventElapsedTime(&ms, guard.ev0, guard.ev1), "probe elapsed");
         return ms;
     };
 
@@ -369,22 +376,19 @@ Bf16MmaProbe probe_bf16_fp32_mma(int ordinal) {
         if (pass1_per_sm < 1.40) {
             float ramp_ms = 0.0f;
             for (int r = 0; r < 8 && ramp_ms < 55.0f; ++r) {
-                check(cudaEventRecord(ev0), "probe ramp start");
-                bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(sink, 65536, 0x3f803f80u, 0x3f803f80u);
-                check(cudaEventRecord(ev1), "probe ramp stop");
-                check(cudaEventSynchronize(ev1), "probe ramp sync");
+                check(cudaEventRecord(guard.ev0), "probe ramp start");
+                bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(guard.sink, 65536, 0x3f803f80u, 0x3f803f80u);
+                check(cudaGetLastError(), "probe ramp launch");
+                check(cudaEventRecord(guard.ev1), "probe ramp stop");
+                check(cudaEventSynchronize(guard.ev1), "probe ramp sync");
                 float step_ms = 0.0f;
-                check(cudaEventElapsedTime(&step_ms, ev0, ev1), "probe ramp elapsed");
+                check(cudaEventElapsedTime(&step_ms, guard.ev0, guard.ev1), "probe ramp elapsed");
                 ramp_ms += step_ms;
             }
             const float retry_ms = measure_once(0);
             if (retry_ms > 0.0f && retry_ms < best_ms) best_ms = retry_ms;
         }
     }
-
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
-    cudaFree(sink);
 
     if (best_ms > 0.0f) {
         out.supported = true;
