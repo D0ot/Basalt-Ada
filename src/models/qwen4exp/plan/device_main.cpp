@@ -21,14 +21,18 @@ static std::string human(uint64_t b) {
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    bool require_2x_tc = false;
     bool list_devices = false;
     bool link_rates = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
+        else if (std::strcmp(argv[i], "--require-2x-tc") == 0) { selftest = true; require_2x_tc = true; }
         else if (std::strcmp(argv[i], "--list-devices") == 0) list_devices = true;
         else if (std::strcmp(argv[i], "--link-rates") == 0) link_rates = true;
         else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("usage: basalt-device [--selftest] [--list-devices] [--link-rates]\n"
+            std::printf("usage: basalt-device [--selftest] [--require-2x-tc] [--list-devices] [--link-rates]\n"
+                        "  --selftest      verify device arena alignment, refusal bounds, and BF16->FP32 MMA rate\n"
+                        "  --require-2x-tc fail selftest on sm_89 if gpu_unlock 2x FP32-acc Tensor Core rate is inactive\n"
                         "  --list-devices  every GPU the runtime enumerates, numbered as\n"
                         "                  CUDA_VISIBLE_DEVICES numbers them, and whether this binary can run it\n"
                         "  --link-rates    per GPU, one line \"pcie_h2d BUS_ID GB_PER_S\": pinned host-to-device copy speed\n");
@@ -69,7 +73,8 @@ int main(int argc, char** argv) {
         const basalt::core::DeviceInfo d = basalt::core::device_info(0);
         std::printf("device %d: %s\n", d.ordinal, d.name.c_str());
         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
-        std::printf("  multiprocessors     %d\n", d.multi_processor_count);
+        std::printf("  multiprocessors     %d   (L2 %.1f MiB)\n", d.multi_processor_count,
+                    (double) d.l2_cache_bytes / (1024.0 * 1024.0));
         std::printf("  VRAM total / free   %s / %s\n", human(d.total_bytes).c_str(), human(d.free_bytes).c_str());
         std::printf("  driver / runtime    %d / %d\n", d.driver_version, d.runtime_version);
 
@@ -102,6 +107,25 @@ int main(int argc, char** argv) {
                 return 1;
             } catch (const basalt::core::CudaError&) {
                 std::printf("selftest: over-allocation refused as required\n");
+            }
+            const basalt::core::Bf16MmaProbe mma = basalt::core::probe_bf16_fp32_mma(0);
+            if (mma.supported) {
+                std::printf("selftest: bf16->fp32 mma %.2f TFLOPS (%.2f TFLOPS/SM in %.2f ms, %s)\n",
+                            mma.tflops, mma.tflops_per_sm, mma.ms,
+                            (d.cc_major == 8 && d.cc_minor == 9)
+                                ? (mma.unlocked_2x ? "sm_89 2x Tensor Core UNLOCKED" : "sm_89 stock 1x cap")
+                                : "ok");
+                if (d.cc_major == 8 && d.cc_minor == 9 && !mma.unlocked_2x) {
+                    basalt::log::warn("basalt-device",
+                                      "sm_89 BF16->FP32 MMA measured %.2f TFLOPS (%.2f TFLOPS/SM < 1.40): "
+                                      "gpu_unlock 2x Tensor Core pipeline appears INACTIVE",
+                                      mma.tflops, mma.tflops_per_sm);
+                    if (require_2x_tc) {
+                        basalt::log::error("basalt-device",
+                                           "--require-2x-tc failed: re-apply gpu_unlock before running benchmarks");
+                        return 1;
+                    }
+                }
             }
             std::printf("basalt-device selftest OK\n");
         }

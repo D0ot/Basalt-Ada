@@ -26,7 +26,20 @@ struct DeviceInfo {
     uint64_t free_bytes = 0;
     int driver_version = 0, runtime_version = 0;
     int multi_processor_count = 0;
+    int l2_cache_bytes = 0;
 };
+
+struct Bf16MmaProbe {
+    double tflops = 0.0;
+    double tflops_per_sm = 0.0;
+    double ms = 0.0;
+    bool supported = false;
+    bool unlocked_2x = true;   // on sm_89 GeForce, >= 1.40 TFLOPS/SM indicates gpu_unlock 2x FP32-acc MMA
+};
+
+/// Micro-probes sustained BF16->FP32 `m16n8k16` Tensor Core throughput (~5 ms, 0 B stack frame) to detect
+/// whether `sm_89` Ada cards are running at unlocked 2x FP32-accumulate rate (`gpu_unlock`) vs stock 1x cap.
+Bf16MmaProbe probe_bf16_fp32_mma(int ordinal = 0);
 
 // How many devices the runtime enumerates, numbered as CUDA_VISIBLE_DEVICES numbers them; 0 when
 // there is none (or no usable runtime).  `device_info` throws on a card this binary cannot run, so a caller that LISTS

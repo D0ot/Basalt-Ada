@@ -29,6 +29,52 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
     if (i < n_floats) p[i] = __int_as_float(0x7fc00000);
 }
 
+// Scalar-only register-resident BF16->FP32 m16n8k16 throughput probe (0 B local stack, 0 B shared memory).
+// Four independent accumulator quads per warp hide MMA pipeline latency to distinguish unlocked 2x FP32-acc
+// Tensor Core rate (~1.85-2.15 TFLOPS/SM on sm_89) from stock GeForce 1x driver cap (~0.95-1.15 TFLOPS/SM).
+__global__ void __launch_bounds__(256, 2)
+bf16_fp32_mma_probe_kernel(float* __restrict__ sink, int iters, uint32_t seed_a, uint32_t seed_b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // Keep all packed BF16 pairs in normal finite [0.5, 1.25] range (never XOR exponent bits with FP16
+    // constants like 0x3c00, which would clear BF16 exponent bits into 2^-120 and underflow products to 0.0f).
+    const uint32_t lane_tweak = (uint32_t) (threadIdx.x & 0x1fu) * 0x00010001u;
+    const uint32_t a0 = seed_a ^ lane_tweak;               // ~1.000..1.242 in BF16 when seed_a = 0x3f803f80u
+    const uint32_t a1 = 0x3f403f40u ^ lane_tweak;          // ~0.750..0.992 in BF16
+    const uint32_t a2 = 0x3f203f20u ^ lane_tweak;          // ~0.625..0.746 in BF16
+    const uint32_t a3 = 0x3f003f00u ^ lane_tweak;          // ~0.500..0.621 in BF16
+    const uint32_t b0 = seed_b ^ lane_tweak;
+    const uint32_t b1 = 0x3f403f40u ^ ((lane_tweak >> 1) & 0x007f007fu);
+
+    float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
+    float d10 = 0.1f, d11 = 0.1f, d12 = 0.1f, d13 = 0.1f;
+    float d20 = 0.2f, d21 = 0.2f, d22 = 0.2f, d23 = 0.2f;
+    float d30 = 0.3f, d31 = 0.3f, d32 = 0.3f, d33 = 0.3f;
+
+    #pragma unroll 4
+    for (int i = 0; i < iters; ++i) {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d00), "+f"(d01), "+f"(d02), "+f"(d03)
+                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d10), "+f"(d11), "+f"(d12), "+f"(d13)
+                     : "r"(a1), "r"(a2), "r"(a3), "r"(a0), "r"(b1), "r"(b0));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d20), "+f"(d21), "+f"(d22), "+f"(d23)
+                     : "r"(a2), "r"(a3), "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d30), "+f"(d31), "+f"(d32), "+f"(d33)
+                     : "r"(a3), "r"(a0), "r"(a1), "r"(a2), "r"(b1), "r"(b0));
+    }
+
+    const float acc = (d00 + d01 + d02 + d03) + (d10 + d11 + d12 + d13) +
+                      (d20 + d21 + d22 + d23) + (d30 + d31 + d32 + d33);
+    if (sink != nullptr && iters < 0) {
+        sink[blockIdx.x * blockDim.x + threadIdx.x] = acc;
+    }
+#else
+    (void) sink; (void) iters; (void) seed_a; (void) seed_b;
+#endif
+}
 
 }  // namespace
 
@@ -253,6 +299,7 @@ DeviceInfo device_info(int ordinal) {
     d.cc_major = p.major;
     d.cc_minor = p.minor;
     d.multi_processor_count = p.multiProcessorCount;
+    d.l2_cache_bytes = p.l2CacheSize;
 
     size_t free_b = 0, total_b = 0;
     check(basalt::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo");
@@ -271,6 +318,85 @@ DeviceInfo device_info(int ordinal) {
                         -1);
     }
     return d;
+}
+
+Bf16MmaProbe probe_bf16_fp32_mma(int ordinal) {
+    Bf16MmaProbe out;
+    const DeviceInfo d = device_info(ordinal);
+    if (d.cc_major < 8 || d.multi_processor_count <= 0) return out;
+
+#if BASALT_CUDA_CC >= 80
+    check(cudaSetDevice(ordinal), "cudaSetDevice");
+    float* sink = nullptr;
+    if (cudaMalloc(&sink, 256 * sizeof(float)) != cudaSuccess) {
+        cudaGetLastError();
+        return out;
+    }
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    if (cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess) {
+        if (ev0) cudaEventDestroy(ev0);
+        if (ev1) cudaEventDestroy(ev1);
+        cudaFree(sink);
+        cudaGetLastError();
+        return out;
+    }
+
+    const unsigned blocks = (unsigned) (d.multi_processor_count * 2);
+    const unsigned threads = 256;   // 8 warps/CTA -> 16 warps/SM across all 4 warp schedulers
+    const int warmup_iters = 4096;
+    const int timed_iters = 32768;
+    const double warps = (double) blocks * (double) (threads / 32);
+    const double total_flops = warps * (double) timed_iters * 4.0 * 4096.0;
+
+    auto measure_once = [&](int w_iters) -> float {
+        if (w_iters > 0) {
+            bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(sink, w_iters, 0x3f803f80u, 0x3f803f80u);
+        }
+        check(cudaEventRecord(ev0), "probe event start");
+        bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(sink, timed_iters, 0x3f803f80u, 0x3f803f80u);
+        check(cudaEventRecord(ev1), "probe event stop");
+        check(cudaEventSynchronize(ev1), "probe event sync");
+        float ms = 0.0f;
+        check(cudaEventElapsedTime(&ms, ev0, ev1), "probe elapsed");
+        return ms;
+    };
+
+    float best_ms = measure_once(warmup_iters);
+    // Headless or iGPU-desktop RTX 4070 cards idle at P8 (~210 MHz) and can take 25-45 ms for Ada DVFS to ramp
+    // to P0 boost (~2.47 GHz). If Pass 1 falls below the sm_89 2x threshold, sustain ~55 ms of MMA load and re-time.
+    if (d.cc_major == 8 && d.cc_minor == 9 && best_ms > 0.0f) {
+        const double pass1_per_sm = ((total_flops / ((double) best_ms * 1e-3)) / 1e12) / (double) d.multi_processor_count;
+        if (pass1_per_sm < 1.40) {
+            float ramp_ms = 0.0f;
+            for (int r = 0; r < 8 && ramp_ms < 55.0f; ++r) {
+                check(cudaEventRecord(ev0), "probe ramp start");
+                bf16_fp32_mma_probe_kernel<<<blocks, threads>>>(sink, 65536, 0x3f803f80u, 0x3f803f80u);
+                check(cudaEventRecord(ev1), "probe ramp stop");
+                check(cudaEventSynchronize(ev1), "probe ramp sync");
+                float step_ms = 0.0f;
+                check(cudaEventElapsedTime(&step_ms, ev0, ev1), "probe ramp elapsed");
+                ramp_ms += step_ms;
+            }
+            const float retry_ms = measure_once(0);
+            if (retry_ms > 0.0f && retry_ms < best_ms) best_ms = retry_ms;
+        }
+    }
+
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(sink);
+
+    if (best_ms > 0.0f) {
+        out.supported = true;
+        out.ms = (double) best_ms;
+        out.tflops = (total_flops / ((double) best_ms * 1e-3)) / 1e12;
+        out.tflops_per_sm = out.tflops / (double) d.multi_processor_count;
+        if (d.cc_major == 8 && d.cc_minor == 9) {
+            out.unlocked_2x = (out.tflops_per_sm >= 1.40);
+        }
+    }
+#endif
+    return out;
 }
 
 DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
