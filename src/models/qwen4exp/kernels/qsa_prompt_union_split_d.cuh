@@ -50,11 +50,26 @@ __global__ void __launch_bounds__(256, 2)
     const int qi = blockIdx.x, head = blockIdx.z;
     if (tiles[qi / UQ].count != UFALLBACK) return;
     const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
-    if (end <= 0) return;
-    const int32_t* my = ids + (size_t) qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int seq = warp >> 1, slice = warp & 1;
     const int n_head = n_kv_heads * UHEADS;
+    if (end <= 0) {
+        const int hh = head * UHEADS + warp;
+        const size_t at = ((size_t) qi * n_head + hh) * 256 + lane * 8;
+        if constexpr (GATE) {
+            *reinterpret_cast<uint4*>(o16 + at) = make_uint4(0u, 0u, 0u, 0u);
+            if (rq.codes != nullptr) {
+                if (t == 0) rq.pamax[(size_t) qi * n_kv_heads + head] = 0.0f;
+                if (rowq_last(rq, qi, n_kv_heads)) rowq_emit(rq, o16, qi, n_kv_heads, t, 256);
+            }
+        } else {
+            float4* dst = reinterpret_cast<float4*>(attn + at);
+            dst[0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            dst[1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
+    const int32_t* my = ids + (size_t) qi * cap;
 
     for (int i = t; i < UHEADS * 32; i += 256) {
         const int h = i / 32, d = (i % 32) * 8;
@@ -332,7 +347,11 @@ __global__ void __launch_bounds__(256, 2)
                 pmax = fmaxf(pmax, fabsf(__half2float(g)));
                 r16[i] = __half_as_ushort(g);
             }
-            *reinterpret_cast<uint4*>(o16 + at) = *reinterpret_cast<const uint4*>(r16);
+            *reinterpret_cast<uint4*>(o16 + at) = make_uint4(
+                (unsigned) r16[0] | ((unsigned) r16[1] << 16),
+                (unsigned) r16[2] | ((unsigned) r16[3] << 16),
+                (unsigned) r16[4] | ((unsigned) r16[5] << 16),
+                (unsigned) r16[6] | ((unsigned) r16[7] << 16));
         } else {
             float4* dst = reinterpret_cast<float4*>(attn + at);
             dst[0] = make_float4(v[0], v[1], v[2], v[3]);

@@ -260,7 +260,9 @@ void qsa_prompt_union_warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, union_kernel);
     (void) cudaGetLastError();
-    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
+    // the int8 KV's gated kernels (FP32 and BF16 query paths): their first call otherwise loads them inside the first prompt
+    (void) union_attn_ready<true, true, false>();
+    (void) split_d_ready<true, true, false>();
     (void) union_attn_ready<true, true, true>();
     (void) split_d_ready<true, true, true>();
 }

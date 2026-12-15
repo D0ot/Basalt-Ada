@@ -46,7 +46,6 @@ __global__ void __launch_bounds__(256, 1)
     if (count == UFALLBACK) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int qi = group * UQ + warp;
-    const bool live = qi < n_q && ((tile.live >> warp) & 1u);
     const int n_head = n_kv_heads * UHEADS;
     const int end = count * 4;
 
@@ -281,7 +280,7 @@ __global__ void __launch_bounds__(256, 1)
     }
     cp_wait0();
     float pmax = 0.0f;   // this lane's largest |stored value| (GATE: as FP16)
-    if (live) {
+    if (qi < n_q) {
         float inv[2];
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
