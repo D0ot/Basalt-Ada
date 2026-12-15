@@ -103,6 +103,16 @@ void test_qsa_prefill_select_plan() {
         const auto p_fp32 = plan_qsa_prefill_select(2048, max_blocks_1m, 262143, tp_bytes, /*idx_fp8=*/false,
                                                     /*bf16_ready=*/true, kAutoFp32Blocks);
         check(p_fp32.force_3x && p_fp32.sel_win == 256, "1M FP32 3xTF32 also shrinks widened sel_batch=2048 down to 256");
+
+        // Dynamic L2 cache derivation at 64K reach (tp_nbid = 16383 -> cols = 16448, 65,792 B/row):
+        // 36 MiB L2 (RTX 4070, 24 MiB 2/3 budget -> 382 rows) yields sel_win = 256, whereas
+        // 72 MiB L2 (48 MiB 2/3 budget -> 765 rows) widens sel_win to 512.
+        const auto p_36m = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tp_bytes, /*idx_fp8=*/false,
+                                                   /*bf16_ready=*/true, kAutoFp32Blocks, 36ll << 20);
+        const auto p_72m = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tp_bytes, /*idx_fp8=*/false,
+                                                   /*bf16_ready=*/true, kAutoFp32Blocks, 72ll << 20);
+        check(p_36m.sel_win == 256 && p_72m.sel_win == 512,
+              "2/3 L2 budget scales 64K sel_win from 256 (36 MiB L2) to 512 (72 MiB L2)");
     }
 
     // 6. Tiny context (`max_blocks < 64`, e.g. --max-context 128 -> max_blocks = 34):
