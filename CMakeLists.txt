@@ -647,7 +647,7 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -829,8 +829,9 @@ if(BUILD_TESTING)
   endif()
   # the conversation cache: retention bookkeeping (header-only), the memory budget, the snapshot's validation (host
   # only: CUDA is linked but never initialized) and its transfer-failure paths, and a snapshot round trip on a device
-  add_executable(conversation_cache_test tests/core/conversation_cache_test.cpp)
+  add_executable(conversation_cache_test tests/core/conversation_cache_test.cpp src/core/host_range_lock.cpp)
   target_include_directories(conversation_cache_test PRIVATE include)
+  target_link_libraries(conversation_cache_test PRIVATE platform warnings)
   basalt_cpu_test(NAME conversation_cache_test COMMAND conversation_cache_test)
   # the RAM copy's pack bound beside the adaptive swaps' free places (header-only sizing, no GPU, no file)
   add_executable(resident_pack_room_test tests/core/resident_pack_room_test.cpp)

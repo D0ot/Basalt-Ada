@@ -208,6 +208,7 @@ int main() {
     unset_env("BASALT_BF16_MMA");
     unset_env("BASALT_QSA_DEC_TC");
     unset_env("BASALT_NVFP4_VBIAS");
+    unset_env("BASALT_CONV_CACHE_LOCK");
     unset_env("BASALT_VISION_CPU");
     unset_env("_BASALT_INTERNAL_VISION_CPU");
     unset_env("BASALT_API_KEY");
@@ -218,13 +219,16 @@ int main() {
     set_env("BASALT_BF16_MMA", "1");
     set_env("BASALT_QSA_DEC_TC", "1");
     set_env("BASALT_NVFP4_VBIAS", "0");
+    set_env("BASALT_CONV_CACHE_LOCK", "1");
     const std::string active = active_engine_env_overrides();
     check(active.find("BASALT_DEC_MOE_GLUE=0") != std::string::npos &&
           active.find("BASALT_HC8_FFN_Q8=false") != std::string::npos &&
           active.find("BASALT_BF16_MMA=1") != std::string::npos &&
           active.find("BASALT_QSA_DEC_TC=1") != std::string::npos &&
-          active.find("BASALT_NVFP4_VBIAS=0") != std::string::npos,
+          active.find("BASALT_NVFP4_VBIAS=0") != std::string::npos &&
+          active.find("BASALT_CONV_CACHE_LOCK=1") != std::string::npos,
           "active_engine_env_overrides lists user-set engine variables");
+    unset_env("BASALT_CONV_CACHE_LOCK");
     unset_env("BASALT_DEC_MOE_GLUE");
     unset_env("BASALT_HC8_FFN_Q8");
     unset_env("BASALT_BF16_MMA");

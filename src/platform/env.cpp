@@ -152,6 +152,7 @@ constexpr EngineKnobSpec kEngineKnobs[] = {
     {"BASALT_BM3_ZHA_POOL", nullptr, KnobKind::Int, INT_MIN, INT_MAX, 0.0, 0.0},
     {"BASALT_BM3_ZHA_RECENT", nullptr, KnobKind::Int, INT_MIN, INT_MAX, 0.0, 0.0},
     {"BASALT_BM3_ZHA_STICK", nullptr, KnobKind::Float, 0, 0, -1e9, 1e9},
+    {"BASALT_CONV_CACHE_LOCK", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},
     {"BASALT_DEC_MOE_GLUE", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},
     {"BASALT_DF2_DYN_HEAD", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},
     {"BASALT_DFLASH2_GRAPH", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},

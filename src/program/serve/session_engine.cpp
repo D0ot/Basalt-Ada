@@ -9,6 +9,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/program/community_row.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/probe_rates.hpp"
 #include "basalt/protocol.hpp"
@@ -58,6 +59,11 @@ public:
         }
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                               o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+        if (conversations->enabled() &&
+            (o.conversation_cache_lock || basalt::platform::env_bool("BASALT_CONV_CACHE_LOCK", false))) {
+            conversations->enable_default_lock();
+            basalt::log::info("basalt serve", "conversation cache: page lock on (mlock within free RAM budget)");
+        }
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
             basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
         if (o.conversation_cache_disk_mib > 0) {

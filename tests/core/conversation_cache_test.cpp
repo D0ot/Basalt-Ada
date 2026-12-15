@@ -748,5 +748,68 @@ int main() {
         check(cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 99}, {}, true).tokens == 6,
               "lent: donor still resumes from its own deeper turn checkpoint afterwards");
     }
+    {
+        // Opt-in HostRangeLock accounting + PooledAlloc copy semantics:
+        // default cache leaves locked_bytes() == 0; with set_lock active, put/put_slot lock K/V segments up to the
+        // dynamic ceiling (handling partial locks) and take/eviction/supersede/clear release the exact locked bytes.
+        static size_t mock_held = 0;
+        static size_t mock_limit = 0;
+        static const HostRangeLock mock_rl = {
+            [](const void*, size_t ask) -> size_t {
+                if (mock_held >= mock_limit) return 0;
+                const size_t got = std::min(ask, mock_limit - mock_held);
+                mock_held += got;
+                return got;
+            },
+            [](const void*, size_t n) {
+                mock_held = mock_held >= n ? mock_held - n : 0;
+            },
+        };
+        const size_t one = 1u << 20;
+        ConversationCache def_off(16 * one, 2, false);
+        SavedConversation s0;
+        s0.live.ids = {1, 2, 3};
+        ConversationKv kv0;
+        kv0.k.resize(2 * one, 0x2a);
+        kv0.v.resize(2 * one, 0x3b);
+        s0.kv.push_back(std::move(kv0));
+        CheckpointBytes cp_src(2 * one, 0x5c);
+        CheckpointBytes cp_copy(cp_src);
+        check(cp_copy == cp_src, "PooledAlloc CheckpointBytes copy preserves payload via memmove path");
+        check(def_off.put(std::move(s0)) && def_off.locked_bytes() == 0,
+              "parked K/V page lock is off by default");
+
+        size_t dynamic_cap = 3 * one;
+        mock_held = 0;
+        mock_limit = 5 * one;
+        ConversationCache locked_cache(16 * one, 2, false);
+        locked_cache.set_lock(&mock_rl, [&] { return dynamic_cap; });
+        SavedConversation s1;
+        s1.live.ids = {10, 11};
+        ConversationKv kv1;
+        kv1.k.resize(2 * one, 1);
+        kv1.v.resize(2 * one, 2);
+        s1.kv.push_back(std::move(kv1));
+        check(locked_cache.put(std::move(s1)), "park with dynamic lock cap");
+        check(locked_cache.locked_bytes() == 3 * one && mock_held == 3 * one,
+              "lock_image respects dynamic ceiling across partial/skipped ranges");
+
+        dynamic_cap = 16 * one;
+        SavedConversation s2;
+        s2.live.ids = {20, 21};
+        ConversationKv kv2;
+        kv2.k.resize(4 * one, 3);
+        s2.kv.push_back(std::move(kv2));
+        locked_cache.put_slot(std::move(s2), 1);
+        check(locked_cache.locked_bytes() == 5 * one && mock_held == 5 * one,
+              "put_slot locks partial prefix when OS/mock refuses tail");
+
+        (void) locked_cache.take(0);
+        check(locked_cache.locked_bytes() == 2 * one && mock_held == 2 * one,
+              "take() unlocks exact bytes held by the removed image");
+        (void) locked_cache.clear();
+        check(locked_cache.locked_bytes() == 0 && mock_held == 0,
+              "clear() releases all remaining locked K/V ranges");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

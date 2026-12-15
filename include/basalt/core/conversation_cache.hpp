@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <set>
 #include <mutex>
@@ -34,6 +35,17 @@ inline uint64_t conversation_monotonic_ns() {
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+
+/// Locks a range of host memory against OS paging, and releases it. `lock` returns the bytes actually locked
+/// (fewer than asked when the OS refused part of the range, whose tail stays pageable), and `unlock` releases
+/// what `lock` returned for the same range.
+struct HostRangeLock {
+    size_t (*lock)(const void* p, size_t bytes);
+    void (*unlock)(const void* p, size_t bytes);
+};
+
+/// OS page lock (`mlock` on Linux, working-set minimum plus `VirtualLock` on Windows) behind platform::memory.
+extern const HostRangeLock kMlockRange;
 
 /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
 /// are handed out again without being zeroed: a fresh block of this size costs more in page faults and zero-fill
@@ -76,7 +88,7 @@ struct PooledAlloc {
                     Block& c = p.blocks[at];
                     T* r = static_cast<T*>(c.ptr);
                     const size_t take = (bytes + kAlign - 1) / kAlign * kAlign;
-                    if (c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
+                    if (c.bytes >= take && c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
                         c.ptr = static_cast<uint8_t*>(c.ptr) + take;
                         c.bytes -= take;
                         p.out[r] = take;
@@ -132,8 +144,8 @@ struct PooledAlloc {
     }
     template <class U>
     void construct(U* p) noexcept { ::new (static_cast<void*>(p)) U; }   // resize leaves new bytes as they are
-    template <class U, class... A>
-    void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+    // No variadic construct(p, args...): omitting it lets std::vector copy CheckpointBytes via a single memmove
+    // instead of an element-by-element placement-new loop, while allocator_traits handles non-default construction.
     /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
     /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
     /// driver refuses stays ordinary memory.
@@ -176,6 +188,14 @@ struct PooledAlloc {
             drop(p, p.blocks[i].ptr);
             p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) i);
         }
+        return n;
+    }
+    /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
+    static size_t reserved_bytes() {
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        size_t n = 0;
+        for (const auto& r : p.reserved) n += r.second;
         return n;
     }
     /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
@@ -458,6 +478,22 @@ public:
         entries_[index].last_hit = conversation_monotonic_ns();
     }
 
+    /// Opt-in host page lock for parked K/V buffers while an image stays in the RAM cache. Without a hook nothing is
+    /// locked (default off); ranges refused by the OS or past `cap` stay pageable without failing the park.
+    void set_lock(const HostRangeLock* rl, size_t cap) {
+        cap_of_ = [cap] { return cap; };
+        range_lock_ = rl;
+    }
+    template <class CapOf, class = std::enable_if_t<std::is_invocable_r_v<size_t, CapOf>>>
+    void set_lock(const HostRangeLock* rl, CapOf&& cap_of) {
+        cap_of_ = std::forward<CapOf>(cap_of);
+        range_lock_ = rl;
+    }
+    /// `set_lock` with `kMlockRange` and a dynamic ceiling re-evaluated on each park (`min(budget_, ram_budget())`).
+    void enable_default_lock();
+    /// Bytes of parked K/V currently page-locked.
+    size_t locked_bytes() const { return locked_; }
+
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
     // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
@@ -593,6 +629,7 @@ public:
         bytes_ += n;
         slot_bytes_ += n;
         ++slot_count_;
+        lock_image(entries_.back(), true);
     }
 
     /// With spilling on, what make_room evicts waits in take_spilled() for the tier below (the disk) instead of going.
@@ -639,6 +676,7 @@ public:
     // spilling on, the conversations wait in take_spilled() for the tier below, as make_room's evictions do.
     size_t clear() {
         const size_t freed = bytes();
+        for (const auto& e : entries_) lock_image(e, false);
         if (spill_)
             for (auto& e : entries_) spilled_.push_back(std::move(e));
         entries_.clear();
@@ -662,6 +700,7 @@ public:
         image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
         entries_.push_back(std::move(image));
         bytes_ += n;
+        lock_image(entries_.back(), true);
         return true;
     }
 
@@ -681,8 +720,54 @@ private:
     size_t exempt_bytes() const { return newest_slot_bytes(slot_keep_); }
     size_t budgeted_slots() const { return entries_.size() - exempt_slots(); }
     size_t budgeted_bytes() const { return (bytes_ - exempt_bytes()) + reuse_.bytes(); }
+    template <class Fn>
+    static void each_kv_range(const SavedConversation& e, Fn fn) {
+        auto layers = [&fn](const std::vector<ConversationKv>& kv) {
+            auto one = [&fn](const ConversationBuffer& b) {
+                if (b.empty()) return;
+                b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) {
+                    fn(p, n);
+                    return true;
+                });
+            };
+            for (const auto& l : kv) {
+                one(l.k);
+                one(l.v);
+                one(l.k_scale);
+                one(l.v_scale);
+                one(l.pooled);
+            }
+        };
+        layers(e.kv);
+        for (const auto& stage : e.stage_images) layers(stage.kv);
+    }
+
+    void lock_image(const SavedConversation& e, bool on) {
+        if (range_lock_ == nullptr) return;
+        if (on) {
+            const size_t cap = cap_of_ ? cap_of_() : 0;
+            each_kv_range(e, [&](const void* p, size_t n) {
+                if (locked_ >= cap) return;
+                const size_t ask = std::min(n, cap - locked_);
+                const size_t got = range_lock_->lock(p, ask);
+                if (got == 0) return;
+                locked_ranges_[p] = got;
+                locked_ += got;
+            });
+            return;
+        }
+        each_kv_range(e, [&](const void* p, size_t) {
+            const auto it = locked_ranges_.find(p);
+            if (it == locked_ranges_.end()) return;
+            range_lock_->unlock(p, it->second);
+            locked_ = locked_ > it->second ? locked_ - it->second : 0;
+            locked_ranges_.erase(it);
+        });
+    }
+
     // the bookkeeping of an entry that has left `entries_`
     void forget(const SavedConversation& e) {
+        lock_image(e, false);
         const size_t n = e.bytes();
         bytes_ -= n;
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
@@ -762,6 +847,10 @@ private:
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0, slot_keep_ = 0;
+    const HostRangeLock* range_lock_ = nullptr;
+    std::function<size_t()> cap_of_;
+    size_t locked_ = 0;
+    std::map<const void*, size_t> locked_ranges_;
     uint64_t next_id_ = 0, pinned_id_ = 0;
     bool value_eviction_ = false;
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score

@@ -156,6 +156,8 @@ struct CommonOptions {
     /// often it was reused and how long it has sat idle since)
     enum class ConversationEviction { Lru, Value };
     ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
+    /// --serve (opt-in, default off): page-lock parked conversation K/V buffers in host RAM within free ram_budget().
+    bool conversation_cache_lock = false;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;

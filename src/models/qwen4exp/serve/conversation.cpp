@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/conversation.cpp - conversation operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/env.hpp"
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
 #include "../cli/options.hpp"
@@ -526,6 +527,11 @@ int QfnRuntime::init_conversations() {
         o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
         (size_t) o.conversation_cache_slots,
         value_evict);
+    if (conversations->enabled() &&
+        (o.conversation_cache_lock || basalt::platform::env_bool("BASALT_CONV_CACHE_LOCK", false))) {
+        conversations->enable_default_lock();
+        basalt::log::info("basalt serve", "conversation cache: page lock on (mlock within free RAM budget)");
+    }
     if (o.prompt_cache > 0 && o.conversation_cache_mib > 0 && value_evict)
         basalt::log::info("basalt serve",
                           "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");

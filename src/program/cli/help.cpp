@@ -113,6 +113,7 @@ void usage() {
                  "                       prefill saved per MiB of RAM kept)\n"
                  "  --conversation-cache-dir DIR  --serve: the disk tier's folder (required with a budget unless the\n"
                  "                       server starts the engine, which uses the model cache folder)\n"
+                 "  --conversation-cache-lock  --serve (opt-in): page-lock parked conversation K/V in RAM up to free budget (default off)\n"
                  "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"

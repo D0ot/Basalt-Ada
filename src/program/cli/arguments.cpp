@@ -127,6 +127,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
+        else if (a == "--conversation-cache-lock") o.conversation_cache_lock = true;
         else if (a == "--conversation-cache-eviction") {
             const std::string v = next("--conversation-cache-eviction");
             if (v != "lru" && v != "value") { basalt::log::error("basalt", "--conversation-cache-eviction: lru or value"); return 2; }

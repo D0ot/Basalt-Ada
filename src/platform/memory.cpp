@@ -25,6 +25,7 @@
 #include <malloc.h>   // malloc_trim
 #include <linux/mman.h>   // MAP_HUGE_2MB
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -101,26 +102,41 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
                                 : quota_note + "; locked " + locked + " with the quota already in place";
     return r;
 #else
-    if (!progress) {
-        if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
-        r.ok = true;
-        r.locked_bytes = bytes;
-        r.note = "mlock";
-        return r;
-    }
     const uint64_t chunk = 256ull << 20;
+    bool raised = false;
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
-        if (mlock((uint8_t*) p + off, (size_t) n) != 0) {
-            r.note = "mlock failed (raise ulimit -l)";
-            r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
+        int rc = mlock((uint8_t*) p + off, (size_t) n);
+        if (rc != 0 && (errno == ENOMEM || errno == EPERM) && !raised) {
+            raised = true;
+            struct rlimit rl {};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < rl.rlim_max) {
+                rl.rlim_cur = rl.rlim_max;
+                if (setrlimit(RLIMIT_MEMLOCK, &rl) == 0) rc = mlock((uint8_t*) p + off, (size_t) n);
+            }
+        }
+        if (rc != 0) {
+            const int err = errno;
+            r.ok = off > 0;
+            std::ostringstream o;
+            o << "mlock locked " << (r.locked_bytes >> 20) << " of " << (bytes >> 20) << " MiB: ";
+            struct rlimit rl {};
+            auto mib = [](rlim_t v) {
+                return v == RLIM_INFINITY ? std::string("unlimited")
+                                          : std::to_string((unsigned long long) (v >> 20)) + " MiB";
+            };
+            if ((err == ENOMEM || err == EPERM) && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+                o << "locked-memory limit is " << mib(rl.rlim_cur) << " (hard " << mib(rl.rlim_max) << "); raise ulimit -l";
+            else
+                o << std::strerror(err);
+            r.note = o.str();
             return r;
         }
         r.locked_bytes = off + n;
-        progress(r.locked_bytes);
+        if (progress) progress(r.locked_bytes);
     }
     r.ok = true;
-    r.note = "mlock";
+    r.note = raised ? "mlock, soft limit raised to the hard limit" : "mlock";
     return r;
 #endif
 }
