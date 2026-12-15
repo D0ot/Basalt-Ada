@@ -760,6 +760,31 @@ class Service:
                 ctl.release()
             self.fifo.release()
 
+    def wake(self) -> str:
+        """Wake a sleeping engine between requests: 'awake', 'not loaded' or 'busy'; raises GpuBusy if VRAM is held."""
+        if self.stopping.is_set() or not self.fifo.acquire(blocking=False):
+            return "busy"
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        if ctl is not None and not ctl.acquire(blocking=False):
+            self.fifo.release()
+            return "busy"
+        try:
+            if not self.engine.alive():
+                return "not loaded"
+            with self.status_lock:
+                if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
+                    return "busy"
+            if getattr(self.engine, "asleep", False) is True:
+                self._wake()
+            if not self.engine.alive():
+                return "not loaded"
+            self.last_request_at = time.time()
+            return "awake"
+        finally:
+            if ctl is not None:
+                ctl.release()
+            self.fifo.release()
+
     def _sleep_fits(self) -> str | None:
         """Whether the GPU memory the engine still holds fits in RAM with the margin left; None if so, else why not."""
         pid = getattr(getattr(self.engine, "proc", None), "pid", None)

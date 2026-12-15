@@ -169,6 +169,44 @@ class IdleSleep(unittest.TestCase):
         with mock.patch.object(self.engine, "can_sleep", return_value=False):
             self.assertEqual(self.svc.sleep(), "unsupported")
 
+    def post_control(self, path, body=None):
+        data = json.dumps({} if body is None else body).encode()
+        req = urllib.request.Request(self.base + path, data=data,
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def test_http_sleep_and_wake_routes(self):
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
+            self.assertEqual(self.post_control("/sleep", {"model": self.svc.model}), (200, {"status": "asleep"}))
+            self.assertTrue(self.engine.asleep)
+            self.assertEqual(self.post_control("/wake", {"model": self.svc.model}), (200, {"status": "awake"}))
+            self.assertFalse(self.engine.asleep)
+            self.assertEqual(self.post_control("/wake", {}), (200, {"status": "awake"}))
+            self.assertEqual(self.post_control("/sleep", {}), (200, {"status": "asleep"}))
+        # Wake refused when VRAM is held returns 503 and leaves the model asleep.
+        self.engine.parked = {0: 30000}
+        self.svc.WAKE_VRAM_WAIT_S = 0.0
+        with mock.patch("serve.service.vram.free_mib", return_value=1000), \
+                mock.patch("serve.service.vram.holders", return_value="pid 7 (other)"):
+            code, body = self.post_control("/wake", {"model": self.svc.model})
+            self.assertEqual(code, 503)
+            self.assertIn("pid 7 (other)", body["error"]["message"])
+            self.assertTrue(self.engine.asleep)
+        with mock.patch("serve.service.vram.free_mib", return_value=40000):
+            self.assertEqual(self.post_control("/wake", {"model": self.svc.model}), (200, {"status": "awake"}))
+        # Validation, unknown model, unsupported driver, and unloaded state.
+        self.assertEqual(self.post_control("/sleep", {"model": self.svc.model, "extra": 1})[0], 400)
+        self.assertEqual(self.post_control("/sleep", {"model": "unknown-model"})[0], 404)
+        with mock.patch.object(self.engine, "can_sleep", return_value=False):
+            self.assertEqual(self.post_control("/sleep", {"model": self.svc.model}), (501, {"status": "unsupported"}))
+        with mock.patch.object(self.engine, "alive", return_value=False):
+            self.assertEqual(self.post_control("/sleep", {"model": self.svc.model}), (503, {"status": "not loaded"}))
+            self.assertEqual(self.post_control("/wake", {"model": self.svc.model}), (503, {"status": "not loaded"}))
+
 
 if __name__ == "__main__":
     unittest.main()

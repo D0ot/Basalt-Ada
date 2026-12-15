@@ -218,13 +218,21 @@ def without_secrets(value):
     return value
 
 
+SECRET_VALUE_FLAGS = frozenset({"--api-key", "--hf-token"})
+
+
 def words_without_secrets(words: list[str]) -> list[str]:
     """Command-line words with every flag whose name may hold a secret dropped, and its value with it."""
     out, i = [], 0
     while i < len(words):
         flag, eq, _ = words[i].partition("=")
         if flag.startswith("-") and secret_name(flag.lstrip("-")):
-            i += 1 if eq or i + 1 == len(words) or words[i + 1].startswith("--") else 2
+            if eq or i + 1 == len(words):
+                i += 1
+            elif flag.lower() in SECRET_VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1 if words[i + 1].startswith("--") else 2
             continue
         out.append(words[i])
         i += 1

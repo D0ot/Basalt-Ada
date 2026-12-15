@@ -95,6 +95,7 @@ class Index(unittest.TestCase):
         self.assertEqual(self.idx.search("ZEBRA"), self.idx.search("zebra"))
         self.assertNotIn("community/c.md", [x["path"] for x in self.idx.search("zebra")])
         self.assertEqual(self.idx.search("alpha")[0]["heading"], "Alpha")        # a heading hit ranks first
+        self.assertEqual(self.idx.search("secret"), [])                           # symlinked .md outside docs/ is never indexed
         with self.assertRaises(DocsError) as e:
             self.idx.search("  ")
         self.assertEqual(e.exception.status, 400)
@@ -305,8 +306,8 @@ class Routes(unittest.TestCase):
                                            "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5,
                                                        "nested": {"keep": [{"n": 1}]}}]}})
         self.assertNotRegex(json.dumps(body), r"s[1-9]\b")
-        # no config file: the command line alone
-        self.svc.settings_view = settings_view(None, ["--model", "/m/x.gguf", "--api-key", "s1", "--kv", "int8"])
+        # no config file: the command line alone (including a secret value starting with '--')
+        self.svc.settings_view = settings_view(None, ["--model", "/m/x.gguf", "--api-key", "--s1", "--kv", "int8"])
         self.assertEqual(self.get("/api/salty/config"), (200, {"command_line": ["--model", "/m/x.gguf", "--kv", "int8"]}))
 
     def test_auth(self):

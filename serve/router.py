@@ -184,6 +184,28 @@ class Router:
                     close()
         self.stop_telemetry()
 
+    def sleep_model(self, svc, wake: bool = False) -> str:
+        """Put `svc` to sleep (its VRAM freed, next request wakes it) or wake it between requests.
+        Holds `svc` like an unload so no swap, unload, or request overlaps it."""
+        with self.cv:
+            if self.stopping:
+                return "busy"
+            if self.swap is not None or self._unloading is not None:
+                return "busy"
+            if self.current is not svc:
+                return "not loaded"
+            if self.running > 0 or any(t.svc is svc for t in self.queue):
+                return "busy"
+            if not svc.loaded():
+                return "not loaded"
+            self._unloading = svc
+        try:
+            return svc.wake() if wake else svc.sleep()
+        finally:
+            with self.cv:
+                self._unloading = None
+                self.cv.notify_all()
+
     def unload(self, svc, idle_for: float | None = None) -> str:
         """Unload `svc`: evict a parked model without waking it; else stop its engine and clear `current`."""
         if not self.multi:

@@ -49,6 +49,8 @@ OWN_PAGE_ROUTES = {
     "/api/monitor/clear": "the request monitor can be cleared",
     "/unload": "the model can be loaded or unloaded",
     "/load": "the model can be loaded or unloaded",
+    "/sleep": "the model can be put to sleep or woken",
+    "/wake": "the model can be put to sleep or woken",
     "/v1/load": "the model can be loaded or unloaded",
     "/v1/unload": "the model can be loaded or unloaded",
     "/models/load": "the model can be loaded or unloaded",
@@ -561,6 +563,22 @@ def make_handler(target: Service | Router):
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path in ("/sleep", "/wake"):
+                    if req and set(req) != {"model"}:
+                        raise ValueError('send an empty JSON object, or {"model": NAME}')
+                    target = router.service_for(req["model"]) if req else router.shown()
+                    if target is None:
+                        self._json(404, {"error": {"message": "model not found"}})
+                        return
+                    try:
+                        result = router.sleep_model(target, wake=path == "/wake")
+                    except (GpuBusy, EngineDied) as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                        return
+                    code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
+                            else 501 if result == "unsupported" else 503)
+                    self._json(code, {"status": result})
+                    return
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
