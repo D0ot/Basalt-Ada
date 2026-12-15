@@ -243,16 +243,19 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     const float sal = lane < NC ? sa[lane] : 0.0f;
     for (int row = row0; row < n_out; row += stride) {
         if (row + stride < n_out) load_row<false, true>(w + (size_t) (row + stride) * i8p::kRowBytes, lane, nxt);
-        uint32_t h[2][8];
-        i8p::hi6(cur[0], h[0]);
-        i8p::hi6(cur[1], h[1]);
         int c = 0;   // lane j: column j's sum of (u >> 2) x
+        uint32_t h[8];
+        i8p::hi6(cur[0], h);
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
-            int v = dot_block(h[0], sx[j][0][lane], sx[j][1][lane], 0);
-            v = dot_block(h[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
-            v = __reduce_add_sync(0xffffffffu, v);
+            const int v = __reduce_add_sync(0xffffffffu, dot_block(h, sx[j][0][lane], sx[j][1][lane], 0));
             if (lane == j) c = v;
+        }
+        i8p::hi6(cur[1], h);
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int v = __reduce_add_sync(0xffffffffu, dot_block(h, sx[j][0][lane + 32], sx[j][1][lane + 32], 0));
+            if (lane == j) c += v;
         }
         if (lane < NC) {
             const float swr = __ldg(sw + row);
