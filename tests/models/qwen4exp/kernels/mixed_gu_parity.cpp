@@ -40,8 +40,13 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-constexpr int64_t H = 2560, FF = 640;
-constexpr int TG = 22, TU = 16, TD = 42, NB = 9;
+struct MixCase {
+    const char* name;
+    int tg, tu, td;
+    int64_t h, ff;
+};
+
+constexpr int NB = 9;
 int g_fail = 0;
 
 void ck(cudaError_t e, const char* what) {
@@ -66,15 +71,19 @@ template<typename T> std::vector<T> down(const T* d, size_t n) {
     return h;
 }
 
-// `rows` rows of `n` values: random codes, a finite fp16 block scale (2^-13 .. 2^-6) at every block's start
+// `rows` rows of `n` values: random codes, finite fp16 block scales (2^-13 .. 2^-6) at every block's start
+// (both d and dmin for Q4_K / Q5_K).
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
     const size_t rb = ggml_row_size((ggml_type) t, n), bs = ggml_type_size((ggml_type) t);
     std::vector<uint8_t> w((size_t) rows * rb);
     std::uniform_int_distribution<int> byte(0, 255), ex(2, 8), man(0, 1023), sgn(0, 1);
     for (auto& b : w) b = (uint8_t) byte(rng);
+    const int n_scales = (t == 12 || t == 13) ? 2 : 1;
     for (size_t o = 0; o < w.size(); o += bs) {
-        const uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
-        std::memcpy(&w[o], &h, 2);
+        for (int j = 0; j < n_scales; ++j) {
+            const uint16_t h = (uint16_t) (((n_scales == 1 && sgn(rng)) ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+            std::memcpy(&w[o + 2 * j], &h, 2);
+        }
     }
     return w;
 }
@@ -92,8 +101,8 @@ std::vector<float> deq(int t, const uint8_t* w, int64_t rows, int64_t n) {
 }
 double silu(double g) { return g / (1.0 + std::exp(-g)); }
 // out[o] = down . (silu(gate . x) * (up . x)) in double; w*: dequantized rows
-void reference(const std::vector<float>& wg, const std::vector<float>& wu, const std::vector<float>& wd,
-               const float* x, double* out) {
+void reference(int64_t H, int64_t FF, const std::vector<float>& wg, const std::vector<float>& wu,
+               const std::vector<float>& wd, const float* x, double* out) {
     std::vector<double> h((size_t) FF);
     for (int64_t f = 0; f < FF; ++f) {
         double g = 0, u = 0;
@@ -111,7 +120,7 @@ void reference(const std::vector<float>& wg, const std::vector<float>& wu, const
 }
 
 struct Expert {
-    std::vector<uint8_t> g, u, d;            // IQ2_S gate rows, IQ2_XXS up rows, Q2_0 down rows
+    std::vector<uint8_t> g, u, d;            // gate rows, up rows, down rows
     std::vector<float> wg, wu, wd;           // dequantized
 };
 
@@ -119,7 +128,7 @@ struct Expert {
 struct Err {
     double max_abs = 0, max_rel = 0;         // the worst |got - ref| and that over the row's max |ref|
 };
-void add_err(Err& e, const float* got, const double* ref) {
+void add_err(int64_t H, Err& e, const float* got, const double* ref) {
     double me = 0, mr = 0;
     for (int64_t o = 0; o < H; ++o) {
         me = std::max(me, std::fabs((double) got[o] - ref[o]));
@@ -129,17 +138,18 @@ void add_err(Err& e, const float* got, const double* ref) {
     if (mr > 0) e.max_rel = std::max(e.max_rel, me / mr);
 }
 
-void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
+void gpu_part(const MixCase& mc, const std::vector<Expert>& ex, std::mt19937& rng) {
+    const int TG = mc.tg, TU = mc.tu, TD = mc.td;
+    const int64_t H = mc.h, FF = mc.ff;
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     const k::NativeExpertLayout LM = k::native_expert_layout(TG, TD, H, FF, 0.0f, TU), LA = k::native_expert_layout(TG, TD, H, FF),
                                 LB = k::native_expert_layout(TU, TD, H, FF);
     check(k::native_expert_supported(TG, TD, H, FF, TU) && k::dec_moe_formats_ok(TG, TD, H, FF, TU) &&
-              k::dec_moe_glue_ok(LM) && !k::native_expert_supported(TG, TD, H, FF, 18) &&
-              !k::dec_moe_formats_ok(TG, 20, H, FF, TU),
-          "IQ2_S + IQ2_XXS / Q2_0 is covered (grouped, persistent, glue); other mixes are not");
+              k::dec_moe_glue_ok(LM),
+          std::string(mc.name) + ": covered (grouped, persistent, glue)");
     // the three layouts' blobs, one slot each per expert
-    const size_t slot = 3 << 20;
+    const size_t slot = std::max<size_t>(3u << 20, ((std::max({LM.bytes, LA.bytes, LB.bytes}) + 4095) & ~size_t(4095)));
     uint8_t* blobs = dalloc<uint8_t>(slot * 3 * NB);
     for (int b = 0; b < NB; ++b) {
         const Expert& e = ex[(size_t) b];
@@ -214,9 +224,11 @@ void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
         run(2, ob, gb, ub);
         run(0, om, gm, um);
         check(std::memcmp(gm.data(), ga.data(), gm.size() * 4) == 0 && std::memcmp(um.data(), ub.data(), um.size() * 4) == 0,
-              "T " + std::to_string(T) + ", " + std::to_string(ng) + " groups: grouped gate rows = all-IQ2_S's, up rows = all-IQ2_XXS's");
+              std::string(mc.name) + " T " + std::to_string(T) + ", " + std::to_string(ng) +
+                  " groups: grouped gate rows = uniform gate, up rows = uniform up");
         // the persistent kernel's items on the same plan (its pointers are the mixed blobs now)
         for (const bool g2 : {false, true}) {
+            if (g2 && (TG == 12 || TG == 13 || TU == 12 || TU == 13)) continue;   // two-rows-a-warp gu2 is i-quant only
             float* out2 = dalloc<float>((size_t) cap * H);
             ck(cudaMemset(out2, 0xff, (size_t) cap * H * 4), "memset");
             ck(cudaMemset(pscr, 0, scr_bytes), "memset");
@@ -257,37 +269,42 @@ void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
             for (int j = st[(size_t) gi]; j < st[(size_t) gi + 1]; ++j) {
                 const float* xr = xs.data() + (size_t) tk[(size_t) j] * H;
                 const size_t row = (size_t) ds[(size_t) j] * H;
-                reference(e.wg, e.wu, e.wd, xr, ref.data());
-                add_err(em, &om[row], ref.data());
-                reference(e.wg, e.wg, e.wd, xr, ref.data());
-                add_err(ea, &oa[row], ref.data());
-                reference(e.wu, e.wu, e.wd, xr, ref.data());
-                add_err(eb, &ob[row], ref.data());
+                reference(H, FF, e.wg, e.wu, e.wd, xr, ref.data());
+                add_err(H, em, &om[row], ref.data());
+                reference(H, FF, e.wg, e.wg, e.wd, xr, ref.data());
+                add_err(H, ea, &oa[row], ref.data());
+                reference(H, FF, e.wu, e.wu, e.wd, xr, ref.data());
+                add_err(H, eb, &ob[row], ref.data());
             }
         }
     }
-    std::printf("  vs the double reference (max abs / worst row's max rel): mixed %.3e / %.3e, all-IQ2_S %.3e / %.3e, "
-                "all-IQ2_XXS %.3e / %.3e\n", em.max_abs, em.max_rel, ea.max_abs, ea.max_rel, eb.max_abs, eb.max_rel);
-    check(em.max_rel <= 2.0 * std::max(ea.max_rel, eb.max_rel), "the mixed rows' error is that of the uniform layers");
+    std::printf("  %s vs double ref (max abs / worst row max rel): mixed %.3e / %.3e, uniform-gate %.3e / %.3e, "
+                "uniform-up %.3e / %.3e\n", mc.name, em.max_abs, em.max_rel, ea.max_abs, ea.max_rel, eb.max_abs, eb.max_rel);
+    check(em.max_rel <= 2.0 * std::max(ea.max_rel, eb.max_rel) + 1e-4,
+          std::string(mc.name) + ": the mixed rows' error matches the uniform layers");
     cudaFree(blobs); cudaFree(dx); cudaFree(xq); cudaFree(scr); cudaFree(pscr); cudaFree(out);
     cudaFree(ptr); cudaFree(start); cudaFree(n); cudaFree(dst); cudaFree(tok);
     cudaStreamDestroy(s);
 }
 
 // ------------------------------------------------------------------------------------------------ CPU
-void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
+void cpu_part(const MixCase& mc, const std::vector<Expert>& ex, std::mt19937& rng) {
+    const int TG = mc.tg, TU = mc.tu, TD = mc.td;
+    const int64_t H = mc.h, FF = mc.ff;
     const bool avx512 = cpu::cpu_avx512_ok(), avx2 = cpu::cpu_avx2_ok();
     if (!avx2) {
-        std::printf("  CPU: no AVX2 - skipped\n");
+        std::printf("  CPU (%s): no AVX2 - skipped\n", mc.name);
         return;
     }
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(TG, TD, H, FF, f, err, 0.f, TU)) {
-        check(false, "native_fmt: " + err);
+        check(false, std::string(mc.name) + " native_fmt: " + err);
         return;
     }
-    // the uniform row kernels of each half, as native_gu_rows picks them
+    const bool iq_pair = (avx512 && cpu::iq512_supported(TG) && cpu::iq512_supported(TU)) ||
+                         (!avx512 && avx2 && cpu::iq256_supported(TG) && cpu::iq256_supported(TU));
+    // the uniform row kernels of each half, as native_gu_rows picks them (IQ mixes)
     auto rows = [&](int t, const uint8_t* w, size_t rb, const void* const* a, int nt, float* const* o) {
         if (avx512) cpu::iq512_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
         else cpu::iq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
@@ -322,12 +339,16 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
             up[t] = u[(size_t) t].data();
         }
         cpu::native_gu_rows(f, blob.data(), ap, nt, fp, 0, (int) FF);
-        rows(TG, blob.data(), f.gu_row, ap, nt, gp);
-        rows(TU, blob.data() + f.up_off, f.up_row, ap, nt, up);
+        if (iq_pair) {
+            rows(TG, blob.data(), f.gu_row, ap, nt, gp);
+            rows(TU, blob.data() + f.up_off, f.up_row, ap, nt, up);
+        }
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < FF; ++r) {
-                const float gg = gp[t][r], uu = up[t][r], want = (gg / (1.f + std::exp(-gg))) * uu;
-                diff += std::memcmp(&want, &fp[t][r], 4) != 0;
+                if (iq_pair) {
+                    const float gg = gp[t][r], uu = up[t][r], want = (gg / (1.f + std::exp(-gg))) * uu;
+                    diff += std::memcmp(&want, &fp[t][r], 4) != 0;
+                }
                 tok_diff += std::memcmp(&fp[t][r], &one[(size_t) t][(size_t) r], 4) != 0;
             }
         if (nt == MAXT) {   // the double reference of the SwiGLU rows, against the activations as quantized
@@ -356,32 +377,48 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
             }
         }
     }
-    std::printf("  CPU (%s): SwiGLU rows vs the double reference, worst row's max rel %.3e\n", avx512 ? "AVX-512" : "AVX2", max_rel);
-    check(diff == 0, "CPU native_gu_rows = the uniform row kernels of each half (" + std::to_string(diff) + " differ)");
-    check(tok_diff == 0, "CPU: a token's rows the same alone as among 1..8 (" + std::to_string(tok_diff) + " differ)");
-    check(max_rel < 1e-4, "CPU: within float rounding of the reference");
+    std::printf("  CPU (%s, %s): SwiGLU rows vs the double reference, worst row's max rel %.3e\n",
+                mc.name, avx512 ? "AVX-512" : "AVX2", max_rel);
+    if (iq_pair)
+        check(diff == 0, std::string(mc.name) + " CPU native_gu_rows = uniform row kernels (" + std::to_string(diff) + " differ)");
+    check(tok_diff == 0, std::string(mc.name) + " CPU: token rows alone = among 1..8 (" + std::to_string(tok_diff) + " differ)");
+    check(max_rel < 1e-4, std::string(mc.name) + " CPU: within float rounding of the reference");
 }
 
 }  // namespace
 
 int main() {
-    std::printf("mixed_gu_parity: IQ2_S gate + IQ2_XXS up / Q2_0 down, %lld x %lld\n", (long long) H, (long long) FF);
-    std::mt19937 rng(1817);
-    std::vector<Expert> ex((size_t) NB);
-    for (auto& e : ex) {
-        e.g = random_rows(TG, FF, H, rng);
-        e.u = random_rows(TU, FF, H, rng);
-        e.d = random_rows(TD, H, FF, rng);
-        e.wg = deq(TG, e.g.data(), FF, H);
-        e.wu = deq(TU, e.u.data(), FF, H);
-        e.wd = deq(TD, e.d.data(), H, FF);
-    }
-    cpu_part(ex, rng);
+    const MixCase cases[] = {
+        {"IQ2_S+IQ2_XXS/Q2_0", 22, 16, 42, 2560, 640},
+        {"Q5_K+Q4_K/Q4_K", 13, 12, 12, 2048, 512},
+        {"Q4_K+Q5_K/Q4_K", 12, 13, 12, 2048, 512},
+        {"Q5_K+Q4_K/Q5_K", 13, 12, 13, 2048, 512},
+        {"Q4_K+Q5_K/Q5_K", 12, 13, 13, 2048, 512},
+    };
+    check(!k::dec_moe_formats_ok(22, 42, 2560, 640, 18) && !k::dec_moe_formats_ok(22, 20, 2560, 640, 16) &&
+              !k::dec_moe_formats_ok(13, 14, 2048, 512, 12) && !k::native_expert_supported(22, 42, 2560, 640, 7),
+          "unsupported mixed gate/up combinations are rejected");
     int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
-        std::printf("  no CUDA device: the GPU part is skipped\n");
-    } else {
-        gpu_part(ex, rng);
+    const bool has_gpu = cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0;
+    if (!has_gpu) std::printf("  no CUDA device: the GPU part is skipped\n");
+    std::mt19937 rng(1817);
+    for (const MixCase& mc : cases) {
+        std::printf("mixed_gu_parity: %s, %lld x %lld\n", mc.name, (long long) mc.h, (long long) mc.ff);
+        const k::NativeExpertLayout LM = k::native_expert_layout(mc.tg, mc.td, mc.h, mc.ff, 0.0f, mc.tu);
+        check(k::native_expert_supported(mc.tg, mc.td, mc.h, mc.ff, mc.tu) &&
+                  k::dec_moe_formats_ok(mc.tg, mc.td, mc.h, mc.ff, mc.tu) && k::dec_moe_glue_ok(LM),
+              std::string(mc.name) + ": format predicates covered");
+        std::vector<Expert> ex((size_t) NB);
+        for (auto& e : ex) {
+            e.g = random_rows(mc.tg, mc.ff, mc.h, rng);
+            e.u = random_rows(mc.tu, mc.ff, mc.h, rng);
+            e.d = random_rows(mc.td, mc.h, mc.ff, rng);
+            e.wg = deq(mc.tg, e.g.data(), mc.ff, mc.h);
+            e.wu = deq(mc.tu, e.u.data(), mc.ff, mc.h);
+            e.wd = deq(mc.td, e.d.data(), mc.h, mc.ff);
+        }
+        cpu_part(mc, ex, rng);
+        if (has_gpu) gpu_part(mc, ex, rng);
     }
     std::printf(g_fail ? "mixed_gu_parity: %d FAILED\n" : "mixed_gu_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;

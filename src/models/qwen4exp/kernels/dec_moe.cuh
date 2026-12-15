@@ -1101,7 +1101,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(22, 18) X(22, 21) X(22, 22) \
     X(29, 16) X(29, 17) X(29, 21) X(29, 22)
 // the mixed gate/up layers (GU_MIX) as (gate, up) for gate/up dispatch and (gate, up, down) for supported triples
-#define DM_MIX_GU_FMTS(X) X(22, 16) X(22, 18) X(13, 12) X(12, 13)
+#define DM_MIX_GU_FMTS(X) X(22, 16) X(13, 12) X(12, 13)
 #define DM_MIX(X) X(22, 16, 42) X(13, 12, 12) X(12, 13, 12) X(13, 12, 13) X(12, 13, 13)
 
 // Whether the layer's formats are a combination the kernels are built for (DM_PAIRS, DM_MIX).

@@ -158,7 +158,8 @@ std::vector<uint8_t> kq_blobs(const K::NativeExpertLayout& L, int nx, std::mt199
     for (auto& v : b) v = (uint8_t) byte(rng);
     for (int x = 0; x < nx; ++x) {
         uint8_t* p = b.data() + (size_t) x * L.bytes;
-        kq_fix_scales(p, L.down_off, L.gu_type, rng);
+        kq_fix_scales(p, L.up_off, L.gu_type, rng);
+        kq_fix_scales(p + L.up_off, L.down_off - L.up_off, L.up_type, rng);
         kq_fix_scales(p + L.down_off, L.bytes - L.down_off, L.d_type, rng);
     }
     return b;
@@ -189,6 +190,7 @@ void check_iq_q5_reference(const K::NativeExpertLayout& layout, const std::vecto
                            const std::vector<uint8_t>& xq, const Groups& groups, const std::vector<float>& got,
                            int layer, const uint8_t* device_blobs) {
     const auto* gate_type = ggml_get_type_traits((ggml_type) layout.gu_type);
+    const auto* up_type = ggml_get_type_traits((ggml_type) layout.up_type);
     const auto* down_type = ggml_get_type_traits((ggml_type) layout.d_type);
     std::vector<float> row(H);
     auto dot = [&](const ggml_type_traits* type, const uint8_t* weights, const double* activation, int64_t count) {
@@ -212,7 +214,7 @@ void check_iq_q5_reference(const K::NativeExpertLayout& layout, const std::vecto
         }
         for (int64_t i = 0; i < FF; ++i) {
             const double gate = dot(gate_type, blob + i * layout.gu_row, activation.data(), H);
-            const double up = dot(gate_type, blob + layout.up_off + i * layout.up_row, activation.data(), H);
+            const double up = dot(up_type, blob + layout.up_off + i * layout.up_row, activation.data(), H);
             hidden[i] = gate / (1.0 + std::exp(-gate)) * up;
         }
         double row_error = 0, row_peak = 0;
