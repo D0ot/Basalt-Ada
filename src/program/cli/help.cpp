@@ -161,6 +161,8 @@ void usage() {
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
+                 "  --ablate FILE        project the post-MoE residual stream away from an external direction bank\n"
+                 "                       (a controlvector GGUF of direction.<layer> unit rows; off by default)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --loop PATH          Qwen4 opt-in looped-core adapter directory or safetensors file\n"

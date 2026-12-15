@@ -814,6 +814,65 @@ int main() {
         CHECK(tmp_left == 0 && top_bcs == 2);
         remove_dir(dir6);
     }
+    // An identity must not miss a byte of what it names: the sampled helper's 16 windows of 64 KiB leave bytes
+    // between them unhashed in a file large enough for the gaps (and its last window can stop short of the end),
+    // while the whole-file hash sees every byte.
+    {
+        const size_t bank = (size_t) (2 << 20);
+        const uint64_t win = 64ull << 10;
+        const uint64_t stride = (bank - win) / 15;
+        CHECK(stride > win);
+        CHECK(bank - 1 >= 15 * stride + win);
+        std::vector<uint8_t> bytes(bank);
+        for (size_t i = 0; i < bank; ++i) bytes[i] = (uint8_t) (i * 31 + 7);
+        const std::string fa = dir + "/bank-full-a.bin";
+        const std::string fb = dir + "/bank-full-b.bin";
+        auto write_bank = [&](const std::string& path, const std::vector<uint8_t>& v) {
+            std::FILE* fp = basalt::platform::open_file_utf8(path, "wb");
+            CHECK(fp != nullptr);
+            if (!fp) return;
+            CHECK(std::fwrite(v.data(), 1, v.size(), fp) == v.size());
+            std::fclose(fp);
+        };
+        write_bank(fa, bytes);
+        const uint64_t gap = win + (stride - win) / 2;
+        const uint64_t in_window = stride + win / 2;
+        const uint64_t last = bank - 1;
+        for (const uint64_t at : {gap, in_window, last}) {
+            std::vector<uint8_t> edited = bytes;
+            edited[at] ^= 0x5a;
+            write_bank(fb, edited);
+            const bool sampled_sees = conversation_store_hash_file(fa, 2) != conversation_store_hash_file(fb, 2);
+            const bool full_sees = conversation_store_hash_file_full(fa, 2) != conversation_store_hash_file_full(fb, 2);
+            CHECK(full_sees);
+            CHECK(sampled_sees == (at == in_window));
+        }
+        basalt::platform::remove_file(fa);
+        basalt::platform::remove_file(fb);
+    }
+    // A bank that cannot be read in full has no identity.
+    {
+        const std::string bank = dir + "/bank-read.bin";
+        CHECK(!conversation_store_hash_file_full(dir + "/bank-absent.bin", 2).has_value());
+        auto write_bank = [&](const std::vector<uint8_t>& v) {
+            std::FILE* fp = basalt::platform::open_file_utf8(bank, "wb");
+            CHECK(fp != nullptr);
+            if (!fp) return;
+            CHECK(std::fwrite(v.data(), 1, v.size(), fp) == v.size());
+            std::fclose(fp);
+        };
+        std::vector<uint8_t> bytes(8192, 7);
+        write_bank(bytes);
+        const std::optional<uint64_t> first = conversation_store_hash_file_full(bank, 2);
+        CHECK(first.has_value());
+        CHECK(conversation_store_hash_file_full(bank, 2) == first);
+        bytes[4096] ^= 0x5a;
+        write_bank(bytes);
+        const std::optional<uint64_t> second = conversation_store_hash_file_full(bank, 2);
+        CHECK(second.has_value() && second != first);
+        basalt::platform::remove_file(bank);
+        CHECK(!conversation_store_hash_file_full(bank, 2).has_value());
+    }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);

@@ -38,7 +38,7 @@ bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss,
 /// The identity parked conversations on disk are written under (conversation_store.hpp): the model file
 /// (its size and samples of its bytes) and the settings that change a state's bytes - the K/V type, the rope, the draft
 /// layer, the image encoder, control vectors.  A file of another identity is never restored.
-uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g) {
+uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g, bool* bank_hashed = nullptr) {
     using basalt::core::conversation_store_hash;
     char num[512];
     std::snprintf(num, sizeof num, " rope %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g cvec %d %d %d %d", o.rope.scale,
@@ -50,6 +50,13 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
     if (o.kv == "nvfp4" && basalt::core::qsa_nvfp4_rot_enabled()) text += " nvfp4_rot 1";
     if (o.kv == "nvfp4" && basalt::kernels::kv_nvfp4_v_bias_enabled()) text += " nvfp4_vbias 1";
     for (const auto& [path, scale] : o.cvec_files) text += " cvec " + path + " " + std::to_string(scale);
+    bool ablate_ok = true;
+    if (!o.ablate_file.empty()) {
+        const std::optional<uint64_t> bank = basalt::core::conversation_store_hash_file_full(o.ablate_file, 2);
+        ablate_ok = bank.has_value();
+        if (ablate_ok) text += " ablate " + std::to_string(*bank);
+    }
+    if (bank_hashed != nullptr) *bank_hashed = ablate_ok;
     uint64_t h = conversation_store_hash(text.data(), text.size(), 1);
     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,
                            g.head_dim, g.idx_key_dim, g.n_expert, g.n_ff};
@@ -542,10 +549,15 @@ int QfnRuntime::init_conversations() {
         std::string de;
         const auto t0 = Clock::now();
         disk.set_row_cells(basalt::kernels::qsa_real_shapes().idx_block);
-        if (o.prompt_cache <= 0 || !stages.empty()) {
+        bool bank_hashed = true;
+        const uint64_t id = conversation_identity(o, g, &bank_hashed);
+        if (!bank_hashed) {
+            basalt::log::warn("basalt serve", "conversation cache on disk off: the direction bank %s did not read in full",
+                              o.ablate_file.c_str());
+        } else if (o.prompt_cache <= 0 || !stages.empty()) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: %s",
                               o.prompt_cache <= 0 ? "--prompt-cache 0" : "a layer split");
-        } else if (!disk.open(o.conversation_cache_dir, conversation_identity(o, g),
+        } else if (!disk.open(o.conversation_cache_dir, id,
                               (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
         } else {

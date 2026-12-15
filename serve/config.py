@@ -77,6 +77,7 @@ ENGINE_CONFIG_PATHS = frozenset({
     "expert-profile-save",
     "conversation-cache-dir",
     "control-vector",
+    "ablate",
 })
 
 

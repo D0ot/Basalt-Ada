@@ -118,6 +118,10 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(words, "--ple-model"), str((here / "ple/ngram.gguf").resolve()))
         self.assertEqual(flag_value(words, "--expert-profile-save"), str((here / "prof/out.prof").resolve()))
         self.assertEqual(flag_value(words, "--control-vector"), str((here / "cvec/steer.gguf").resolve()))
+        p_ab = conf({"models": [{"model": "m.basalt", "ablate": "banks/refusal.gguf"}]})
+        cfg_ab = load_config_file(p_ab, build_parser())
+        here_ab = Path(os.path.abspath(p_ab)).parent
+        self.assertEqual(cfg_ab.models[0].own_words, ["--ablate", str((here_ab / "banks" / "refusal.gguf").resolve())])
 
     def test_the_exact_shape(self):
         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},

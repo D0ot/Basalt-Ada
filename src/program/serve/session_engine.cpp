@@ -70,11 +70,20 @@ public:
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+            bool bank_hashed = true;
+            if (!o.ablate_file.empty()) {
+                const std::optional<uint64_t> bank = basalt::core::conversation_store_hash_file_full(o.ablate_file, 2);
+                bank_hashed = bank.has_value();
+                if (bank_hashed) text += " ablate " + std::to_string(*bank);
+            }
             const uint64_t identity = basalt::core::conversation_store_hash_file(
                 o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;
             disk.set_row_cells(session().disk_row_cells());
-            if (o.prompt_cache <= 0) {
+            if (!bank_hashed) {
+                basalt::log::warn("basalt serve", "conversation cache on disk off: the direction bank %s did not read in full",
+                                  o.ablate_file.c_str());
+            } else if (o.prompt_cache <= 0) {
                 basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
             } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
                 basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());

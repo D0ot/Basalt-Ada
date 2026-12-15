@@ -367,6 +367,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         const basalt::core::GpuLeftRunningExit left_running;
         basalt::model::LoadRequest lreq;
         lreq.paths = o.native_shards;
+        lreq.ablate_file = o.ablate_file;
         lreq.diag_dump = o.diag_dump;
         lreq.diag_tier_ram = o.diag_tier_ram;
         lreq.diag_tier_vram = o.diag_tier_vram;

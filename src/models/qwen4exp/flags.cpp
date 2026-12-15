@@ -7,6 +7,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -90,6 +91,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
+    else if (a == "--ablate") o.ablate_file = args.next("--ablate");
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
     else if (a == "--control-vector-scaled") {
         // FILE:SCALE, comma-separated; the LAST colon splits
@@ -165,6 +167,19 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (!o.ablate_file.empty()) {
+        uint64_t bytes = 0;
+        if (!basalt::platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+            basalt::log::error("basalt generate", "--ablate %s: cannot read the bank file", o.ablate_file.c_str());
+            return 2;
+        }
+        // the bank rides the control vector's tables (kernels/cvec.hpp), and a second load replaces the first:
+        // one set of direction tables serves the residual stream, so the two never load together
+        if (!o.cvec_files.empty()) {
+            basalt::log::error("basalt generate", "--ablate and --control-vector cannot be given together: the bank and the vector share one set of direction tables; pick one");
+            return 2;
+        }
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

@@ -4,8 +4,15 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-bool QfnRequest::cvec_wanted() const { return basalt::kernels::cvec().loaded() ? req_cvec != 0 : true; }
-void QfnRequest::set_cvec() { if (basalt::kernels::cvec().loaded()) basalt::kernels::cvec_set_enabled(want_cvec); }
+bool QfnRequest::cvec_wanted() const {
+    return (!runtime_.o.cvec_files.empty() && basalt::kernels::cvec().loaded()) ? req_cvec != 0 : true;
+}
+void QfnRequest::set_cvec() {
+    // a bank-only load (--ablate with no --control-vector*) never toggles per request: the refusal bank's
+    // switch is a config change and a restart, and the request's cvec key is the vector's, not the bank's
+    if (runtime_.o.cvec_files.empty()) return;
+    if (basalt::kernels::cvec().loaded()) basalt::kernels::cvec_set_enabled(want_cvec);
+}
 void QfnRequest::select_view() { rview = &(runtime_.rviews[(size_t) std::max(slot_b, 0)]); }
 bool QfnRequest::slot_draft_in(int slot) {
     if (runtime_.batch_spec) {
