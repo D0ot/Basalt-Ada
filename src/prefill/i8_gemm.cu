@@ -454,29 +454,23 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
     int64_t rem = (int64_t) blockIdx.x * GV_WARPS + (threadIdx.x >> 5);
     // Compile-time unrolled scalar selection keeps constant-memory accesses out of local stack on sm_89.
     const int8_t* wr_base = nullptr;
-    const float* s_scale = nullptr;
-    void* s_dst = nullptr;
-    int64_t s_ld = 0;
     int s_rows = 0;
+    int seg_id = -1;
     int64_t row = 0;
-    bool found = false;
 #pragma unroll
     for (int i = 0; i < kMaxSegments; ++i) {
-        if (!found && i < p.nseg) {
+        if (seg_id < 0 && i < p.nseg) {
             if (rem < p.rows[i]) {
                 wr_base = p.w[i];
-                s_scale = p.scale[i];
-                s_dst = p.dst[i];
-                s_ld = p.ld[i];
                 s_rows = p.rows[i];
                 row = rem;
-                found = true;
+                seg_id = i;
             } else {
                 rem -= p.rows[i];
             }
         }
     }
-    if (!found || row >= s_rows) return;
+    if (seg_id < 0 || row >= s_rows) return;
     const int8_t* wr = wr_base + row * K;
     const int8_t* a = static_cast<const int8_t*>(act);
     int sum[T];
@@ -499,6 +493,17 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], o);
     if (lane < T && lane < p.ntok) {
+        const float* s_scale = nullptr;
+        void* s_dst = nullptr;
+        int64_t s_ld = 0;
+#pragma unroll
+        for (int i = 0; i < kMaxSegments; ++i) {
+            if (i == seg_id) {
+                s_scale = p.scale[i];
+                s_dst = p.dst[i];
+                s_ld = p.ld[i];
+            }
+        }
         int s = sum[0];
 #pragma unroll
         for (int t = 1; t < T; ++t) if (lane == t) s = sum[t];

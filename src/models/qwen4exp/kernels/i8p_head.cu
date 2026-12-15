@@ -178,16 +178,13 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
 
 // Flush one warp's disjoint chunk of rows' maximum lower edges into the histogram (lane j holds column j's).
 template <int NC>
-__device__ __forceinline__ void emit_max(float (&lmax)[NC], const int* bad, int lane, VScratch* vs) {
-#pragma unroll
-    for (int j = 0; j < NC; ++j) {
-        if (lane == j && !bad[j] && lmax[j] > __int_as_float(0xff800000)) {
-            const float m = fminf(fmaxf(lmax[j], -1000.0f), 1000.0f);
-            const int bin = min(VHIST - 1, max(0, (int) floorf(m * VBIN) + VHIST / 2));
-            atomicAdd(&vs->hist[j][bin], 1u);
-        }
-        lmax[j] = __int_as_float(0xff800000);
+__device__ __forceinline__ void emit_max(float& lmax, const int* bad, int lane, VScratch* vs) {
+    if (lane < NC && !bad[lane] && lmax > __int_as_float(0xff800000)) {
+        const float m = fminf(fmaxf(lmax, -1000.0f), 1000.0f);
+        const int bin = min(VHIST - 1, max(0, (int) floorf(m * VBIN) + VHIST / 2));
+        atomicAdd(&vs->hist[lane][bin], 1u);
     }
+    lmax = __int_as_float(0xff800000);
 }
 
 // Every row's upper edge into y; each warp flushes disjoint row-chunk maximum lower edges to the histogram, and the last
@@ -241,9 +238,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     __syncthreads();
     const int chunk = max(1, n_out / VTARGET);
     int sub_cnt = 0;
-    float lmax[NC];
-#pragma unroll
-    for (int j = 0; j < NC; ++j) lmax[j] = __int_as_float(0xff800000);
+    float lmax = __int_as_float(0xff800000);
     const int lo = lane < NC ? off[lane][0] : 0, hi = lane < NC ? off[lane][1] : 0;
     const float sal = lane < NC ? sa[lane] : 0.0f;
     for (int row = row0; row < n_out; row += stride) {
@@ -262,10 +257,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
         if (lane < NC) {
             const float swr = __ldg(sw + row);
             y[(size_t) lane * n_out + row] = i8_value(4 * c + hi, sal, swr);
-            const float l = i8_value(4 * c + lo, sal, swr);
-#pragma unroll
-            for (int j = 0; j < NC; ++j)
-                if (lane == j) lmax[j] = fmaxf(lmax[j], l);
+            lmax = fmaxf(lmax, i8_value(4 * c + lo, sal, swr));
         }
         cur[0] = nxt[0];
         cur[1] = nxt[1];
