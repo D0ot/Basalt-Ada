@@ -229,19 +229,31 @@ def inspect_tensors(
     ple_embedded: bool = True,
 ) -> dict[str, Any]:
     """Evaluate fastpath coverage across MoE decode, MoE prefill, dense_tc/shexp/indexer, LM head, and PLE."""
+    moe_missing_tensors: list[str] = []
     if expert_layers is None:
         expert_layers = {}
         layer_ids = sorted(
             {
                 int(m.group(1))
                 for name in tensors
-                if (m := re.match(r"^blk\.(\d+)\.ffn_gate_exps\.weight$", name))
+                if (m := re.match(r"^blk\.(\d+)\.ffn_(?:gate|up|down)_exps\.weight$", name))
             }
         )
         for l in layer_ids:
-            gt = tensors[f"blk.{l}.ffn_gate_exps.weight"][0]
-            ut = tensors.get(f"blk.{l}.ffn_up_exps.weight", (gt, []))[0]
-            dt = tensors[f"blk.{l}.ffn_down_exps.weight"][0]
+            g_entry = tensors.get(f"blk.{l}.ffn_gate_exps.weight")
+            u_entry = tensors.get(f"blk.{l}.ffn_up_exps.weight")
+            d_entry = tensors.get(f"blk.{l}.ffn_down_exps.weight")
+            if g_entry is None or d_entry is None:
+                missing = [
+                    f"blk.{l}.ffn_{role}_exps.weight"
+                    for role, ent in (("gate", g_entry), ("down", d_entry))
+                    if ent is None
+                ]
+                moe_missing_tensors.extend(missing)
+                continue
+            gt = g_entry[0]
+            ut = u_entry[0] if u_entry is not None else gt
+            dt = d_entry[0]
             expert_layers[l] = (gt, ut, dt)
 
     moe_decode_hits = 0
@@ -355,6 +367,10 @@ def inspect_tensors(
         ple_label = "NONE"
 
     warnings: list[str] = []
+    if moe_missing_tensors:
+        warnings.append(
+            f"Incomplete MoE routed-expert layer(s) missing required tensor(s): {', '.join(moe_missing_tensors[:5])}"
+        )
     if len(expert_layers) == 0:
         warnings.append("Pack contains 0 MoE routed-expert layers (invalid or incomplete Qwen4 MoE artifact)")
     if moe_decode_fallbacks:
@@ -529,10 +545,10 @@ def emit_matrix_markdown(tables: KernelFastpathTables | None = None) -> str:
         "",
         "| 子系统层级 | 源码真值位置 | 已编译快路径格式白名单 | 特殊约束 / 未命中行为 |",
         "| :--- | :--- | :--- | :--- |",
-        f"| **1. 稠密投影、共享专家与 Indexer (`dense_tc` / `sh_hi_`)** | `qwen4exp/kernels/dense_tc.cu` · `shared_expert.cu` · `decode/layer.cpp` | `attn_*`/`ssm_out`: {dtc_names}（**{len(tables.dense_tc_types)}** 种）+ 常驻 `BF16`；`ffn_*_shexp`: `sm_89` 默认全走侧流 `sh_hi_` `native_mmvq`（支持全部 **{len(tables.native_mmvq_types)}** 种量化格式：上述 9 种 + {mmvq_only}；显式 `BASALT_SH_DTC=1` 时前 9 种可切 `dense_tc`）；`indexer.{{q,k}}_proj`: **仅限 `BF16`** | `ffn_*_shexp.weight` **严禁 `BF16` / `Q2_K`**（`sform_of`/`native_of` 拒绝非 `native_mmvq_supported` 格式）；`indexer.{{q,k}}_proj.weight` **严禁量化**；`dense_tc` 须 4B 对齐 |",
+        f"| **1. 稠密投影、共享专家与 Indexer (`dense_tc` / `sh_hi_`)** | `qwen4exp/kernels/dense_tc.cu` · `shared_expert.cu` · `decode/layer.cpp` | `attn_*`/`ssm_out`: {dtc_names}（**{len(tables.dense_tc_types)}** 种）+ 常驻 `BF16`；`ffn_*_shexp`: `sm_89` 默认全走侧流 `sh_hi_` `native_mmvq`（支持全部 **{len(tables.native_mmvq_types)}** 种量化格式：上述 {len(tables.dense_tc_types)} 种 + {mmvq_only}；显式 `BASALT_SH_DTC=1` 时前 {len(tables.dense_tc_types)} 种可切 `dense_tc`）；`indexer.{{q,k}}_proj`: **仅限 `BF16`** | `ffn_*_shexp.weight` **严禁 `BF16` / `Q2_K`**（`sform_of`/`native_of` 拒绝非 `native_mmvq_supported` 格式）；`indexer.{{q,k}}_proj.weight` **严禁量化**；`dense_tc` 须 4B 对齐 |",
         f"| **2. MoE Decode 融合胶水 (`dec_moe_glue`)** | `qwen4exp/kernels/dec_moe.cuh` (`DM_PAIRS` / `DM_MIX`) | **{len(tables.dm_pairs)}** 组同构 `(Gate=Up, Down)` 二元组（见下表）+ **{len(tables.dm_mix)}** 组异构 `Gate!=Up` 三元组 {mix_str} | `dm_formats_built()` 返回 `false`，静默退回非融合分步路由（每窗多出 80 次启动与跨流事件同步） |",
         f"| **3. MoE Prefill 融合核 (`moe_fused_iq`)** | `qwen4exp/prefill/moe_fused_iq.cu` | `v2_kernel` (`cp.async`, Gate/Up 与 Down 独立按 `OR` 准入): Gate/Up {v2_names}，Down 同集合（需 `n_ff % 256 == 0`）+ {extra_d}；`native_kernel`: 同构增加 {v1_names} 及异构 `FUSED_MIX` {fmix_names}；其余 `K-quants` 走 `MMQ point_group` | 非 `v2`/`native` 组合自动回退至原位 48 项指针表 `MMQ point_group`（功能无损，但 `IQ2/IQ3` 漏配会损失 `v2` 吞吐） |",
-        f"| **4. 词表验证头 (`vhead` 1..16 列)** | `decode/native_head.cpp` · `verify/record_head.cpp` | **单拍 `1..16` 列**: {vh1_names}（`q6k_vhead` INT8 TC 粗筛 + 精确重打分 / `q6k_head_mmvq`）；**双拍 `2×8` 列专用核**: {vh2_names}（`q80p_vhead` 位平面 / `q5k_head_mmvq`） | `NativeHead` 仅接受 `native_mmvq_supported` 的 **17 种量化格式**（**`output.weight` 不支持 `BF16`**）；其余量化格式退回通用双拍 `native_mmvq` |",
+        f"| **4. 词表验证头 (`vhead` 1..16 列)** | `decode/native_head.cpp` · `verify/record_head.cpp` | **单拍 `1..16` 列**: {vh1_names}（`q6k_vhead` INT8 TC 粗筛 + 精确重打分 / `q6k_head_mmvq`）；**双拍 `2×8` 列专用核**: {vh2_names}（`q80p_vhead` 位平面 / `q5k_head_mmvq`） | `NativeHead` 仅接受 `native_mmvq_supported` 的 **{len(tables.native_mmvq_types)} 种量化格式**（**`output.weight` 不支持 `BF16`**）；其余量化格式退回通用双拍 `native_mmvq` |",
         f"| **5. 外部共享 Engram 表 (`PleTable`)** | `qwen4exp/kernels/ngram.cpp` (`PleTable::open`) | 支持 {ple_names}（共 **{len(tables.ple_supported_types)}** 种）；生产主力为共享 `Q8_0`（`136 B/row`，`--ple-io direct` `4M` 行缓存 ≈ `544 MiB`） | `--no-ple` 主干包（`ple.embedded=false`）须挂载同源 `--ple-model`（审计时亦须显式传入 `--ple-model`） |",
         "",
         "## 2. `DM_PAIRS` 40 层 `dec_moe_glue` 已编译 `(Gate/Up -> Down)` 二元组明细",

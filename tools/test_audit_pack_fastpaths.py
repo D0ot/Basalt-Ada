@@ -133,6 +133,17 @@ class AuditPackFastpathsTests(unittest.TestCase):
         self.assertFalse(res_missing_head["all_fastpaths_hit"])
         self.assertEqual(res_missing_head["output_head_type"], "MISSING")
 
+        res_missing_down = apf.inspect_tensors(
+            {
+                "output.weight": (NAME_TO_TYPE["Q6_K"], [2048, 248320]),
+                "blk.0.ffn_gate_exps.weight": (NAME_TO_TYPE["Q4_K"], [2048, 512, 256]),
+            },
+            None,
+            self.tables,
+        )
+        self.assertFalse(res_missing_down["all_fastpaths_hit"])
+        self.assertIn("blk.0.ffn_down_exps.weight", " | ".join(res_missing_down["warnings"]))
+
     def test_split_gguf_shard_expansion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p1 = pathlib.Path(td) / "model-00001-of-00002.gguf"
