@@ -46,7 +46,7 @@ Basalt-Ada adapts Basalt (NVIDIA Blackwell `sm_120`) for NVIDIA Ada Lovelace (`s
 
 ## Commits and pull requests
 
-- Small, logical commits with the message style `area: what it does`. Each commit must build. A small change across areas is one commit.
+- Fine-grained, single-purpose commits split by feature or fix (`type(scope): summary` or `area: what it does`). Do not bundle separate features or unrelated fixes into the same commit. Every commit must be complete and self-contained on its own: it must build cleanly, pass its relevant tests, and never leave any functionality broken.
 - No personal names or serving configurations in commit messages, comments or docs.
 - Ported or adapted work keeps its original authors as `Co-Authored-By` lines.
 - Never amend or force-push shared branches; add new commits.
