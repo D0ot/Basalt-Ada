@@ -71,36 +71,39 @@ private:
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row
 /// is read over PCIe per token.  The rows of the lowest ids (the byte-level BPE gives the most frequent tokens the
 /// lowest ids) also have a VRAM copy, `kHotRows` of them, which the gathers read instead: it is allocated before the
-/// expert cache is sized, so on auto-sized cards it displaces two cache slots rather than free VRAM.
+/// expert cache is sized, so it comes out of that cache.  `embed_row`, the verify window and the MTP drafter use it
+/// instead of the canonical table when it is set (`set_native_embed`).
 class NativeEmbed {
 public:
     NativeEmbed() = default;
     ~NativeEmbed();
-
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
-
-    /// Allocates the host copy and the hot VRAM slice and queues their reads in `reads`.
+    /// The table in pinned host memory (or VRAM) and its hot rows' copy, read in the caller's pass (`reads`).
     bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err);
-    bool gather(int64_t token, float* out_dev, void* stream, std::string& err) const;
-    /// `count` rows at once, token ids on the device (`tokens_dev[0 .. count)`), into `out_dev[t * n_embd]`.
-    bool gather_dev(const int32_t* tokens_dev, int count, float* out_dev, void* stream) const;
-    bool loaded() const { return host_ != nullptr && dev_ != nullptr; }
-    int type() const { return type_; }
+    /// Rows for device token ids.
+    void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
+    /// One row for a host token id.
+    void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
-    int64_t hot_rows() const { return hot_rows_; }
-    uint64_t hot_bytes() const { return hot_bytes_; }
+    int type() const { return type_; }
+    /// Rows with a VRAM copy (0: none), and its bytes.
+    int64_t hot_rows() const { return n_hot_; }
+    uint64_t hot_bytes() const { return (uint64_t) n_hot_ * row_; }
+    static constexpr int64_t kHotRows = 8192;
 
 private:
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     void* hot_ = nullptr;
-    uint64_t bytes_ = 0, hot_bytes_ = 0;
-    int64_t hot_rows_ = 0;
-    int n_embd_ = 0, n_vocab_ = 0, type_ = -1;
+    int hot_device_ = -1;   ///< the device that holds hot_; the other devices read every row from the mapped table
+    int64_t n_hot_ = 0;
+    uint64_t bytes_ = 0;
+    size_t row_ = 0;
+    int64_t n_embd_ = 0, n_vocab_ = 0;
+    int type_ = -1;
 };
-
-const NativeEmbed* native_embed();
 void set_native_embed(const NativeEmbed* e);
+const NativeEmbed* native_embed();
 
 }  // namespace basalt::core
