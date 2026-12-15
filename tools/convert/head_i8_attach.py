@@ -62,8 +62,16 @@ def quantize_bf16_rows_i8(u16_rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]
     scale = (amax / np.float32(127.0)).astype(np.float32)
     inv = np.zeros_like(scale)
     nz = scale > np.float32(0.0)
-    inv[nz] = np.float32(1.0) / scale[nz]
-    codes = np.clip(np.rint(x * inv[:, None]), -127, 127).astype(np.int8)
+    with np.errstate(divide="ignore", over="ignore"):
+        inv[nz] = np.float32(1.0) / scale[nz]
+    use_inv = nz & np.isfinite(inv)
+    scaled = np.zeros_like(x, dtype=np.float32)
+    if np.any(use_inv):
+        scaled[use_inv] = x[use_inv] * inv[use_inv, None]
+    sub = nz & ~use_inv
+    if np.any(sub):
+        scaled[sub] = x[sub] / scale[sub, None]
+    codes = np.clip(np.rint(scaled), -127, 127).astype(np.int8)
     return codes, scale
 
 

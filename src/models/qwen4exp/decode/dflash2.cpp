@@ -1880,12 +1880,12 @@ void QfnDflash2::draft_batch2_body(int s0, int s1, const NativeEmbed* emb, int n
             if (head_->i8p() != nullptr) {
                 for (int c = 0; c < 2 && head_ok; ++c) {
                     const StoreState& st = stores_[(size_t) stores[c]];
-                    const void* xq_c = static_cast<const uint8_t*>(d_head_xq_) + (size_t) c * (size_t) n_draft * xq_row_bytes;
                     float* log_c = d_logits_ + (size_t) c * (size_t) n_draft * (size_t) n_scored_;
-                    basalt::kernels::w8a8_quantize(d_xn_ + (size_t) c * (size_t) n_draft * (size_t) H, xq_c, H, n_draft,
-                                                   stream);
-                    basalt::kernels::i8p_head_rows(head_->i8p(), H, n_vocab_, st.d_row_ids, n_scored_, xq_c, n_draft,
-                                                   log_c, stream);
+                    // Reuse constant d_head_xq_ as the w8a8 plane key across both slots (sequential on stream).
+                    basalt::kernels::w8a8_quantize(d_xn_ + (size_t) c * (size_t) n_draft * (size_t) H, d_head_xq_, H,
+                                                   n_draft, stream);
+                    basalt::kernels::i8p_head_rows(head_->i8p(), H, n_vocab_, st.d_row_ids, n_scored_, d_head_xq_,
+                                                   n_draft, log_c, stream);
                     for (int t = 0; t < n_draft; ++t)
                         basalt::kernels::q5k_head_mask_unmapped(
                             log_c + (size_t) t * (size_t) n_scored_ + (size_t) n_base_, st.d_row_ids + n_base_,
@@ -1912,7 +1912,9 @@ void QfnDflash2::draft_batch2_body(int s0, int s1, const NativeEmbed* emb, int n
         } else {
             for (int c = 0; c < 2 && head_ok; ++c) {
                 std::string ignored;
-                void* xq_c = static_cast<uint8_t*>(d_head_xq_) + (size_t) c * (size_t) n_draft * xq_row_bytes;
+                void* xq_c = head_->i8p() != nullptr
+                                 ? d_head_xq_
+                                 : static_cast<uint8_t*>(d_head_xq_) + (size_t) c * (size_t) n_draft * xq_row_bytes;
                 float* log_c = d_logits_ + (size_t) c * (size_t) n_draft * (size_t) n_vocab_;
                 head_ok = head_->run_rows_approx(d_xn_ + (size_t) c * (size_t) n_draft * (size_t) H,
                                                  n_draft, xq_c, d_vhead_scratch_, log_c, stream, ignored);

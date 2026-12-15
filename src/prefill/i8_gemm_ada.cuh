@@ -52,11 +52,23 @@ __global__ void __launch_bounds__(kAdaNt) gemm_ada_kernel(const __grid_constant_
 
     const int b = (int) blockIdx.x;
     const int tt = b % p.tok_tiles, rt = b / p.tok_tiles;
-    int si = 0;
-    for (int i = 1; i < p.nseg; ++i)
-        if (rt >= p.seg[i].tile0) si = i;
-    const AdaSeg& s = p.seg[si];
-    const int row0 = (rt - s.tile0) * kAdaBr, tok0 = tt * kAdaBt;
+    // Compile-time unrolled scalar selection avoids sm_89 constant-memory local stack spill on p.seg[si].
+    const int8_t* sw_ptr = p.seg[0].w;
+    const float* s_scale = p.seg[0].scale;
+    void* s_dst = p.seg[0].dst;
+    int64_t s_ld = p.seg[0].ld;
+    int s_tile0 = p.seg[0].tile0;
+#pragma unroll
+    for (int i = 1; i < kMaxSegments; ++i) {
+        if (i < p.nseg && rt >= p.seg[i].tile0) {
+            sw_ptr = p.seg[i].w;
+            s_scale = p.seg[i].scale;
+            s_dst = p.seg[i].dst;
+            s_ld = p.seg[i].ld;
+            s_tile0 = p.seg[i].tile0;
+        }
+    }
+    const int row0 = (rt - s_tile0) * kAdaBr, tok0 = tt * kAdaBt;
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / kAdaWr, wrw = warp % kAdaWr;
     const int k_tiles = p.k_cols / kBk;
 
@@ -76,7 +88,7 @@ __global__ void __launch_bounds__(kAdaNt) gemm_ada_kernel(const __grid_constant_
         for (int idx = tid; idx < W_CHUNKS; idx += kAdaNt) {
             const int r = idx / ROW_CHUNKS, c = (idx % ROW_CHUNKS) * 16;
             const int wr = row0 + r;
-            ada_cp16z(ws + ada_sw<Planes>(r, c), s.w + (int64_t) wr * p.k_cols + k0 + c, 16);
+            ada_cp16z(ws + ada_sw<Planes>(r, c), sw_ptr + (int64_t) wr * p.k_cols + k0 + c, 16);
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
@@ -142,16 +154,17 @@ __global__ void __launch_bounds__(kAdaNt) gemm_ada_kernel(const __grid_constant_
 #pragma unroll
             for (int mr = 0; mr < kAdaMr; ++mr) {
                 const int r = row0 + wrw * kAdaWrow + mr * 8 + 2 * (lane & 3);
-                const float sw0 = __ldg(s.scale + r), sw1 = __ldg(s.scale + r + 1);
+                const float sw0 = __ldg(s_scale + r), sw1 = __ldg(s_scale + r + 1);
                 const float2 v = make_float2(i8_value(acc[mt][mr][2 * h], sa, sw0),
                                              i8_value(acc[mt][mr][2 * h + 1], sa, sw1));
-                i8_store2(s.dst, s.ld, tk, r, v, p.epi);
+                i8_store2(s_dst, s_ld, tk, r, v, p.epi);
             }
         }
 }
 
 void ensure_ada_planes_smem() {
     static std::atomic<bool> raised[64];
+    static std::mutex mu;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) {
@@ -159,16 +172,26 @@ void ensure_ada_planes_smem() {
         std::exit(1);
     }
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(gemm_ada_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 ada_smem_bytes<true>()) != cudaSuccess) {
-            basalt::log::error("basalt", "i8 gemm: Ada dynamic shared-memory opt-in failed");
-            std::exit(1);
+        std::lock_guard<std::mutex> lk(mu);
+        if (!raised[dev].load(std::memory_order_relaxed)) {
+            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+            cudaThreadExchangeStreamCaptureMode(&mode);
+            const cudaError_t err = cudaFuncSetAttribute(
+                gemm_ada_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ada_smem_bytes<true>());
+            cudaThreadExchangeStreamCaptureMode(&mode);
+            if (err != cudaSuccess) {
+                basalt::log::error("basalt", "i8 gemm: Ada dynamic shared-memory opt-in failed (%s)",
+                                   cudaGetErrorString(err));
+                std::exit(1);
+            }
+            raised[dev].store(true, std::memory_order_release);
         }
-        raised[dev].store(true, std::memory_order_release);
     }
 }
 
 }  // namespace
+
+void warm_planes() { ensure_ada_planes_smem(); }
 
 Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue, size_t) {
     if (tokens <= kGemvMaxT) return {};

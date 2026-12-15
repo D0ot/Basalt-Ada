@@ -190,6 +190,7 @@ bool NativeHead::finish(std::string& err) {
             err = "native head: the int8 head's bit planes failed";
             return false;
         }
+        basalt::kernels::i8p_warm();
     }
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
     if (planes_planned()) {

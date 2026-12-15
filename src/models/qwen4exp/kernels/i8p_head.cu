@@ -327,9 +327,12 @@ void grids(int& screen, int& rows) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!set[dev].load(std::memory_order_relaxed)) {
             int sms = 0, a = 0, b = 0;
+            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+            cudaThreadExchangeStreamCaptureMode(&mode);
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_kernel<kCols>, NT, 0);
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, i8p_rows_kernel<NC>, NT, 0);
+            cudaThreadExchangeStreamCaptureMode(&mode);
             g[dev][0] = (sms > 0 ? sms : 1) * (a > 0 ? a : 1);
             g[dev][1] = (sms > 0 ? sms : 1) * (b > 0 ? b : 1);
             set[dev].store(true, std::memory_order_release);
@@ -447,6 +450,19 @@ void need(bool ok, const char* who, int n_in, int n_out, int ncols) {
 }  // namespace
 
 bool i8p_supported(int n_in) { return n_in == i8p::kIn; }
+
+void i8p_warm() {
+    int s = 0, r = 0;
+    grids<1>(s, r);
+    grids<2>(s, r);
+    grids<3>(s, r);
+    grids<4>(s, r);
+    grids<5>(s, r);
+    grids<6>(s, r);
+    grids<7>(s, r);
+    grids<8>(s, r);
+    basalt::prefill::i8::warm_planes();
+}
 
 void i8p_pack(void* plane, int n_in, int64_t n, void* stream) {
     need(i8p_supported(n_in), "i8p_pack", n_in, (int) n, 0);

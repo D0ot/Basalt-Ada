@@ -57,5 +57,7 @@ Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilog
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream);
 void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_t tokens, float* dst, int64_t ld_dst,
           Epilogue epi, void* stream);
+/// Pre-warms bit-plane GEMM dynamic shared-memory opt-in on the current device before CUDA Graph capture.
+void warm_planes();
 
 }  // namespace basalt::prefill::i8

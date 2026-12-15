@@ -20,6 +20,8 @@ namespace basalt::kernels {
 
 /// The width the planes are built for (i8p::kIn).
 bool i8p_supported(int n_in);
+/// Pre-warms bit-plane head occupancy caches and Ada bit-plane GEMM shared-memory opt-in before CUDA Graph capture.
+void i8p_warm();
 /// The int8 plane of n rows (codes [n][n_in], then the row scales) rewritten as bit planes, in place: the scales stay.
 void i8p_pack(void* plane, int n_in, int64_t n, void* stream);
 /// Every row exact: y[t * n_out + r] = row r . column t of the activations w8a8_quantize rounded for `x_key`.

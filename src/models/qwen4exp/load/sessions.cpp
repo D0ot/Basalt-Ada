@@ -6,6 +6,7 @@
 #include "context.hpp"
 #include "ple_io.hpp"
 #include "../cli/kv_batch.hpp"
+#include <climits>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -231,11 +232,18 @@ int sessions(Context& context) {
                                        basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
         const bool last = i + 1 == stages.size();
         const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
-        if (wo_s == nullptr ||
-            (last && !st.head.load(o.native_shards, model_file, g.n_embd, wo_s->ne1, *context.reads, err))) {
+        int64_t n_vocab_s = wo_s != nullptr ? wo_s->ne1 : 0;
+        if (n_vocab_s <= 0) {
+            if (const basalt::Json* rec = model_file.meta().get("head_i8")) {
+                if (const basalt::Json* out = rec->get("out"); out != nullptr && out->u64() > 0 && out->u64() <= (uint64_t) INT_MAX)
+                    n_vocab_s = (int64_t) out->u64();
+            }
+        }
+        if (n_vocab_s <= 0 ||
+            (last && !st.head.load(o.native_shards, model_file, g.n_embd, n_vocab_s, *context.reads, err))) {
             basalt::log::error("basalt generate", "layer split, CUDA%d head: %s%s", st.dev,
-                         wo_s == nullptr ? "output.weight is missing" : err.c_str(),
-                         wo_s == nullptr ? "" : vram_free_note().c_str());
+                         n_vocab_s <= 0 ? "output.weight is missing" : err.c_str(),
+                         n_vocab_s <= 0 ? "" : vram_free_note().c_str());
             return 1;
         }
         if (last)
@@ -391,8 +399,14 @@ int sessions(Context& context) {
     // head, and the head is not refused after the expert arena has registered tens of GiB of host pages, like the
     // drafter above.
     const basalt::core::WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) { basalt::log::error("basalt generate", "output.weight is missing"); return 1; }
-    const int64_t n_vocab = wo->ne1;
+    int64_t n_vocab = wo != nullptr ? wo->ne1 : 0;
+    if (n_vocab <= 0) {
+        if (const basalt::Json* rec = model_file.meta().get("head_i8")) {
+            if (const basalt::Json* out = rec->get("out"); out != nullptr && out->u64() > 0 && out->u64() <= (uint64_t) INT_MAX)
+                n_vocab = (int64_t) out->u64();
+        }
+    }
+    if (n_vocab <= 0) { basalt::log::error("basalt generate", "output.weight is missing"); return 1; }
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
     if (o.serve && o.grammar) {

@@ -99,6 +99,25 @@ class HeadI8AttachTest(unittest.TestCase):
         )
         self.assertEqual(sorted(ModelFile(str(self.pack)).names()), before_names)
 
+    def test_subnormal_rows_quantize_without_nan_or_overflow(self) -> None:
+        # Smallest positive/negative BF16 subnormals (0x0001 / 0x8001): amax / 127 is a positive float32 subnormal
+        # whose reciprocal 1 / scale overflows to +inf. Zeros must remain 0 and extremes +/-127.
+        u16 = np.zeros((3, 8), dtype="<u2")
+        u16[0, 0] = 0x0001
+        u16[0, 1] = 0x8001
+        u16[1, :] = 0x0000
+        u16[2, 0] = 0x3F80  # 1.0
+        u16[2, 1] = 0xBF00  # -0.5
+        codes, scales = head_i8_attach.quantize_bf16_rows_i8(u16)
+        self.assertGreater(float(scales[0]), 0.0)
+        self.assertEqual(codes[0, 0], 127)
+        self.assertEqual(codes[0, 1], -127)
+        self.assertTrue(np.all(codes[0, 2:] == 0))
+        self.assertEqual(float(scales[1]), 0.0)
+        self.assertTrue(np.all(codes[1] == 0))
+        self.assertEqual(codes[2, 0], 127)
+        self.assertEqual(codes[2, 1], -64)
+
     def test_wrong_dtype_and_wrong_shape_are_refused(self) -> None:
         bad_f = self.t / "bad_dtype.safetensors"
         _write_lm_head_safetensors(bad_f, self.u16, dtype="F16")

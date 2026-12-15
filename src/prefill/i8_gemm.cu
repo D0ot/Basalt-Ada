@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "basalt/kernels/i8p.cuh"
@@ -436,17 +437,47 @@ __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ par
 
 // The few-token form (decode and verify windows): one warp per weight row, the row read once for every token, the
 // exact int32 dot product and then the GEMM's own epilogue arithmetic, so the bits are the GEMM's.
+struct GemvArgs {
+    const int8_t* w[kMaxSegments];
+    const float* scale[kMaxSegments];
+    void* dst[kMaxSegments];
+    int64_t ld[kMaxSegments];
+    int rows[kMaxSegments];
+    const float* a_scale;
+    int nseg, ntok, epi;
+};
 constexpr int GV_WARPS = 8;
 template <int T>
-__global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_constant__ Args p, const void* __restrict__ act,
+__global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_constant__ GemvArgs p, const void* __restrict__ act,
                                                              int64_t K) {
     const int lane = threadIdx.x & 31;
-    int64_t row = (int64_t) blockIdx.x * GV_WARPS + (threadIdx.x >> 5);
-    int si = 0;
-    while (si + 1 < p.nseg && row >= p.seg[si].rows) { row -= p.seg[si].rows; ++si; }
-    const Seg sg = p.seg[si];
-    if (row >= sg.rows) return;
-    const int8_t* wr = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]) + row * K;
+    int64_t rem = (int64_t) blockIdx.x * GV_WARPS + (threadIdx.x >> 5);
+    // Compile-time unrolled scalar selection keeps constant-memory accesses out of local stack on sm_89.
+    const int8_t* wr_base = nullptr;
+    const float* s_scale = nullptr;
+    void* s_dst = nullptr;
+    int64_t s_ld = 0;
+    int s_rows = 0;
+    int64_t row = 0;
+    bool found = false;
+#pragma unroll
+    for (int i = 0; i < kMaxSegments; ++i) {
+        if (!found && i < p.nseg) {
+            if (rem < p.rows[i]) {
+                wr_base = p.w[i];
+                s_scale = p.scale[i];
+                s_dst = p.dst[i];
+                s_ld = p.ld[i];
+                s_rows = p.rows[i];
+                row = rem;
+                found = true;
+            } else {
+                rem -= p.rows[i];
+            }
+        }
+    }
+    if (!found || row >= s_rows) return;
+    const int8_t* wr = wr_base + row * K;
     const int8_t* a = static_cast<const int8_t*>(act);
     int sum[T];
 #pragma unroll
@@ -471,11 +502,11 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
         int s = sum[0];
 #pragma unroll
         for (int t = 1; t < T; ++t) if (lane == t) s = sum[t];
-        const float v = i8_value(s, p.a_scale[lane], sg.scale[row]);
+        const float v = i8_value(s, p.a_scale[lane], s_scale[row]);
         if (p.epi == (int) Epilogue::StoreBF16) {
-            static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) lane * sg.ld + row] = __float2bfloat16_rn(v);
+            static_cast<__nv_bfloat16*>(s_dst)[(int64_t) lane * s_ld + row] = __float2bfloat16_rn(v);
         } else {
-            float* o = static_cast<float*>(sg.dst) + (int64_t) lane * sg.ld + row;
+            float* o = static_cast<float*>(s_dst) + (int64_t) lane * s_ld + row;
             *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
         }
     }
@@ -786,6 +817,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
     launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part, {}, pl.persist);
 }
+void warm_planes() {}
 #else
 }  // namespace
 }  // namespace basalt::prefill::i8
@@ -826,16 +858,19 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                            (long long) tokens);
         std::exit(1);
     }
-    Args p{};
+    GemvArgs p{};
     int64_t rows = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;   // the row pointers ride in the unused descriptors
         if (s.planes) {
             basalt::log::error("basalt", "i8 gemv: bit planes take the head's own kernels (i8p_head)");
             std::exit(1);
         }
-        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0};
+        p.w[i] = static_cast<const int8_t*>(s.w);
+        p.scale[i] = s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols);
+        p.dst[i] = s.dst;
+        p.ld[i] = s.ld_dst;
+        p.rows[i] = (int) s.rows;
         rows += s.rows;
     }
     p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
